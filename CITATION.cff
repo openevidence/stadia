@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+title: "STADIA: Universal Zero-Tuning Genomic DNA Read Aligner"
+message: "If you use STADIA in your work, please cite this software."
+type: software
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+license: MIT
+version: 0.1.0
+date-released: "2026-12-29"
+repository-code: "https://github.com/openevidence/stadia"

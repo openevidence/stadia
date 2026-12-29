@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+*.o
+*.so
+src/stadia/stadia
+python/stadia/bin/
+.pytest_cache/

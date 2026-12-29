@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 240" width="840" height="240">
+  <rect width="840" height="240" fill="#f8fafc" rx="10"/>
+  <text x="420" y="34" text-anchor="middle" font-family="system-ui,sans-serif" font-size="18" font-weight="700" fill="#0f172a">STADIA: Unified Zero-Preset Genomic DNA Alignment Core</text>
+  <rect x="24" y="62" width="176" height="128" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+  <text x="112" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#1e3a8a">1. Exact 17-mer Index</text>
+  <text x="112" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Invertible 34-bit hash</text>
+  <text x="112" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Symmetric window ties</text>
+  <text x="112" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Smooth IDF weights</text>
+
+  <line x1="200" y1="126" x2="226" y2="126" stroke="#475569" stroke-width="2"/>
+  <polygon points="226,121 236,126 226,131" fill="#475569"/>
+
+  <rect x="236" y="62" width="176" height="128" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
+  <text x="324" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#115e59">2. Self-Calibration</text>
+  <text x="324" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Canonical-hash sample</text>
+  <text x="324" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Length &amp; error spectrum</text>
+  <text x="324" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Paired-end insert fit</text>
+
+  <line x1="412" y1="126" x2="438" y2="126" stroke="#475569" stroke-width="2"/>
+  <polygon points="438,121 448,126 438,131" fill="#475569"/>
+
+  <rect x="448" y="62" width="176" height="128" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="536" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#4c1d95">3. Canonical DP</text>
+  <text x="536" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">2-piece convex affine</text>
+  <text x="536" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Z-drop SV &amp; INV splits</text>
+  <text x="536" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Exact strand symmetry</text>
+
+  <line x1="624" y1="126" x2="650" y2="126" stroke="#475569" stroke-width="2"/>
+  <polygon points="650,121 660,126 650,131" fill="#475569"/>
+
+  <rect x="660" y="62" width="156" height="128" rx="8" fill="#ffffff" stroke="#ea580c" stroke-width="2"/>
+  <text x="738" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#9a3412">4. MAPQ &amp; Output</text>
+  <text x="738" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Bayesian posterior</text>
+  <text x="738" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Sorted BAM + BAI</text>
+  <text x="738" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">SAM &amp; PAF native</text>
+
+  <text x="420" y="220" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#475569">PacBio HiFi  ·  Oxford Nanopore R10.4.1  ·  Illumina PE/SE  ·  Assembly Liftover</text>
+</svg>
