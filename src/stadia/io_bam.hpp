@@ -1087,8 +1087,13 @@ public:
 
     bool add_sorted_record(const uint8_t* bam_rec, uint32_t rec_len,
                            int32_t cid, int32_t pos, int32_t end_pos, uint16_t flag) {
+        // Thread-count-independent BGZF block boundary & flush cadence -> 100% bit-exact 1t == 16t == 60t == 128t BAM & BAI!
+        static constexpr size_t FLUSH_BLOCKS = 256;
         if (!cur_uncomp_.empty() && cur_uncomp_.size() + rec_len > 64000) {
             if (!queue_current_block()) return false;
+            if (pending_blocks_.size() >= FLUSH_BLOCKS) {
+                if (!flush_pending(true)) return false;
+            }
         }
         RecMeta rm{cid, pos, end_pos, flag,
                    pending_blocks_.size(), static_cast<uint32_t>(cur_uncomp_.size()),
@@ -1108,11 +1113,6 @@ public:
         rm.end_blk_idx = pending_blocks_.size();
         rm.end_uoff = static_cast<uint32_t>(cur_uncomp_.size());
         pending_recs_.push_back(rm);
-
-        if (pending_blocks_.size() >= static_cast<size_t>(threads_ * 4)) {
-            if (!cur_uncomp_.empty() && !queue_current_block()) return false;
-            return flush_pending(true);
-        }
         return true;
     }
 
