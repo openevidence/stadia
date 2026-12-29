@@ -7,7 +7,7 @@ import subprocess
 from typing import Optional, Union
 
 __version__ = "0.1.0"
-__all__ = ["align", "binary_path", "__version__"]
+__all__ = ["align", "index", "binary_path", "__version__"]
 
 
 def binary_path() -> pathlib.Path:
@@ -18,6 +18,19 @@ def binary_path() -> pathlib.Path:
     return p
 
 
+def index(
+    ref: Union[str, os.PathLike[str]],
+    *,
+    output: Optional[Union[str, os.PathLike[str]]] = None,
+    threads: int = 4,
+) -> pathlib.Path:
+    """Build a persistent mmap-able .sti reference index."""
+    out = pathlib.Path(output) if output is not None else pathlib.Path(f"{ref}.sti")
+    cmd = [str(binary_path()), "index", str(ref), "-o", str(out), "-t", str(int(threads))]
+    subprocess.run(cmd, check=True)
+    return out
+
+
 def align(
     ref: Union[str, os.PathLike[str]],
     reads1: Union[str, os.PathLike[str]],
@@ -25,11 +38,14 @@ def align(
     *,
     output: Union[str, os.PathLike[str]],
     threads: int = 4,
+    read_group: Optional[str] = None,
 ) -> pathlib.Path:
-    """Align DNA reads or assemblies against a reference genome under one unified zero-knob core."""
+    """Align DNA reads (FASTQ/FASTA/uBAM) or assemblies against a reference (.fa or .sti)."""
     cmd = [str(binary_path()), "align", str(ref), str(reads1)]
     if reads2 is not None:
         cmd.append(str(reads2))
+    if read_group:
+        cmd.extend(["-R", read_group])
     cmd.extend(["-o", str(output), "-t", str(int(threads))])
     subprocess.run(cmd, check=True)
     return pathlib.Path(output)

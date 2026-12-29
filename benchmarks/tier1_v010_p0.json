@@ -1,0 +1,220 @@
+{
+  "cmd": "/data/skein-root-agents/work/stadia_e1/repo/python/stadia/bin/stadia-bin",
+  "failures": [],
+  "gates": {
+    "gate0_fixtures": {
+      "detail": "24 fixtures verified",
+      "ok": true
+    },
+    "gate1_zero_knob_api": {
+      "ok": true,
+      "violations": []
+    },
+    "gate2_unified_4regime": {
+      "n_unique_mapq": 3,
+      "ok": true,
+      "perf": {
+        "asm": {
+          "maxrss_kib": 12060,
+          "rc": 0,
+          "wall_s": 0.035
+        },
+        "hifi": {
+          "maxrss_kib": 11540,
+          "rc": 0,
+          "wall_s": 0.0802
+        },
+        "illumina_pe": {
+          "maxrss_kib": 13468,
+          "rc": 0,
+          "wall_s": 0.0277
+        },
+        "ont": {
+          "maxrss_kib": 12584,
+          "rc": 0,
+          "wall_s": 0.3295
+        }
+      },
+      "regimes": {
+        "asm": {
+          "hq_mapq20_fp": 0,
+          "hq_mapq20_total": 8,
+          "mapped_rate": 1.0,
+          "n": 8,
+          "primary_acc": 1.0,
+          "segdup_acc": 1.0,
+          "sv_detect_rate": 1.0
+        },
+        "hifi": {
+          "hq_mapq20_fp": 0,
+          "hq_mapq20_total": 48,
+          "mapped_rate": 1.0,
+          "n": 48,
+          "primary_acc": 1.0,
+          "segdup_acc": 1.0,
+          "sv_detect_rate": 1.0
+        },
+        "illumina_pe": {
+          "exactdup_mean_mapq": 0.0,
+          "hq_mapq20_fp": 0,
+          "hq_mapq20_total": 400,
+          "mapped_rate": 1.0,
+          "n_mates": 480,
+          "primary_acc": 1.0,
+          "segdup_acc": 1.0,
+          "unique_mean_mapq": 60.0
+        },
+        "ont": {
+          "hq_mapq20_fp": 0,
+          "hq_mapq20_total": 40,
+          "mapped_rate": 1.0,
+          "n": 40,
+          "primary_acc": 1.0,
+          "segdup_acc": 1.0,
+          "sv_detect_rate": 1.0
+        }
+      },
+      "sam_errors": [],
+      "sam_valid": true,
+      "unique_mapqs": [
+        0,
+        52,
+        60
+      ]
+    },
+    "gate4_p0_workflow_contracts": {
+      "checks": {
+        "p0_bam_rg_tags": {
+          "bai_ok": true,
+          "bam_errors": [],
+          "bam_ok": true,
+          "has_eqx": true,
+          "has_rg_hdr": true,
+          "mapped_prim": 480,
+          "miss_as": 0,
+          "miss_mc": 0,
+          "miss_md": 0,
+          "miss_mq": 0,
+          "miss_nm": 0,
+          "miss_rg": 0,
+          "ok": true
+        },
+        "p0_long_cigar_cg_bi": {
+          "bai_ok": true,
+          "bam_errors": [],
+          "bam_ok": true,
+          "n_cigar_eff": 68234,
+          "n_prim": 1,
+          "ok": true,
+          "used_cg_bi": true
+        },
+        "p0_pe_split_sa": {
+          "bam_ok": true,
+          "ok": true,
+          "split_pairs_with_0x800_and_SA": "9/12"
+        },
+        "p0_ubam_mm_ml": {
+          "acc": "12/12",
+          "bam_errors": [],
+          "bam_ok": true,
+          "ok": true,
+          "rg_hdr": true,
+          "strands": [
+            "+",
+            "-"
+          ],
+          "tags_preserved": "12/12"
+        },
+        "p1_multiline_se_names": {
+          "errs": [],
+          "ok": true,
+          "qnames": [
+            "zmw100/1",
+            "zmw100/2"
+          ]
+        },
+        "p1_pe_mismatch_reject": {
+          "ok": true,
+          "rc": 2
+        },
+        "p1_stdin_stdout_pipe": {
+          "errs": [],
+          "mapped": 20,
+          "ok": true,
+          "rc": 0
+        }
+      },
+      "ok": true
+    },
+    "null_class1_negative_controls": {
+      "details": {
+        "null_lowcomp": {
+          "mapped": 0,
+          "mapq_ge20_fp": 0,
+          "total_primary": 16
+        },
+        "null_pathogen": {
+          "mapped": 0,
+          "mapq_ge20_fp": 0,
+          "total_primary": 30
+        },
+        "null_rand_long": {
+          "mapped": 0,
+          "mapq_ge20_fp": 0,
+          "total_primary": 20
+        },
+        "null_rand_pe": {
+          "mapped": 0,
+          "mapq_ge20_fp": 0,
+          "total_primary": 120
+        }
+      },
+      "ok": true,
+      "total_mapq_ge20_fp": 0
+    },
+    "null_class2_symmetries": {
+      "contig_order_diffs": 0,
+      "mate_swap_diffs": 0,
+      "ok": true,
+      "rc_read_mismatches": 0,
+      "rc_ref_mismatches": 0,
+      "read_order_diffs": 0,
+      "thread_1_vs_4_diffs": 0
+    },
+    "null_class3_stability_5runs": {
+      "ok": true,
+      "records_checked": 800,
+      "total_flips": 0
+    },
+    "null_class4_role_swap": {
+      "asm2ref_mapped": 8,
+      "ok": true,
+      "reciprocal_consistent_pairs": 8,
+      "reciprocal_rate": 1.0
+    },
+    "null_class5_scaling_3sizes": {
+      "ok": true,
+      "sizes": {
+        "100k": {
+          "mapq_ge20_fp": 0,
+          "maxrss_kib": 11572,
+          "wall_s": 0.0132
+        },
+        "1200k": {
+          "mapq_ge20_fp": 0,
+          "maxrss_kib": 11536,
+          "wall_s": 0.0463
+        },
+        "400k": {
+          "mapq_ge20_fp": 0,
+          "maxrss_kib": 11540,
+          "wall_s": 0.0207
+        }
+      },
+      "total_mapq_ge20_fp": 0
+    }
+  },
+  "label": "stadia-v0.1.0-p0-unified",
+  "pass": true,
+  "timestamp_utc": "2026-12-29T22:36:57.958185+00:00"
+}

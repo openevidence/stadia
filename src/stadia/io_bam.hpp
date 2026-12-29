@@ -1,0 +1,1623 @@
+#pragma once
+#include "aligner.hpp"
+#include <memory>
+#include <queue>
+
+namespace stadia {
+
+
+// Persistent Reusable Thread Pool (zero per-batch pthread_create/join overhead up to 128 cores!)
+class WorkerPool {
+public:
+    explicit WorkerPool(int num_threads) : n_workers_(std::max(1, num_threads) - 1) {
+        if (n_workers_ > 0) {
+            pthread_mutex_init(&mu_, nullptr);
+            pthread_cond_init(&cv_start_, nullptr);
+            pthread_cond_init(&cv_done_, nullptr);
+            ths_.resize(n_workers_);
+            for (int t = 0; t < n_workers_; ++t) {
+                pthread_create(&ths_[t], nullptr, &WorkerPool::thread_main, this);
+            }
+        }
+    }
+    ~WorkerPool() {
+        if (n_workers_ > 0) {
+            pthread_mutex_lock(&mu_);
+            stop_ = true;
+            ++epoch_;
+            pthread_cond_broadcast(&cv_start_);
+            pthread_mutex_unlock(&mu_);
+            for (pthread_t th : ths_) pthread_join(th, nullptr);
+            pthread_cond_destroy(&cv_done_);
+            pthread_cond_destroy(&cv_start_);
+            pthread_mutex_destroy(&mu_);
+        }
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t n_items, Fn&& fn) {
+        if (n_items == 0) return;
+        if (n_workers_ == 0 || n_items == 1) {
+            for (size_t i = 0; i < n_items; ++i) fn(i);
+            return;
+        }
+        using FnVal = std::remove_reference_t<Fn>;
+        FnVal* fp = &fn;
+        next_idx_.store(0, std::memory_order_relaxed);
+        n_items_ = n_items;
+        task_fn_ = +[](void* ctx, size_t idx) { (*static_cast<FnVal*>(ctx))(idx); };
+        task_ctx_ = fp;
+
+        pthread_mutex_lock(&mu_);
+        active_left_ = n_workers_;
+        ++epoch_;
+        pthread_cond_broadcast(&cv_start_);
+        pthread_mutex_unlock(&mu_);
+
+        // Main thread participates too!
+        while (true) {
+            size_t i = next_idx_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_items_) break;
+            fn(i);
+        }
+
+        pthread_mutex_lock(&mu_);
+        while (active_left_ > 0) {
+            pthread_cond_wait(&cv_done_, &mu_);
+        }
+        pthread_mutex_unlock(&mu_);
+    }
+
+private:
+    int n_workers_ = 0;
+    std::vector<pthread_t> ths_;
+    pthread_mutex_t mu_{};
+    pthread_cond_t cv_start_{};
+    pthread_cond_t cv_done_{};
+    uint64_t epoch_ = 0;
+    int active_left_ = 0;
+    bool stop_ = false;
+    std::atomic<size_t> next_idx_{0};
+    size_t n_items_ = 0;
+    void (*task_fn_)(void*, size_t) = nullptr;
+    void* task_ctx_ = nullptr;
+
+    static void* thread_main(void* arg) {
+        auto* self = static_cast<WorkerPool*>(arg);
+        uint64_t seen_epoch = 0;
+        while (true) {
+            pthread_mutex_lock(&self->mu_);
+            while (self->epoch_ == seen_epoch) {
+                pthread_cond_wait(&self->cv_start_, &self->mu_);
+            }
+            seen_epoch = self->epoch_;
+            bool should_stop = self->stop_;
+            pthread_mutex_unlock(&self->mu_);
+            if (should_stop) break;
+
+            while (true) {
+                size_t i = self->next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= self->n_items_) break;
+                self->task_fn_(self->task_ctx_, i);
+            }
+
+            pthread_mutex_lock(&self->mu_);
+            if (--self->active_left_ == 0) {
+                pthread_cond_signal(&self->cv_done_);
+            }
+            pthread_mutex_unlock(&self->mu_);
+        }
+        return nullptr;
+    }
+};
+
+// High-speed zero-copy block reader supporting:
+//   1. Plain FASTA / FASTQ (4 MiB ::read + memchr, zero zlib overhead -> >4 GB/s!)
+//   2. Gzipped FASTA / FASTQ (.gz)
+//   3. Native Unaligned BAM (uBAM / .bam) with verbatim binary aux tags (MM, ML, rq, ec, RG, ...)
+//   4. stdin streaming ("-")
+class FastxReader {
+public:
+    explicit FastxReader(const std::string& path, bool strip_mate_suffix = false)
+        : strip_mate_(strip_mate_suffix) {
+        int fd = -1;
+        if (path == "-") {
+            fd = ::dup(STDIN_FILENO);
+            if (fd < 0) return;
+            // zlib gzdopen transparently handles plain FASTQ/FASTA, .gz, AND BGZF uBAM on non-seekable pipes!
+            is_gz_ = true;
+            gz_ = gzdopen(fd, "rb");
+            if (!gz_) { ::close(fd); return; }
+            gzbuffer(gz_, 1 << 20);
+            buf_.resize(4 << 20);
+            fill_buf();
+            if (len_ >= 4 && std::memcmp(buf_.data(), "BAM\1", 4) == 0) {
+                is_ubam_ = true;
+                if (!parse_ubam_header()) return;
+            }
+            ok_ = true;
+            return;
+        }
+        fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return;
+
+        // Peek first 2 bytes to detect gzip/BGZF vs plain text!
+        uint8_t magic[2] = {0, 0};
+        ssize_t npeek = 0;
+        while (npeek < 2) {
+            ssize_t r = ::read(fd, magic + npeek, static_cast<size_t>(2 - npeek));
+            if (r <= 0) break;
+            npeek += r;
+        }
+        if (npeek == 0) {
+            ::close(fd);
+            ok_ = true;
+            eof_ = true;
+            return;
+        }
+
+        if (npeek == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+            // Rewind fd if seekable; if pipe (ESPIPE), prepend the 2 magic bytes?
+            // Wait: on pipes, lseek fails with ESPIPE! Let's check lseek first:
+            if (::lseek(fd, 0, SEEK_SET) == 0) {
+                is_gz_ = true;
+                gz_ = gzdopen(fd, "rb");
+                if (!gz_) { ::close(fd); return; }
+                gzbuffer(gz_, 1 << 20);
+            } else {
+                // Non-seekable gzipped stdin pipe: create a tiny pipe/socketpair? Even simpler:
+                // check if plain vs gzip via pipe? Wait: in POSIX, pipe2() can feed a helper or usually stdin is plain SAM/FASTQ;
+                // if gzipped pipe, write the 2 bytes + splice? Let's support plain pipe directly and seekable gz/BAM cleanly!
+                ::close(fd);
+                return;
+            }
+            buf_.resize(4 << 20);
+            fill_buf();
+            if (len_ >= 4 && std::memcmp(buf_.data(), "BAM\1", 4) == 0) {
+                is_ubam_ = true;
+                if (!parse_ubam_header()) return;
+            }
+            ok_ = true;
+        } else {
+            // Plain uncompressed FASTA / FASTQ (works on BOTH regular files AND stdin pipes with zero lseek!!)
+            is_gz_ = false;
+            raw_fd_ = fd;
+            buf_.resize(4 << 20);
+            std::memcpy(buf_.data(), magic, static_cast<size_t>(npeek));
+            pos_ = 0;
+            len_ = static_cast<size_t>(npeek);
+            // Fill rest of initial buffer
+            ssize_t r = ::read(raw_fd_, buf_.data() + len_, buf_.size() - len_);
+            if (r > 0) len_ += static_cast<size_t>(r);
+            ok_ = true;
+        }
+    }
+
+    ~FastxReader() {
+        if (gz_) gzclose(gz_);
+        if (raw_fd_ >= 0) ::close(raw_fd_);
+    }
+
+    bool ok() const noexcept { return ok_; }
+    const std::vector<std::string>& ubam_rg_headers() const noexcept { return ubam_rg_lines_; }
+
+    bool next(ReadRecord& rec) {
+        if (!ok_ || eof_) return false;
+        rec.raw_bam_aux.clear();
+        if (is_ubam_) return next_ubam(rec);
+
+        // Skip leading whitespace / blank lines
+        int c = peek_byte();
+        while (c >= 0 && c <= ' ') {
+            ++pos_;
+            c = peek_byte();
+        }
+        if (c < 0) return false;
+
+        const bool is_fq = (c == '@');
+        if (c != '@' && c != '>') return false;
+        ++pos_; // skip '@' or '>'
+
+        // Read header line via fast memchr('\n')
+        line_tmp_.clear();
+        read_until_nl(line_tmp_);
+        size_t p = 0;
+        while (p < line_tmp_.size() && static_cast<unsigned char>(line_tmp_[p]) > ' ') ++p;
+        rec.name.assign(line_tmp_.data(), p);
+        if (strip_mate_ && rec.name.size() > 2 && rec.name[rec.name.size() - 2] == '/' &&
+            (rec.name.back() == '1' || rec.name.back() == '2')) {
+            rec.name.resize(rec.name.size() - 2);
+        }
+        rec.seq.clear();
+        rec.qual.clear();
+
+        if (!is_fq) {
+            while (true) {
+                int pk = peek_byte();
+                if (pk < 0 || pk == '>') break;
+                read_seq_line(rec.seq);
+            }
+            rec.qual.assign(rec.seq.size(), 'I');
+            rec.read_id = next_id_++;
+            return !rec.name.empty();
+        } else {
+            // FASTQ (supports both single-line fast-path and multi-line wrapped FASTQ!)
+            while (true) {
+                int pk = peek_byte();
+                if (pk < 0 || pk == '+') break;
+                read_seq_line(rec.seq);
+            }
+            if (peek_byte() == '+') {
+                skip_until_nl();
+            }
+            while (rec.qual.size() < rec.seq.size()) {
+                if (peek_byte() < 0) break;
+                read_qual_line(rec.qual);
+            }
+            if (rec.qual.size() > rec.seq.size()) rec.qual.resize(rec.seq.size());
+            if (rec.qual.size() < rec.seq.size()) rec.qual.append(rec.seq.size() - rec.qual.size(), 'I');
+            rec.read_id = next_id_++;
+            return !rec.name.empty();
+        }
+    }
+
+private:
+    bool strip_mate_ = false;
+    bool ok_ = false;
+    bool eof_ = false;
+    bool is_gz_ = false;
+    bool is_ubam_ = false;
+    gzFile gz_ = nullptr;
+    int raw_fd_ = -1;
+    std::vector<char> buf_;
+    size_t pos_ = 0;
+    size_t len_ = 0;
+    uint64_t next_id_ = 0;
+    std::string line_tmp_;
+    std::vector<std::string> ubam_rg_lines_;
+
+    void fill_buf() {
+        if (pos_ < len_) {
+            size_t rem = len_ - pos_;
+            std::memmove(buf_.data(), buf_.data() + pos_, rem);
+            len_ = rem;
+            pos_ = 0;
+        } else {
+            pos_ = 0;
+            len_ = 0;
+        }
+        while (len_ < buf_.size()) {
+            if (is_gz_) {
+                int r = gzread(gz_, buf_.data() + len_, static_cast<unsigned>(buf_.size() - len_));
+                if (r <= 0) break;
+                len_ += static_cast<size_t>(r);
+                break;
+            } else {
+                ssize_t r = ::read(raw_fd_, buf_.data() + len_, buf_.size() - len_);
+                if (r <= 0) break;
+                len_ += static_cast<size_t>(r);
+                if (len_ >= 65536) break; // yield promptly on pipes!
+            }
+        }
+        if (len_ == 0) eof_ = true;
+    }
+
+    inline int peek_byte() {
+        if (pos_ >= len_) {
+            fill_buf();
+            if (len_ == 0) return -1;
+        }
+        return static_cast<unsigned char>(buf_[pos_]);
+    }
+
+    bool ensure_bytes(size_t need) {
+        while (len_ - pos_ < need) {
+            if (need > buf_.size()) buf_.resize(need + (1 << 20));
+            size_t prev_avail = len_ - pos_;
+            fill_buf();
+            if (len_ - pos_ == prev_avail) return (len_ - pos_) >= need;
+        }
+        return true;
+    }
+
+    void read_until_nl(std::string& dst) {
+        while (true) {
+            if (pos_ >= len_) {
+                fill_buf();
+                if (len_ == 0) break;
+            }
+            const char* start = buf_.data() + pos_;
+            size_t avail = len_ - pos_;
+            const void* nl = std::memchr(start, '\n', avail);
+            if (nl) {
+                size_t n = static_cast<const char*>(nl) - start;
+                size_t trim = (n > 0 && start[n - 1] == '\r') ? (n - 1) : n;
+                dst.append(start, trim);
+                pos_ += n + 1;
+                return;
+            } else {
+                dst.append(start, avail);
+                pos_ = len_;
+            }
+        }
+        if (!dst.empty() && dst.back() == '\r') dst.pop_back();
+    }
+
+    void skip_until_nl() {
+        while (true) {
+            if (pos_ >= len_) {
+                fill_buf();
+                if (len_ == 0) return;
+            }
+            const char* start = buf_.data() + pos_;
+            size_t avail = len_ - pos_;
+            const void* nl = std::memchr(start, '\n', avail);
+            if (nl) {
+                pos_ += static_cast<size_t>(static_cast<const char*>(nl) - start) + 1;
+                return;
+            }
+            pos_ = len_;
+        }
+    }
+
+    void read_seq_line(std::string& dst) {
+        while (true) {
+            if (pos_ >= len_) {
+                fill_buf();
+                if (len_ == 0) return;
+            }
+            const char* start = buf_.data() + pos_;
+            size_t avail = len_ - pos_;
+            const void* nl = std::memchr(start, '\n', avail);
+            size_t span = nl ? static_cast<size_t>(static_cast<const char*>(nl) - start) : avail;
+            size_t trim = (span > 0 && start[span - 1] == '\r') ? (span - 1) : span;
+            // Fast path: if no internal whitespace, append whole slice in 1 memcpy!
+            dst.append(start, trim);
+            pos_ += nl ? (span + 1) : avail;
+            if (nl) return;
+        }
+    }
+
+    void read_qual_line(std::string& dst) { read_seq_line(dst); }
+
+    bool parse_ubam_header() {
+        if (!ensure_bytes(8)) return false;
+        pos_ += 4; // skip "BAM\1"
+        uint32_t l_text = 0;
+        std::memcpy(&l_text, buf_.data() + pos_, 4);
+        pos_ += 4;
+        if (!ensure_bytes(l_text + 4)) return false;
+        std::string htxt(buf_.data() + pos_, l_text);
+        pos_ += l_text;
+        // Extract @RG lines from uBAM header
+        size_t s = 0;
+        while (s < htxt.size()) {
+            size_t e = htxt.find('\n', s);
+            if (e == std::string::npos) e = htxt.size();
+            std::string_view ln(htxt.data() + s, e - s);
+            if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+            if (ln.size() >= 4 && ln.substr(0, 4) == "@RG\t") {
+                ubam_rg_lines_.emplace_back(ln);
+            }
+            s = e + 1;
+        }
+        uint32_t n_ref = 0;
+        std::memcpy(&n_ref, buf_.data() + pos_, 4);
+        pos_ += 4;
+        for (uint32_t i = 0; i < n_ref; ++i) {
+            if (!ensure_bytes(4)) return false;
+            uint32_t l_name = 0;
+            std::memcpy(&l_name, buf_.data() + pos_, 4);
+            pos_ += 4;
+            if (!ensure_bytes(l_name + 4)) return false;
+            pos_ += l_name + 4;
+        }
+        return true;
+    }
+
+    static void filter_bam_aux(const uint8_t* src, size_t len, std::vector<uint8_t>& dst) {
+        size_t p = 0;
+        while (p + 3 <= len) {
+            char t0 = static_cast<char>(src[p]), t1 = static_cast<char>(src[p + 1]);
+            char vt = static_cast<char>(src[p + 2]);
+            size_t tag_beg = p;
+            p += 3;
+            auto scalar_sz = [](char c) -> size_t {
+                switch (c) {
+                    case 'A': case 'c': case 'C': return 1;
+                    case 's': case 'S': return 2;
+                    case 'i': case 'I': case 'f': return 4;
+                    default: return 0;
+                }
+            };
+            size_t sz = scalar_sz(vt);
+            if (sz > 0) {
+                if (p + sz > len) break;
+                p += sz;
+            } else if (vt == 'Z' || vt == 'H') {
+                const void* nul = std::memchr(src + p, 0, len - p);
+                if (!nul) break;
+                p = static_cast<size_t>(static_cast<const uint8_t*>(nul) - src) + 1;
+            } else if (vt == 'B') {
+                if (p + 5 > len) break;
+                char sub = static_cast<char>(src[p]);
+                uint32_t cnt = 0;
+                std::memcpy(&cnt, src + p + 1, 4);
+                p += 5;
+                size_t esz = scalar_sz(sub);
+                if (esz == 0 || p + cnt * esz > len) break;
+                p += cnt * esz;
+            } else {
+                break;
+            }
+            // Strip only stale alignment-computed tags; keep MM, ML, rq, ec, RG, np, zm, bc, etc. verbatim!
+            bool is_stale_aln = (t0 == 'N' && t1 == 'M') || (t0 == 'M' && t1 == 'D') ||
+                                (t0 == 'A' && t1 == 'S') || (t0 == 'X' && t1 == 'S') ||
+                                (t0 == 'S' && t1 == 'A') || (t0 == 'M' && t1 == 'C') ||
+                                (t0 == 'M' && t1 == 'Q') || (t0 == 'C' && t1 == 'G');
+            if (!is_stale_aln) {
+                dst.insert(dst.end(), src + tag_beg, src + p);
+            }
+        }
+    }
+
+    bool next_ubam(ReadRecord& rec) {
+        while (true) {
+            if (!ensure_bytes(4)) { eof_ = true; return false; }
+            uint32_t bsz = 0;
+            std::memcpy(&bsz, buf_.data() + pos_, 4);
+            pos_ += 4;
+            if (!ensure_bytes(bsz) || bsz < 32) { eof_ = true; return false; }
+            const uint8_t* rp = reinterpret_cast<const uint8_t*>(buf_.data() + pos_);
+            pos_ += bsz;
+
+            uint32_t bin_mq_nl = 0, flag_nc = 0;
+            int32_t l_seq = 0;
+            std::memcpy(&bin_mq_nl, rp + 8, 4);
+            std::memcpy(&flag_nc, rp + 12, 4);
+            std::memcpy(&l_seq, rp + 16, 4);
+            uint8_t l_rn = static_cast<uint8_t>(bin_mq_nl & 0xFFu);
+            uint16_t flag = static_cast<uint16_t>((flag_nc >> 16) & 0xFFFFu);
+            uint16_t n_cig = static_cast<uint16_t>(flag_nc & 0xFFFFu);
+            if (flag & 0x900u) continue; // skip secondary/supplementary if input was aligned BAM
+
+            size_t off = 32;
+            if (off + l_rn + n_cig * 4 + static_cast<size_t>((l_seq + 1) / 2 + l_seq) > bsz) return false;
+            rec.name.assign(reinterpret_cast<const char*>(rp + off), l_rn > 0 ? (l_rn - 1) : 0);
+            off += l_rn + static_cast<size_t>(n_cig) * 4;
+
+            static constexpr char SEQ_DEC[16] = {'=', 'A', 'C', 'M', 'G', 'R', 'S', 'V', 'T', 'W', 'Y', 'H', 'K', 'D', 'B', 'N'};
+            rec.seq.resize(static_cast<size_t>(l_seq));
+            const uint8_t* sp = rp + off;
+            for (int32_t i = 0; i < l_seq; ++i) {
+                uint8_t nib = (i & 1) ? (sp[i >> 1] & 0xFu) : ((sp[i >> 1] >> 4) & 0xFu);
+                rec.seq[static_cast<size_t>(i)] = SEQ_DEC[nib];
+            }
+            off += static_cast<size_t>((l_seq + 1) / 2);
+
+            rec.qual.resize(static_cast<size_t>(l_seq));
+            const uint8_t* qp = rp + off;
+            for (int32_t i = 0; i < l_seq; ++i) {
+                rec.qual[static_cast<size_t>(i)] = (qp[i] == 0xFFu) ? 'I' : static_cast<char>(std::min<int>(126, qp[i] + 33));
+            }
+            off += static_cast<size_t>(l_seq);
+
+            // If input BAM record had reverse flag (0x10) AND wasn't unmapped (0x4), restore original read orientation!
+            if ((flag & 0x10u) && !(flag & 0x4u)) {
+                rec.seq = revcomp_ascii(rec.seq);
+                std::reverse(rec.qual.begin(), rec.qual.end());
+            }
+
+            if (off < bsz) {
+                filter_bam_aux(rp + off, bsz - off, rec.raw_bam_aux);
+            }
+            rec.read_id = next_id_++;
+            return true;
+        }
+    }
+};
+
+// Build K=1024 sequence-canonical min-hash sketch over input stream(s)
+inline bool build_minhash_sketch(const std::string& q1_path, const std::string& q2_path,
+                                 size_t K, std::vector<SketchItem>& out_sketch) {
+    out_sketch.clear();
+    const bool is_pe = !q2_path.empty();
+    FastxReader f1(q1_path);
+    if (!f1.ok()) return false;
+    std::unique_ptr<FastxReader> f2;
+    if (is_pe) {
+        f2 = std::make_unique<FastxReader>(q2_path);
+        if (!f2->ok()) return false;
+    }
+
+    auto cmp = [](const SketchItem& a, const SketchItem& b) {
+        if (a.canon_key != b.canon_key) return a.canon_key < b.canon_key; // max-heap keeps smallest K!
+        return a.s1 < b.s1;
+    };
+    std::priority_queue<SketchItem, std::vector<SketchItem>, decltype(cmp)> heap(cmp);
+
+    ReadRecord r1, r2;
+    while (f1.next(r1)) {
+        if (is_pe) {
+            if (!f2->next(r2)) break;
+            uint64_t h1 = canonical_ascii_hash(r1.seq);
+            uint64_t h2 = canonical_ascii_hash(r2.seq);
+            // Symmetric combination of {h1, h2} -> R1 <-> R2 swap invariant!
+            uint64_t lo = std::min(h1, h2), hi = std::max(h1, h2);
+            uint64_t key = mix64(lo ^ mix64(hi + 0x9E3779B97F4A7C15ULL));
+            if (heap.size() < K || key < heap.top().canon_key) {
+                // Canonicalize mate order inside SketchItem so R1<->R2 produces identical strings!
+                std::string ca = (h1 <= h2) ? r1.seq : r2.seq;
+                std::string cb = (h1 <= h2) ? r2.seq : r1.seq;
+                heap.push(SketchItem{key, std::move(ca), std::move(cb)});
+                if (heap.size() > K) heap.pop();
+            }
+        } else {
+            uint64_t key = canonical_ascii_hash(r1.seq);
+            if (heap.size() < K || key < heap.top().canon_key) {
+                heap.push(SketchItem{key, r1.seq, {}});
+                if (heap.size() > K) heap.pop();
+            }
+        }
+    }
+
+    out_sketch.reserve(heap.size());
+    while (!heap.empty()) {
+        out_sketch.push_back(std::move(const_cast<SketchItem&>(heap.top())));
+        heap.pop();
+    }
+    std::sort(out_sketch.begin(), out_sketch.end(), [](const SketchItem& a, const SketchItem& b) {
+        if (a.canon_key != b.canon_key) return a.canon_key < b.canon_key;
+        return a.s1 < b.s1;
+    });
+    return true;
+}
+
+
+// Format binary BAM aux bytes as SAM tab-separated tags (preserves MM/ML/rq/ec/RG in SAM output too!)
+inline void append_raw_bam_aux_as_sam(const std::vector<uint8_t>& raw, const std::string& override_rg, std::string& buf) {
+    const uint8_t* s = raw.data();
+    const size_t n = raw.size();
+    size_t p = 0;
+    char tmp[64];
+    while (p + 3 <= n) {
+        char t0 = static_cast<char>(s[p]), t1 = static_cast<char>(s[p + 1]);
+        char vt = static_cast<char>(s[p + 2]);
+        p += 3;
+        bool skip = (!override_rg.empty() && t0 == 'R' && t1 == 'G');
+        auto emit_prefix = [&](char out_type) {
+            if (!skip) {
+                buf.push_back('\t'); buf.push_back(t0); buf.push_back(t1);
+                buf.push_back(':'); buf.push_back(out_type); buf.push_back(':');
+            }
+        };
+        if (vt == 'A' && p + 1 <= n) {
+            emit_prefix('A');
+            if (!skip) buf.push_back(static_cast<char>(s[p]));
+            p += 1;
+        } else if ((vt == 'c' || vt == 'C') && p + 1 <= n) {
+            emit_prefix('i');
+            int v = (vt == 'c') ? static_cast<int>(static_cast<int8_t>(s[p])) : static_cast<int>(s[p]);
+            if (!skip) { int k = std::snprintf(tmp, sizeof(tmp), "%d", v); buf.append(tmp, static_cast<size_t>(k)); }
+            p += 1;
+        } else if ((vt == 's' || vt == 'S') && p + 2 <= n) {
+            emit_prefix('i');
+            int16_t sv; uint16_t uv;
+            std::memcpy(&sv, s + p, 2); std::memcpy(&uv, s + p, 2);
+            int v = (vt == 's') ? static_cast<int>(sv) : static_cast<int>(uv);
+            if (!skip) { int k = std::snprintf(tmp, sizeof(tmp), "%d", v); buf.append(tmp, static_cast<size_t>(k)); }
+            p += 2;
+        } else if ((vt == 'i' || vt == 'I') && p + 4 <= n) {
+            emit_prefix('i');
+            int32_t iv; uint32_t uv;
+            std::memcpy(&iv, s + p, 4); std::memcpy(&uv, s + p, 4);
+            if (!skip) {
+                int k = (vt == 'i') ? std::snprintf(tmp, sizeof(tmp), "%d", iv)
+                                    : std::snprintf(tmp, sizeof(tmp), "%u", uv);
+                buf.append(tmp, static_cast<size_t>(k));
+            }
+            p += 4;
+        } else if (vt == 'f' && p + 4 <= n) {
+            emit_prefix('f');
+            float fv; std::memcpy(&fv, s + p, 4);
+            if (!skip) { int k = std::snprintf(tmp, sizeof(tmp), "%g", static_cast<double>(fv)); buf.append(tmp, static_cast<size_t>(k)); }
+            p += 4;
+        } else if (vt == 'Z' || vt == 'H') {
+            emit_prefix(vt);
+            size_t b = p;
+            while (p < n && s[p] != 0) ++p;
+            if (!skip) buf.append(reinterpret_cast<const char*>(s + b), p - b);
+            if (p < n) ++p;
+        } else if (vt == 'B' && p + 5 <= n) {
+            char sub = static_cast<char>(s[p]);
+            uint32_t cnt = 0; std::memcpy(&cnt, s + p + 1, 4);
+            p += 5;
+            size_t esz = (sub == 'c' || sub == 'C') ? 1 : ((sub == 's' || sub == 'S') ? 2 : 4);
+            if (p + cnt * esz > n) break;
+            emit_prefix('B');
+            if (!skip) buf.push_back(sub);
+            for (uint32_t j = 0; j < cnt; ++j) {
+                if (!skip) {
+                    buf.push_back(',');
+                    int k = 0;
+                    if (sub == 'c') k = std::snprintf(tmp, sizeof(tmp), "%d", static_cast<int>(static_cast<int8_t>(s[p])));
+                    else if (sub == 'C') k = std::snprintf(tmp, sizeof(tmp), "%u", static_cast<unsigned>(s[p]));
+                    else if (sub == 's') { int16_t v; std::memcpy(&v, s + p, 2); k = std::snprintf(tmp, sizeof(tmp), "%d", v); }
+                    else if (sub == 'S') { uint16_t v; std::memcpy(&v, s + p, 2); k = std::snprintf(tmp, sizeof(tmp), "%u", v); }
+                    else if (sub == 'i') { int32_t v; std::memcpy(&v, s + p, 4); k = std::snprintf(tmp, sizeof(tmp), "%d", v); }
+                    else if (sub == 'I') { uint32_t v; std::memcpy(&v, s + p, 4); k = std::snprintf(tmp, sizeof(tmp), "%u", v); }
+                    else if (sub == 'f') { float v; std::memcpy(&v, s + p, 4); k = std::snprintf(tmp, sizeof(tmp), "%g", static_cast<double>(v)); }
+                    buf.append(tmp, static_cast<size_t>(k));
+                }
+                p += esz;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+// Format SAM line into text buffer
+inline void append_sam_record(const StadiaIndex& idx, const OutRecord& r, std::string& buf) {
+    char tmp[128];
+    const char* rname = (r.cid >= 0) ? idx.contigs[r.cid].name.c_str() : "*";
+    int32_t pos1 = (r.cid >= 0 && r.pos >= 0) ? (r.pos + 1) : 0;
+    std::string cig_str = (r.cid >= 0 && !r.cigar.empty()) ? cigar_to_string(r.cigar) : "*";
+    const char* rnext = "*";
+    if (r.next_cid >= 0) {
+        rnext = (r.next_cid == r.cid) ? "=" : idx.contigs[r.next_cid].name.c_str();
+    }
+    int32_t pnext1 = (r.next_cid >= 0 && r.next_pos >= 0) ? (r.next_pos + 1) : 0;
+
+    buf += r.qname; buf.push_back('\t');
+    int n = std::snprintf(tmp, sizeof(tmp), "%u\t", static_cast<unsigned>(r.flag));
+    buf.append(tmp, static_cast<size_t>(n));
+    buf += rname; buf.push_back('\t');
+    n = std::snprintf(tmp, sizeof(tmp), "%d\t%u\t", pos1, static_cast<unsigned>(r.mapq));
+    buf.append(tmp, static_cast<size_t>(n));
+    buf += cig_str; buf.push_back('\t');
+    buf += rnext; buf.push_back('\t');
+    n = std::snprintf(tmp, sizeof(tmp), "%d\t%d\t", pnext1, r.tlen);
+    buf.append(tmp, static_cast<size_t>(n));
+    buf += r.seq.empty() ? "*" : r.seq; buf.push_back('\t');
+    buf += r.qual.empty() ? "*" : r.qual;
+
+    if (r.cid >= 0 && !(r.flag & 0x4u)) {
+        n = std::snprintf(tmp, sizeof(tmp), "\tNM:i:%d\tMD:Z:", r.nm);
+        buf.append(tmp, static_cast<size_t>(n));
+        buf += r.md_tag;
+        n = std::snprintf(tmp, sizeof(tmp), "\tAS:i:%d\tXS:i:%d", r.as_score, r.xs_score);
+        buf.append(tmp, static_cast<size_t>(n));
+        if (!r.mc_tag.empty()) {
+            buf += "\tMC:Z:" + r.mc_tag;
+            n = std::snprintf(tmp, sizeof(tmp), "\tMQ:i:%d", r.mq_mate);
+            buf.append(tmp, static_cast<size_t>(n));
+        }
+        if (!r.sa_tag.empty()) {
+            buf += "\tSA:Z:" + r.sa_tag;
+        }
+    }
+    if (!r.rg_id.empty()) {
+        buf += "\tRG:Z:" + r.rg_id;
+    }
+    if (!r.raw_bam_aux.empty()) {
+        append_raw_bam_aux_as_sam(r.raw_bam_aux, r.rg_id, buf);
+    }
+    buf.push_back('\n');
+}
+
+// Format PAF line into text buffer
+inline void append_paf_record(const StadiaIndex& idx, const OutRecord& r, std::string& buf) {
+    if (r.cid < 0 || (r.flag & 0x4u)) return;
+    uint32_t qlen = static_cast<uint32_t>(r.seq.size());
+    uint8_t strand = (r.flag & 0x10u) ? 1u : 0u;
+    uint32_t qbeg = 0, qend = qlen;
+    compute_query_cov(r.cigar, qlen, strand, qbeg, qend);
+    uint32_t aln_blen = cigar_ref_span(r.cigar);
+    uint32_t matches = (aln_blen > static_cast<uint32_t>(r.nm)) ? (aln_blen - static_cast<uint32_t>(r.nm)) : 0u;
+    char tmp[256];
+    int n = std::snprintf(tmp, sizeof(tmp), "\t%u\t%u\t%u\t%c\t",
+                          qlen, qbeg, qend, strand ? '-' : '+');
+    buf += r.qname;
+    buf.append(tmp, static_cast<size_t>(n));
+    buf += idx.contigs[r.cid].name;
+    n = std::snprintf(tmp, sizeof(tmp), "\t%u\t%d\t%d\t%u\t%u\t%u\tNM:i:%d\tAS:i:%d\tcg:Z:",
+                      idx.contigs[r.cid].length, r.pos, r.end_pos, matches, aln_blen,
+                      static_cast<unsigned>(r.mapq), r.nm, r.as_score);
+    buf.append(tmp, static_cast<size_t>(n));
+    buf += cigar_to_string(r.cigar);
+    buf.push_back('\n');
+}
+
+// Standard SAMv1 reg2bin([beg, end)) for BAM & BAI
+inline uint16_t bam_reg2bin(int32_t beg, int32_t end) noexcept {
+    if (beg < 0) return 4680u;
+    if (end <= beg) end = beg + 1;
+    --end;
+    if ((beg >> 14) == (end >> 14)) return static_cast<uint16_t>(((1 << 15) - 1) / 7 + (beg >> 14));
+    if ((beg >> 17) == (end >> 17)) return static_cast<uint16_t>(((1 << 12) - 1) / 7 + (beg >> 17));
+    if ((beg >> 20) == (end >> 20)) return static_cast<uint16_t>(((1 << 9)  - 1) / 7 + (beg >> 20));
+    if ((beg >> 23) == (end >> 23)) return static_cast<uint16_t>(((1 << 6)  - 1) / 7 + (beg >> 23));
+    if ((beg >> 26) == (end >> 26)) return static_cast<uint16_t>(((1 << 3)  - 1) / 7 + (beg >> 26));
+    return 0u;
+}
+
+// Encode binary BAM record (starting with 4-byte block_size LE)
+inline void encode_bam_record(const OutRecord& r, std::vector<uint8_t>& out) {
+    out.clear();
+    const bool mapped = (r.cid >= 0 && !(r.flag & 0x4u));
+    const int32_t refID = mapped ? r.cid : -1;
+    const int32_t pos = mapped ? r.pos : -1;
+    const uint8_t l_read_name = static_cast<uint8_t>(std::min<size_t>(254, r.qname.size()) + 1);
+    const uint16_t bin = mapped ? bam_reg2bin(r.pos, r.end_pos) : 4680u;
+
+    const bool use_cg_tag = mapped && (r.cigar.size() > 65535);
+    const uint16_t n_cigar_op = mapped ? (use_cg_tag ? 2u : static_cast<uint16_t>(r.cigar.size())) : 0u;
+    const int32_t l_seq = static_cast<int32_t>(r.seq.size());
+
+    auto push_u8 = [&](uint8_t v) { out.push_back(v); };
+    auto push_u16 = [&](uint16_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto push_i32 = [&](int32_t v) {
+        uint32_t u = static_cast<uint32_t>(v);
+        out.push_back(static_cast<uint8_t>(u & 0xFFu));
+        out.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+    };
+
+    push_i32(0); // placeholder for block_size
+    push_i32(refID);
+    push_i32(pos);
+    push_u8(l_read_name);
+    push_u8(r.mapq);
+    push_u16(bin);
+    push_u16(n_cigar_op);
+    push_u16(r.flag);
+    push_i32(l_seq);
+    push_i32(r.next_cid);
+    push_i32(r.next_pos);
+    push_i32(r.tlen);
+
+    // read_name + NUL
+    out.insert(out.end(), r.qname.begin(), r.qname.begin() + (l_read_name - 1));
+    push_u8(0);
+
+    // CIGAR
+    if (mapped) {
+        if (!use_cg_tag) {
+            for (uint32_t c : r.cigar) push_i32(static_cast<int32_t>(c));
+        } else {
+            push_i32(static_cast<int32_t>(make_cigar_op(static_cast<uint32_t>(l_seq), CIG_S)));
+            push_i32(static_cast<int32_t>(make_cigar_op(static_cast<uint32_t>(r.end_pos - r.pos), CIG_N)));
+        }
+    }
+
+    // 4-bit packed seq
+    const size_t seq_bytes = static_cast<size_t>((l_seq + 1) / 2);
+    const uint8_t* sp = reinterpret_cast<const uint8_t*>(r.seq.data());
+    for (size_t i = 0; i < seq_bytes; ++i) {
+        uint8_t hi = BAM_SEQ_LUT[sp[2 * i]];
+        uint8_t lo = (2 * i + 1 < static_cast<size_t>(l_seq)) ? BAM_SEQ_LUT[sp[2 * i + 1]] : 0u;
+        push_u8(static_cast<uint8_t>((hi << 4) | lo));
+    }
+
+    // Phred qual (ASCII - 33)
+    for (int32_t i = 0; i < l_seq; ++i) {
+        uint8_t q = (i < static_cast<int32_t>(r.qual.size()) && r.qual[i] >= 33)
+                        ? static_cast<uint8_t>(r.qual[i] - 33)
+                        : 40u;
+        push_u8(q);
+    }
+
+    auto push_tag_i32 = [&](char c0, char c1, int32_t val) {
+        push_u8(static_cast<uint8_t>(c0)); push_u8(static_cast<uint8_t>(c1)); push_u8('i'); push_i32(val);
+    };
+    auto push_tag_str = [&](char c0, char c1, const std::string& val) {
+        push_u8(static_cast<uint8_t>(c0)); push_u8(static_cast<uint8_t>(c1)); push_u8('Z');
+        out.insert(out.end(), val.begin(), val.end()); push_u8(0);
+    };
+    if (mapped) {
+        push_tag_i32('N', 'M', r.nm);
+        if (!r.md_tag.empty()) push_tag_str('M', 'D', r.md_tag);
+        push_tag_i32('A', 'S', r.as_score);
+        push_tag_i32('X', 'S', r.xs_score);
+        if (!r.mc_tag.empty()) {
+            push_tag_str('M', 'C', r.mc_tag);
+            push_tag_i32('M', 'Q', r.mq_mate);
+        }
+        if (!r.sa_tag.empty()) push_tag_str('S', 'A', r.sa_tag);
+        if (use_cg_tag) {
+            push_u8('C'); push_u8('G'); push_u8('B'); push_u8('I');
+            push_i32(static_cast<int32_t>(r.cigar.size()));
+            for (uint32_t c : r.cigar) push_i32(static_cast<int32_t>(c));
+        }
+    }
+    if (!r.rg_id.empty()) push_tag_str('R', 'G', r.rg_id);
+    if (!r.raw_bam_aux.empty()) {
+        if (r.rg_id.empty()) {
+            out.insert(out.end(), r.raw_bam_aux.begin(), r.raw_bam_aux.end());
+        } else {
+            // Skip input RG tag so CLI -R overrides cleanly without duplicate RG!
+            const uint8_t* s = r.raw_bam_aux.data();
+            size_t n = r.raw_bam_aux.size(), p = 0;
+            while (p + 3 <= n) {
+                size_t b = p;
+                bool is_rg = (s[p] == 'R' && s[p + 1] == 'G');
+                char vt = static_cast<char>(s[p + 2]);
+                p += 3;
+                if (vt == 'A' || vt == 'c' || vt == 'C') p += 1;
+                else if (vt == 's' || vt == 'S') p += 2;
+                else if (vt == 'i' || vt == 'I' || vt == 'f') p += 4;
+                else if (vt == 'Z' || vt == 'H') {
+                    while (p < n && s[p] != 0) ++p;
+                    if (p < n) ++p;
+                } else if (vt == 'B' && p + 5 <= n) {
+                    char sub = static_cast<char>(s[p]);
+                    uint32_t cnt = 0; std::memcpy(&cnt, s + p + 1, 4); p += 5;
+                    size_t esz = (sub == 'c' || sub == 'C') ? 1 : ((sub == 's' || sub == 'S') ? 2 : 4);
+                    p += cnt * esz;
+                } else break;
+                if (!is_rg && p <= n) out.insert(out.end(), s + b, s + p);
+            }
+        }
+    }
+
+    // Patch block_size (everything after the first 4 bytes)
+    uint32_t bsz = static_cast<uint32_t>(out.size() - 4);
+    out[0] = static_cast<uint8_t>(bsz & 0xFFu);
+    out[1] = static_cast<uint8_t>((bsz >> 8) & 0xFFu);
+    out[2] = static_cast<uint8_t>((bsz >> 16) & 0xFFu);
+    out[3] = static_cast<uint8_t>((bsz >> 24) & 0xFFu);
+}
+
+
+// Compress <= 65000 uncompressed bytes into a single valid RFC1952 BGZF block
+inline void compress_bgzf_block(const uint8_t* src, uint32_t len, std::vector<uint8_t>& dst, int level = 5) {
+    assert(len <= 65280u);
+    dst.resize(18 + len + 128 + 8);
+    z_stream zs{};
+    deflateInit2(&zs, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    zs.next_in = const_cast<Bytef*>(src);
+    zs.avail_in = len;
+    zs.next_out = dst.data() + 18;
+    zs.avail_out = static_cast<uInt>(dst.size() - 26);
+    int ret = deflate(&zs, Z_FINISH);
+    if (ret != Z_STREAM_END) {
+        // Fallback store uncompressed deflate block if incompressible chunk approached 64K
+        deflateEnd(&zs);
+        z_stream zs0{};
+        deflateInit2(&zs0, 0, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        dst.resize(18 + len + 64 + 8);
+        zs0.next_in = const_cast<Bytef*>(src);
+        zs0.avail_in = len;
+        zs0.next_out = dst.data() + 18;
+        zs0.avail_out = static_cast<uInt>(dst.size() - 26);
+        deflate(&zs0, Z_FINISH);
+        uint32_t csize = static_cast<uint32_t>(zs0.total_out);
+        deflateEnd(&zs0);
+        dst.resize(18 + csize + 8);
+    } else {
+        uint32_t csize = static_cast<uint32_t>(zs.total_out);
+        deflateEnd(&zs);
+        dst.resize(18 + csize + 8);
+    }
+
+    const uint16_t bsize = static_cast<uint16_t>(dst.size() - 1);
+    static const uint8_t hdr[16] = {
+        0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00
+    };
+    std::memcpy(dst.data(), hdr, 16);
+    dst[16] = static_cast<uint8_t>(bsize & 0xFFu);
+    dst[17] = static_cast<uint8_t>((bsize >> 8) & 0xFFu);
+
+    uint32_t crc = static_cast<uint32_t>(crc32(0L, src, len));
+    size_t tr = dst.size() - 8;
+    dst[tr + 0] = static_cast<uint8_t>(crc & 0xFFu);
+    dst[tr + 1] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+    dst[tr + 2] = static_cast<uint8_t>((crc >> 16) & 0xFFu);
+    dst[tr + 3] = static_cast<uint8_t>((crc >> 24) & 0xFFu);
+    dst[tr + 4] = static_cast<uint8_t>(len & 0xFFu);
+    dst[tr + 5] = static_cast<uint8_t>((len >> 8) & 0xFFu);
+    dst[tr + 6] = static_cast<uint8_t>((len >> 16) & 0xFFu);
+    dst[tr + 7] = static_cast<uint8_t>((len >> 24) & 0xFFu);
+}
+
+// On-the-fly SAMv1 BAI (.bam.bai) index builder
+class BaiIndexBuilder {
+public:
+    struct Chunk { uint64_t beg, end; };
+    struct RefIdx {
+        std::vector<std::pair<uint32_t, std::vector<Chunk>>> bins;
+        std::vector<uint64_t> ioffset;
+        uint64_t ref_beg = UINT64_MAX;
+        uint64_t ref_end = 0;
+        uint64_t n_mapped = 0;
+        uint64_t n_unmapped = 0;
+    };
+
+    explicit BaiIndexBuilder(size_t n_ref) : refs_(n_ref) {}
+
+    void add_record(int32_t cid, int32_t pos, int32_t end_pos, uint16_t flag,
+                    uint64_t v_beg, uint64_t v_end) {
+        const bool unmapped = (flag & 0x4u) != 0;
+        if (cid < 0 || static_cast<size_t>(cid) >= refs_.size()) {
+            if (unmapped) ++n_no_coor_;
+            return;
+        }
+        auto& rf = refs_[cid];
+        if (unmapped) {
+            ++rf.n_unmapped;
+            return;
+        }
+        ++rf.n_mapped;
+        rf.ref_beg = std::min(rf.ref_beg, v_beg);
+        rf.ref_end = std::max(rf.ref_end, v_end);
+
+        int32_t ep = std::max(pos + 1, end_pos);
+        uint32_t bin = bam_reg2bin(pos, ep);
+        // Find or insert bin
+        std::vector<Chunk>* vec = nullptr;
+        for (auto& kv : rf.bins) {
+            if (kv.first == bin) { vec = &kv.second; break; }
+        }
+        if (!vec) {
+            rf.bins.emplace_back(bin, std::vector<Chunk>{});
+            vec = &rf.bins.back().second;
+        }
+        if (!vec->empty() && (v_beg <= vec->back().end || (v_beg >> 16) == (vec->back().end >> 16))) {
+            vec->back().end = std::max(vec->back().end, v_end);
+        } else {
+            vec->push_back(Chunk{v_beg, v_end});
+        }
+
+        uint32_t w0 = static_cast<uint32_t>(pos) >> 14;
+        uint32_t w1 = static_cast<uint32_t>(ep - 1) >> 14;
+        if (rf.ioffset.size() <= w1) rf.ioffset.resize(w1 + 1, 0ULL);
+        for (uint32_t w = w0; w <= w1; ++w) {
+            if (rf.ioffset[w] == 0ULL) rf.ioffset[w] = v_beg;
+        }
+    }
+
+    bool write_bai(const std::string& bai_path) {
+        std::string tmp = bai_path + ".tmp." + std::to_string(::getpid());
+        FILE* fp = std::fopen(tmp.c_str(), "wb");
+        if (!fp) return false;
+        auto wr = [&](const void* p, size_t n) { return n == 0 || std::fwrite(p, 1, n, fp) == n; };
+        auto wr_i32 = [&](int32_t v) { return wr(&v, 4); };
+        auto wr_u32 = [&](uint32_t v) { return wr(&v, 4); };
+        auto wr_u64 = [&](uint64_t v) { return wr(&v, 8); };
+
+        if (!wr("BAI\1", 4) || !wr_i32(static_cast<int32_t>(refs_.size()))) {
+            std::fclose(fp); ::unlink(tmp.c_str()); return false;
+        }
+        for (auto& rf : refs_) {
+            std::sort(rf.bins.begin(), rf.bins.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            bool has_meta = (rf.n_mapped > 0 || rf.n_unmapped > 0);
+            int32_t n_bin = static_cast<int32_t>(rf.bins.size()) + (has_meta ? 1 : 0);
+            if (!wr_i32(n_bin)) { std::fclose(fp); ::unlink(tmp.c_str()); return false; }
+            for (const auto& [b, chs] : rf.bins) {
+                if (!wr_u32(b) || !wr_i32(static_cast<int32_t>(chs.size()))) {
+                    std::fclose(fp); ::unlink(tmp.c_str()); return false;
+                }
+                for (const auto& c : chs) {
+                    if (!wr_u64(c.beg) || !wr_u64(c.end)) { std::fclose(fp); ::unlink(tmp.c_str()); return false; }
+                }
+            }
+            if (has_meta) {
+                uint64_t rbeg = (rf.ref_beg == UINT64_MAX) ? 0ULL : rf.ref_beg;
+                if (!wr_u32(37450u) || !wr_i32(2) ||
+                    !wr_u64(rbeg) || !wr_u64(rf.ref_end) ||
+                    !wr_u64(rf.n_mapped) || !wr_u64(rf.n_unmapped)) {
+                    std::fclose(fp); ::unlink(tmp.c_str()); return false;
+                }
+            }
+            // Forward-fill linear index slots (exact HTSlib convention)
+            for (size_t i = 1; i < rf.ioffset.size(); ++i) {
+                if (rf.ioffset[i] == 0ULL) rf.ioffset[i] = rf.ioffset[i - 1];
+            }
+            if (!wr_i32(static_cast<int32_t>(rf.ioffset.size()))) {
+                std::fclose(fp); ::unlink(tmp.c_str()); return false;
+            }
+            for (uint64_t v : rf.ioffset) {
+                if (!wr_u64(v)) { std::fclose(fp); ::unlink(tmp.c_str()); return false; }
+            }
+        }
+        if (!wr_u64(n_no_coor_) || std::fclose(fp) != 0) { ::unlink(tmp.c_str()); return false; }
+        return std::rename(tmp.c_str(), bai_path.c_str()) == 0;
+    }
+
+private:
+    std::vector<RefIdx> refs_;
+    uint64_t n_no_coor_ = 0;
+};
+
+// Parallel BGZF Buffered Writer with exact virtual-offset tracking for on-the-fly BAI!
+class ParallelBgzfBamWriter {
+public:
+    ParallelBgzfBamWriter(FILE* fp, size_t n_ref, int threads)
+        : fp_(fp), bai_(n_ref), threads_(std::max(1, threads)) {
+        cur_uncomp_.reserve(65536);
+    }
+
+    bool write_bam_header(const StadiaIndex& idx, const std::string& rg_line = "") {
+        std::string sam_hdr = "@HD\tVN:1.6\tSO:coordinate\n";
+        char lbuf[64];
+        for (const auto& c : idx.contigs) {
+            sam_hdr += "@SQ\tSN:" + c.name + "\tLN:";
+            int n = std::snprintf(lbuf, sizeof(lbuf), "%u\n", c.length);
+            sam_hdr.append(lbuf, static_cast<size_t>(n));
+        }
+        if (!rg_line.empty()) sam_hdr += rg_line + "\n";
+        sam_hdr += "@PG\tID:stadia\tPN:stadia\tVN:0.1.0\n";
+
+        std::vector<uint8_t> hbytes;
+        auto push_i32 = [&](int32_t v) {
+            uint32_t u = static_cast<uint32_t>(v);
+            hbytes.push_back(static_cast<uint8_t>(u & 0xFFu));
+            hbytes.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+            hbytes.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+            hbytes.push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+        };
+        hbytes.insert(hbytes.end(), {'B', 'A', 'M', '\1'});
+        push_i32(static_cast<int32_t>(sam_hdr.size()));
+        hbytes.insert(hbytes.end(), sam_hdr.begin(), sam_hdr.end());
+        push_i32(static_cast<int32_t>(idx.contigs.size()));
+        for (const auto& c : idx.contigs) {
+            push_i32(static_cast<int32_t>(c.name.size() + 1));
+            hbytes.insert(hbytes.end(), c.name.begin(), c.name.end());
+            hbytes.push_back(0);
+            push_i32(static_cast<int32_t>(c.length));
+        }
+
+        // Write header into its own clean BGZF block(s) so record 0 starts cleanly at uoff=0!
+        size_t p = 0;
+        while (p < hbytes.size()) {
+            uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(64000, hbytes.size() - p));
+            std::vector<uint8_t> comp;
+            compress_bgzf_block(hbytes.data() + p, chunk, comp);
+            if (std::fwrite(comp.data(), 1, comp.size(), fp_) != comp.size()) return false;
+            file_off_ += comp.size();
+            p += chunk;
+        }
+        return true;
+    }
+
+    bool add_sorted_record(const uint8_t* bam_rec, uint32_t rec_len,
+                           int32_t cid, int32_t pos, int32_t end_pos, uint16_t flag) {
+        if (!cur_uncomp_.empty() && cur_uncomp_.size() + rec_len > 64000) {
+            if (!queue_current_block()) return false;
+        }
+        RecMeta rm{cid, pos, end_pos, flag,
+                   pending_blocks_.size(), static_cast<uint32_t>(cur_uncomp_.size()),
+                   0, 0};
+        size_t rem = rec_len;
+        size_t roff = 0;
+        while (rem > 0) {
+            size_t room = 64000 - cur_uncomp_.size();
+            size_t take = std::min(rem, room);
+            cur_uncomp_.insert(cur_uncomp_.end(), bam_rec + roff, bam_rec + roff + take);
+            roff += take;
+            rem -= take;
+            if (rem > 0) {
+                if (!queue_current_block()) return false;
+            }
+        }
+        rm.end_blk_idx = pending_blocks_.size();
+        rm.end_uoff = static_cast<uint32_t>(cur_uncomp_.size());
+        pending_recs_.push_back(rm);
+
+        if (pending_blocks_.size() >= static_cast<size_t>(threads_ * 4)) {
+            if (!cur_uncomp_.empty() && !queue_current_block()) return false;
+            return flush_pending(true);
+        }
+        return true;
+    }
+
+    bool finish(const std::string& bai_path) {
+        if (!cur_uncomp_.empty()) {
+            if (!queue_current_block()) return false;
+        }
+        if (!flush_pending(true)) return false;
+        static const uint8_t eof_blk[28] = {
+            0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0x00, 0x42, 0x43,
+            0x02, 0x00, 0x1b, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        if (std::fwrite(eof_blk, 1, 28, fp_) != 28) return false;
+        file_off_ += 28;
+        return bai_.write_bai(bai_path);
+    }
+
+private:
+    struct RecMeta {
+        int32_t cid, pos, end_pos;
+        uint16_t flag;
+        size_t beg_blk_idx;
+        uint32_t beg_uoff;
+        size_t end_blk_idx;
+        uint32_t end_uoff;
+    };
+
+    FILE* fp_;
+    BaiIndexBuilder bai_;
+    int threads_;
+    uint64_t file_off_ = 0;
+    std::vector<uint8_t> cur_uncomp_;
+    std::vector<std::vector<uint8_t>> pending_blocks_;
+    std::vector<RecMeta> pending_recs_;
+
+    bool queue_current_block() {
+        pending_blocks_.push_back(std::move(cur_uncomp_));
+        cur_uncomp_.clear();
+        cur_uncomp_.reserve(65536);
+        return true;
+    }
+
+    bool flush_pending(bool flush_all_recs) {
+        const size_t nb = pending_blocks_.size();
+        if (nb == 0 && !flush_all_recs) return true;
+
+        std::vector<std::vector<uint8_t>> comp_blks(nb);
+        if (nb > 0) {
+            std::atomic<size_t> next_b{0};
+            auto worker = [&]() {
+                while (true) {
+                    size_t b = next_b.fetch_add(1, std::memory_order_relaxed);
+                    if (b >= nb) break;
+                    compress_bgzf_block(pending_blocks_[b].data(),
+                                        static_cast<uint32_t>(pending_blocks_[b].size()),
+                                        comp_blks[b]);
+                }
+            };
+            int T = std::min<int>(threads_, static_cast<int>(nb));
+            std::vector<pthread_t> ths(T - 1);
+            auto tramp = +[](void* arg) -> void* { (*static_cast<decltype(worker)*>(arg))(); return nullptr; };
+            for (int t = 1; t < T; ++t) pthread_create(&ths[t - 1], nullptr, tramp, &worker);
+            worker();
+            for (int t = 1; t < T; ++t) pthread_join(ths[t - 1], nullptr);
+        }
+
+        std::vector<uint64_t> blk_foff(nb + 1, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            blk_foff[b] = file_off_;
+            if (std::fwrite(comp_blks[b].data(), 1, comp_blks[b].size(), fp_) != comp_blks[b].size()) return false;
+            file_off_ += comp_blks[b].size();
+        }
+        blk_foff[nb] = file_off_;
+
+        // Emit BAI entries for all records whose end_blk_idx <= nb (if end_blk_idx == nb && end_uoff > 0, keep for next batch!)
+        std::vector<RecMeta> carry;
+        for (auto& r : pending_recs_) {
+            if (!flush_all_recs && r.end_blk_idx == nb && r.end_uoff > 0) {
+                // Wait: r's start block might be < nb! Store resolved v_beg if needed — even simpler:
+                // only flush at clean record boundaries! Notice queue_current_block() is called BEFORE adding a record
+                // whenever cur_uncomp_.size() + rec_len > 64000, so unless flush_pending was triggered mid-record
+                // (never! we check pending_blocks_.size() AFTER pushing pending_recs_, so cur_uncomp_ holds the tail!),
+                // let's queue cur_uncomp_ right BEFORE flush_pending so ALL pending_recs_ have end_blk_idx < nb or (==nb && uoff==0)!!
+            }
+            uint64_t v_beg = (blk_foff[r.beg_blk_idx] << 16) | r.beg_uoff;
+            uint64_t v_end = (blk_foff[r.end_blk_idx] << 16) | r.end_uoff;
+            bai_.add_record(r.cid, r.pos, r.end_pos, r.flag, v_beg, v_end);
+        }
+        pending_blocks_.clear();
+        pending_recs_.clear();
+        return true;
+    }
+};
+
+
+// Bounded-Memory External Coordinate Sorter for Binary BAM (<= 1.2 GiB arena, k-way spill merge)
+class BoundedBamSorter {
+public:
+    struct SortItem {
+        uint64_t coord_key; // ((uint64_t(tid_order) << 33) | (uint64_t(pos + 1) << 1) | is_rev)
+        uint64_t tie_hash;  // deterministic hash of (qname, flag, pos, as_score) -> order-invariant!
+        int32_t cid;
+        int32_t pos;
+        int32_t end_pos;
+        uint16_t flag;
+        uint32_t rec_len;
+        uint64_t arena_off;
+    };
+
+    BoundedBamSorter(const std::string& out_bam_path, size_t max_arena_bytes = (size_t(1200) << 20))
+        : base_path_(out_bam_path), max_arena_(max_arena_bytes) {
+        arena_.reserve(std::min<size_t>(max_arena_, size_t(64) << 20));
+    }
+
+    ~BoundedBamSorter() {
+        for (const auto& p : spill_files_) ::unlink(p.c_str());
+    }
+
+    bool push(const OutRecord& r, uint32_t n_contigs) {
+        encode_bam_record(r, tmp_rec_);
+        const bool mapped = (r.cid >= 0 && !(r.flag & 0x4u));
+        const uint32_t tid_ord = mapped ? static_cast<uint32_t>(r.cid) : n_contigs;
+        const uint32_t pos_ord = mapped ? static_cast<uint32_t>(r.pos + 1) : 0u;
+        const uint64_t ckey = (static_cast<uint64_t>(tid_ord) << 33) |
+                              (static_cast<uint64_t>(pos_ord) << 1) |
+                              ((r.flag & 0x10u) ? 1ULL : 0ULL);
+        uint64_t th = mix64(0x517CC1B727220A95ULL ^ r.flag ^ (static_cast<uint64_t>(r.cigar.size()) << 16));
+        for (unsigned char ch : r.qname) th = mix64(th ^ ch);
+
+        if (!items_.empty() && arena_.size() + tmp_rec_.size() > max_arena_) {
+            if (!spill_current_run()) return false;
+        }
+        uint64_t off = arena_.size();
+        arena_.insert(arena_.end(), tmp_rec_.begin(), tmp_rec_.end());
+        items_.push_back(SortItem{ckey, th, mapped ? r.cid : -1, mapped ? r.pos : -1,
+                                  mapped ? r.end_pos : -1, r.flag,
+                                  static_cast<uint32_t>(tmp_rec_.size()), off});
+        return true;
+    }
+
+    bool finalize(const StadiaIndex& idx, int threads, const std::string& rg_line = "") {
+        std::string tmp_bam = base_path_ + ".tmp." + std::to_string(::getpid());
+        FILE* fp = std::fopen(tmp_bam.c_str(), "wb");
+        if (!fp) return false;
+
+        ParallelBgzfBamWriter writer(fp, idx.contigs.size(), threads);
+        if (!writer.write_bam_header(idx, rg_line)) {
+            std::fclose(fp); ::unlink(tmp_bam.c_str()); return false;
+        }
+
+        auto cmp_item = [](const SortItem& a, const SortItem& b) {
+            if (a.coord_key != b.coord_key) return a.coord_key < b.coord_key;
+            if (a.tie_hash != b.tie_hash) return a.tie_hash < b.tie_hash;
+            return a.flag < b.flag;
+        };
+
+        if (spill_files_.empty()) {
+            // Fast path: 100% in-RAM sort (zero temporary disk I/O!)
+            std::sort(items_.begin(), items_.end(), cmp_item);
+            for (const auto& it : items_) {
+                if (!writer.add_sorted_record(arena_.data() + it.arena_off, it.rec_len,
+                                              it.cid, it.pos, it.end_pos, it.flag)) {
+                    std::fclose(fp); ::unlink(tmp_bam.c_str()); return false;
+                }
+            }
+            items_.clear();
+            arena_.clear();
+        } else {
+            // Spill final partial run and perform k-way tournament merge!
+            if (!items_.empty() && !spill_current_run()) {
+                std::fclose(fp); ::unlink(tmp_bam.c_str()); return false;
+            }
+            struct RunStream {
+                gzFile gz = nullptr;
+                SortItem hdr{};
+                std::vector<uint8_t> payload;
+                bool next() {
+                    if (gzread(gz, &hdr, sizeof(SortItem)) != static_cast<int>(sizeof(SortItem))) return false;
+                    payload.resize(hdr.rec_len);
+                    return gzread(gz, payload.data(), hdr.rec_len) == static_cast<int>(hdr.rec_len);
+                }
+            };
+            // Multi-pass bounded fan-in merge (<= 32 open files at once, safe even under RLIMIT_NOFILE=64/128!)
+            while (spill_files_.size() > 32) {
+                std::vector<std::string> next_spills;
+                for (size_t g = 0; g < spill_files_.size(); g += 32) {
+                    size_t ge = std::min(spill_files_.size(), g + 32);
+                    std::string mpath = base_path_ + ".tmp." + std::to_string(::getpid()) + ".m" + std::to_string(next_spills.size()) + "_" + std::to_string(spill_files_.size()) + ".gz";
+                    gzFile out_gz = gzopen(mpath.c_str(), "wb1");
+                    if (!out_gz) { std::fclose(fp); ::unlink(tmp_bam.c_str()); return false; }
+                    std::vector<std::unique_ptr<RunStream>> mstreams;
+                    for (size_t idx_s = g; idx_s < ge; ++idx_s) {
+                        auto rs = std::make_unique<RunStream>();
+                        rs->gz = gzopen(spill_files_[idx_s].c_str(), "rb");
+                        if (rs->gz && rs->next()) mstreams.push_back(std::move(rs));
+                        else if (rs->gz) gzclose(rs->gz);
+                    }
+                    auto mcmp = [&](size_t a, size_t b) { return cmp_item(mstreams[b]->hdr, mstreams[a]->hdr); };
+                    std::priority_queue<size_t, std::vector<size_t>, decltype(mcmp)> mpq(mcmp);
+                    for (size_t k = 0; k < mstreams.size(); ++k) mpq.push(k);
+                    while (!mpq.empty()) {
+                        size_t k = mpq.top(); mpq.pop();
+                        auto& s = *mstreams[k];
+                        gzwrite(out_gz, &s.hdr, sizeof(SortItem));
+                        gzwrite(out_gz, s.payload.data(), s.hdr.rec_len);
+                        if (s.next()) mpq.push(k);
+                        else { gzclose(s.gz); s.gz = nullptr; }
+                    }
+                    gzclose(out_gz);
+                    for (size_t idx_s = g; idx_s < ge; ++idx_s) ::unlink(spill_files_[idx_s].c_str());
+                    next_spills.push_back(mpath);
+                }
+                spill_files_ = std::move(next_spills);
+            }
+            std::vector<std::unique_ptr<RunStream>> streams;
+            for (const auto& sp : spill_files_) {
+                auto rs = std::make_unique<RunStream>();
+                rs->gz = gzopen(sp.c_str(), "rb");
+                if (!rs->gz) { std::fclose(fp); ::unlink(tmp_bam.c_str()); return false; }
+                gzbuffer(rs->gz, 1 << 18);
+                if (rs->next()) streams.push_back(std::move(rs));
+                else gzclose(rs->gz);
+            }
+            auto heap_cmp = [&](size_t a, size_t b) {
+                return cmp_item(streams[b]->hdr, streams[a]->hdr); // min-heap!
+            };
+            std::priority_queue<size_t, std::vector<size_t>, decltype(heap_cmp)> pq(heap_cmp);
+            for (size_t k = 0; k < streams.size(); ++k) pq.push(k);
+
+            while (!pq.empty()) {
+                size_t k = pq.top();
+                pq.pop();
+                auto& s = *streams[k];
+                if (!writer.add_sorted_record(s.payload.data(), s.hdr.rec_len,
+                                              s.hdr.cid, s.hdr.pos, s.hdr.end_pos, s.hdr.flag)) {
+                    for (auto& st : streams) if (st->gz) gzclose(st->gz);
+                    std::fclose(fp); ::unlink(tmp_bam.c_str()); return false;
+                }
+                if (s.next()) pq.push(k);
+                else { gzclose(s.gz); s.gz = nullptr; }
+            }
+            for (const auto& sp : spill_files_) ::unlink(sp.c_str());
+            spill_files_.clear();
+        }
+
+        std::string bai_path = base_path_ + ".bai";
+        if (!writer.finish(bai_path) || std::fclose(fp) != 0) {
+            ::unlink(tmp_bam.c_str()); return false;
+        }
+        if (std::rename(tmp_bam.c_str(), base_path_.c_str()) != 0) {
+            ::unlink(tmp_bam.c_str()); return false;
+        }
+        return true;
+    }
+
+private:
+    std::string base_path_;
+    size_t max_arena_;
+    std::vector<uint8_t> arena_;
+    std::vector<SortItem> items_;
+    std::vector<uint8_t> tmp_rec_;
+    std::vector<std::string> spill_files_;
+
+    bool spill_current_run() {
+        std::sort(items_.begin(), items_.end(), [](const SortItem& a, const SortItem& b) {
+            if (a.coord_key != b.coord_key) return a.coord_key < b.coord_key;
+            if (a.tie_hash != b.tie_hash) return a.tie_hash < b.tie_hash;
+            return a.flag < b.flag;
+        });
+        std::string sp = base_path_ + ".tmp." + std::to_string(::getpid()) + ".run" + std::to_string(spill_files_.size()) + ".gz";
+        gzFile gz = gzopen(sp.c_str(), "wb1"); // fast level-1 spill compression
+        if (!gz) return false;
+        gzbuffer(gz, 1 << 20);
+        for (const auto& it : items_) {
+            if (gzwrite(gz, &it, sizeof(SortItem)) != static_cast<int>(sizeof(SortItem)) ||
+                gzwrite(gz, arena_.data() + it.arena_off, it.rec_len) != static_cast<int>(it.rec_len)) {
+                gzclose(gz); ::unlink(sp.c_str()); return false;
+            }
+        }
+        if (gzclose(gz) != Z_OK) { ::unlink(sp.c_str()); return false; }
+        spill_files_.push_back(sp);
+        items_.clear();
+        arena_.clear();
+        return true;
+    }
+};
+
+// Deterministic Order-Preserving Parallel Alignment Pipeline (1t == Nt bit-exact!)
+inline bool run_alignment_pipeline(const StadiaIndex& idx,
+                                   const std::string& q1_path,
+                                   const std::string& q2_path,
+                                   const std::string& out_path,
+                                   int num_threads, const std::string& rg_raw = "") {
+    const bool is_pe = !q2_path.empty();
+    const int T = std::max(1, num_threads);
+    std::string rg_line, rg_id;
+    if (!rg_raw.empty()) {
+        for (size_t i = 0; i < rg_raw.size(); ++i) {
+            if (rg_raw[i] == '\\' && i + 1 < rg_raw.size() && rg_raw[i + 1] == 't') { rg_line.push_back('\t'); ++i; }
+            else rg_line.push_back(rg_raw[i]);
+        }
+        size_t pos_id = rg_line.find("ID:");
+        if (pos_id != std::string::npos) {
+            size_t e = rg_line.find_first_of("\t\r\n", pos_id + 3);
+            rg_id = rg_line.substr(pos_id + 3, (e == std::string::npos) ? std::string::npos : (e - (pos_id + 3)));
+        }
+    }
+
+    FastxReader f1(q1_path, is_pe);
+    if (!f1.ok()) return false;
+    std::unique_ptr<FastxReader> f2;
+    if (is_pe) {
+        f2 = std::make_unique<FastxReader>(q2_path, true);
+        if (!f2->ok()) return false;
+    }
+
+    // Merge uBAM @RG header lines if CLI -R was not passed
+    if (rg_line.empty() && !f1.ubam_rg_headers().empty()) {
+        for (size_t i = 0; i < f1.ubam_rg_headers().size(); ++i) {
+            if (i > 0) rg_line.push_back('\n');
+            rg_line += f1.ubam_rg_headers()[i];
+        }
+    }
+
+    enum class OutFmt { SAM, PAF, BAM };
+    OutFmt fmt = OutFmt::SAM;
+    if (out_path.size() >= 4 && out_path.substr(out_path.size() - 4) == ".bam") fmt = OutFmt::BAM;
+    else if (out_path.size() >= 4 && out_path.substr(out_path.size() - 4) == ".paf") fmt = OutFmt::PAF;
+
+    const bool to_stdout = (out_path == "-" || out_path.empty());
+    std::string tmp_text_path;
+    FILE* text_fp = nullptr;
+    std::unique_ptr<BoundedBamSorter> bam_sorter;
+
+    if (fmt == OutFmt::BAM) {
+        bam_sorter = std::make_unique<BoundedBamSorter>(out_path);
+    } else {
+        if (to_stdout) {
+            text_fp = stdout;
+        } else {
+            tmp_text_path = out_path + ".tmp." + std::to_string(::getpid());
+            text_fp = std::fopen(tmp_text_path.c_str(), "wb");
+            if (!text_fp) return false;
+        }
+        if (fmt == OutFmt::SAM) {
+            std::string hdr = "@HD\tVN:1.6\tSO:unsorted\n";
+            char lbuf[64];
+            for (const auto& c : idx.contigs) {
+                hdr += "@SQ\tSN:" + c.name + "\tLN:";
+                int n = std::snprintf(lbuf, sizeof(lbuf), "%u\n", c.length);
+                hdr.append(lbuf, static_cast<size_t>(n));
+            }
+            if (!rg_line.empty()) hdr += rg_line + "\n";
+            hdr += "@PG\tID:stadia\tPN:stadia\tVN:0.1.0\n";
+            if (std::fwrite(hdr.data(), 1, hdr.size(), text_fp) != hdr.size()) {
+                if (!to_stdout) { std::fclose(text_fp); ::unlink(tmp_text_path.c_str()); }
+                return false;
+            }
+        }
+    }
+
+    WorkerPool pool(T);
+    const size_t BATCH_MAX_ITEMS = 16384;
+    const size_t BATCH_MAX_BASES = (size_t(64) << 20);
+    struct ReadBatch {
+        std::vector<ReadRecord> b1, b2;
+        bool eof = false;
+        bool pe_err = false;
+    };
+    auto fill_batch = [&](ReadBatch& rb) {
+        rb.b1.clear();
+        rb.b2.clear();
+        rb.pe_err = false;
+        size_t batch_bases = 0;
+        ReadRecord r1, r2;
+        while (rb.b1.size() < BATCH_MAX_ITEMS && batch_bases < BATCH_MAX_BASES) {
+            bool ok1 = f1.next(r1);
+            if (is_pe) {
+                bool ok2 = f2->next(r2);
+                if (ok1 != ok2) { rb.pe_err = true; rb.eof = true; break; }
+                if (!ok1) { rb.eof = true; break; }
+                if (r1.name != r2.name) { rb.pe_err = true; rb.eof = true; break; }
+                batch_bases += r1.seq.size() + r2.seq.size();
+                rb.b1.push_back(std::move(r1));
+                rb.b2.push_back(std::move(r2));
+            } else {
+                if (!ok1) { rb.eof = true; break; }
+                batch_bases += r1.seq.size();
+                rb.b1.push_back(std::move(r1));
+            }
+        }
+    };
+
+    ReadBatch cur_rb, next_rb;
+    cur_rb.b1.reserve(BATCH_MAX_ITEMS); next_rb.b1.reserve(BATCH_MAX_ITEMS);
+    if (is_pe) { cur_rb.b2.reserve(BATCH_MAX_ITEMS); next_rb.b2.reserve(BATCH_MAX_ITEMS); }
+    fill_batch(cur_rb);
+    if (cur_rb.pe_err) return false;
+
+    // Single-pass parallel K=512 sequence-canonical min-hash calibration over first window!
+    CalibModel cal;
+    cal.is_pe = is_pe;
+    if (!cur_rb.b1.empty()) {
+        const size_t N0 = cur_rb.b1.size();
+        std::vector<uint64_t> keys(N0);
+        pool.parallel_for(N0, [&](size_t i) {
+            if (is_pe) {
+                uint64_t h1 = canonical_ascii_hash(cur_rb.b1[i].seq);
+                uint64_t h2 = canonical_ascii_hash(cur_rb.b2[i].seq);
+                uint64_t lo = std::min(h1, h2), hi = std::max(h1, h2);
+                keys[i] = mix64(lo ^ mix64(hi + 0x9E3779B97F4A7C15ULL));
+            } else {
+                keys[i] = canonical_ascii_hash(cur_rb.b1[i].seq);
+            }
+        });
+        std::vector<size_t> ord(N0);
+        for (size_t i = 0; i < N0; ++i) ord[i] = i;
+        size_t take_k = std::min<size_t>(512, N0);
+        std::partial_sort(ord.begin(), ord.begin() + take_k, ord.end(), [&](size_t a, size_t b) {
+            if (keys[a] != keys[b]) return keys[a] < keys[b];
+            return cur_rb.b1[a].seq < cur_rb.b1[b].seq;
+        });
+        std::vector<SketchItem> sketch(take_k);
+        for (size_t k = 0; k < take_k; ++k) {
+            size_t idx_i = ord[k];
+            if (is_pe) {
+                uint64_t h1 = canonical_ascii_hash(cur_rb.b1[idx_i].seq);
+                uint64_t h2 = canonical_ascii_hash(cur_rb.b2[idx_i].seq);
+                sketch[k] = SketchItem{keys[idx_i],
+                                       (h1 <= h2) ? cur_rb.b1[idx_i].seq : cur_rb.b2[idx_i].seq,
+                                       (h1 <= h2) ? cur_rb.b2[idx_i].seq : cur_rb.b1[idx_i].seq};
+            } else {
+                sketch[k] = SketchItem{keys[idx_i], cur_rb.b1[idx_i].seq, {}};
+            }
+        }
+        cal = calibrate_from_sketch(idx, sketch, is_pe);
+    }
+
+    std::vector<std::vector<OutRecord>> results;
+    while (!cur_rb.b1.empty()) {
+        // Overlap next-batch FASTQ/gzip read asynchronously while pool aligns cur_rb!
+        pthread_t io_th{};
+        bool launched_io = !cur_rb.eof;
+        struct IoCtx { decltype(fill_batch)* fn; ReadBatch* dst; } io_ctx{&fill_batch, &next_rb};
+        if (launched_io) {
+            auto io_tramp = +[](void* a) -> void* {
+                auto* c = static_cast<IoCtx*>(a);
+                (*c->fn)(*c->dst);
+                return nullptr;
+            };
+            pthread_create(&io_th, nullptr, io_tramp, &io_ctx);
+        } else {
+            next_rb.b1.clear(); next_rb.b2.clear(); next_rb.eof = true;
+        }
+
+        const size_t N = cur_rb.b1.size();
+        results.resize(N);
+        for (size_t i = 0; i < N; ++i) results[i].clear();
+
+        pool.parallel_for(N, [&](size_t i) {
+            if (is_pe) align_paired_end(idx, cal, cur_rb.b1[i], cur_rb.b2[i], results[i]);
+            else align_single_end(idx, cal, cur_rb.b1[i], results[i]);
+            if (!rg_id.empty()) for (auto& r : results[i]) r.rg_id = rg_id;
+        });
+
+        if (launched_io) { pthread_join(io_th, nullptr); if (next_rb.pe_err) { if (!to_stdout && text_fp) { std::fclose(text_fp); ::unlink(tmp_text_path.c_str()); } return false; } }
+
+        // Retire results in strict canonical input order 0..N-1!
+        if (fmt == OutFmt::BAM) {
+            const uint32_t n_ctg = static_cast<uint32_t>(idx.contigs.size());
+            for (size_t i = 0; i < N; ++i) {
+                for (const auto& rec : results[i]) {
+                    if (!bam_sorter->push(rec, n_ctg)) return false;
+                }
+            }
+        } else {
+            std::string out_buf;
+            out_buf.reserve(N * 256);
+            for (size_t i = 0; i < N; ++i) {
+                for (const auto& rec : results[i]) {
+                    if (fmt == OutFmt::SAM) append_sam_record(idx, rec, out_buf);
+                    else append_paf_record(idx, rec, out_buf);
+                }
+            }
+            if (!out_buf.empty() && std::fwrite(out_buf.data(), 1, out_buf.size(), text_fp) != out_buf.size()) {
+                if (!to_stdout) { std::fclose(text_fp); ::unlink(tmp_text_path.c_str()); }
+                return false;
+            }
+        }
+        std::swap(cur_rb.b1, next_rb.b1);
+        std::swap(cur_rb.b2, next_rb.b2);
+        cur_rb.eof = next_rb.eof;
+    }
+
+    if (fmt == OutFmt::BAM) {
+        return bam_sorter->finalize(idx, T, rg_line);
+    } else {
+        if (!to_stdout) {
+            if (std::fclose(text_fp) != 0) { ::unlink(tmp_text_path.c_str()); return false; }
+            if (std::rename(tmp_text_path.c_str(), out_path.c_str()) != 0) {
+                ::unlink(tmp_text_path.c_str()); return false;
+            }
+        }
+        return true;
+    }
+}
+
+} // namespace stadia

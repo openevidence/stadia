@@ -1,11 +1,17 @@
 import os
 import pathlib
+import platform
 import subprocess
-import sys
 from setuptools import setup, find_packages
 from setuptools.command.build_py import build_py as _build_py
+from setuptools.dist import Distribution
 
 ROOT = pathlib.Path(__file__).resolve().parent
+
+
+class BinaryDistribution(Distribution):
+    def has_ext_modules(self):
+        return True
 
 
 class build_py(_build_py):
@@ -19,9 +25,11 @@ class build_py(_build_py):
         bin_dir = ROOT / "python" / "stadia" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         out_bin = bin_dir / "stadia-bin"
+        arch_flags = ["-mavx2", "-mbmi2"] if platform.machine().lower() in ("x86_64", "amd64") else []
         cmd = [
-            cxx, "-O3", "-std=c++20", "-fopenmp", "-Wall", "-Wextra",
-            "-I", str(ROOT / "src"),
+            cxx, "-O3", "-std=c++20", "-pthread", "-Wall", "-Wextra",
+            *arch_flags,
+            "-I", str(ROOT / "src" / "stadia"),
             str(src), "-o", str(out_bin), "-lz",
         ]
         print("Building native STADIA binary:", " ".join(cmd), flush=True)
@@ -34,4 +42,5 @@ setup(
     package_dir={"": "python"},
     package_data={"stadia": ["bin/stadia-bin"]},
     cmdclass={"build_py": build_py},
+    distclass=BinaryDistribution,
 )

@@ -1,390 +1,924 @@
 #pragma once
-
-#include "stadia/common.hpp"
-#include <atomic>
-#include <cmath>
-#include <cstdio>
-#include <deque>
-#include <stdexcept>
-#include <string>
-#include <vector>
+#include "common.hpp"
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace stadia {
 
+// ============================================================================
+// Nested (k=19, k_core=15, s=7) Centered Canonical Open-Syncmer SoA Index
+// ============================================================================
+// - Every seed has exact odd length k=19, centered at offset 9, where the
+//   middle canonical 7-mer S_6 (offset 6..12) is the STRICT minimum among all
+//   13 canonical 7-mers S_0..S_12.
+// - Automatically suppresses all periodic tandem repeats with period P <= 6
+//   (A, AT, CAG, GAAA, TTAGGG, etc.) with zero heuristic masking!
+// - Exact algebraic bijection under BOTH RC(ref) and RC(read).
+// - Packed Structure-of-Arrays (SoA):
+//     rem16[N] (2 bytes) + pos32[N] (4 bytes) = 6 BYTES PER POSTING!
+//   Full 3.1-Gb human GRCh38 (~225M seeds):
+//     0.77 GiB 2-bit genome + 0.125 GiB bucket dir + 1.26 GiB postings = ~2.16 GiB!
+//   Built in a two-pass lock-free atomic bucket count + in-place prefix scatter
+//   with ZERO temporary seed vector spike.
+// ============================================================================
+
 struct ContigInfo {
     std::string name;
-    uint64_t offset = 0;
-    uint32_t len = 0;
+    uint64_t global_offset = 0; // start in 2-bit packed genome [0, total_bases)
+    uint32_t length = 0;
+    uint64_t canon_hash = 0;    // min(hash(seq), hash(RC(seq))) - invariant under RC(ref) & contig shuffle!
+    uint32_t canon_rank = 0;    // deterministic rank by (canon_hash, name)
 };
 
-struct RefGenome {
-    std::vector<ContigInfo> contigs;
-    std::vector<uint64_t> contig_offsets; // size = contigs.size() + 1
-    std::vector<uint8_t> packed2bit;      // 4 bases/byte (A=0, C=1, G=2, T=3; N stored as 0 + tracked in n_runs)
-    std::vector<std::pair<uint64_t, uint64_t>> n_runs; // sorted disjoint [start, end)
-    uint64_t total_len = 0;
+struct AmbigRun {
+    uint64_t start = 0;
+    uint64_t end = 0;
+};
 
-    inline uint8_t get_base_2bit(uint64_t gpos) const noexcept {
-        return (packed2bit[gpos >> 2] >> ((gpos & 3ULL) << 1)) & 3U;
+struct QuerySeed {
+    uint32_t mixed_core30 = 0;
+    uint32_t q_center = 0;
+    uint8_t flank8 = 0;
+    uint8_t sigma = 0;      // 0: forward canonical, 1: RC canonical
+    uint8_t is_sync19 = 0;  // 1 if strict min over all 13 7-mers (k=19), 0 if only central 9 (k=15 fallback)
+    uint8_t pad = 0;
+};
+
+struct RefHit {
+    uint32_t cid = 0;
+    uint32_t r_center = 0;
+    uint8_t sigma = 0;
+};
+
+class Smer7Table {
+public:
+    std::array<uint32_t, 16384> h{};
+    Smer7Table() {
+        for (uint32_t x = 0; x < 16384; ++x) {
+            uint64_t m = mix64(0x9E3779B97F4A7C15ULL ^ x);
+            h[x] = static_cast<uint32_t>(m >> 32) | 1u;
+        }
+    }
+};
+
+inline const Smer7Table& smer7_lut() {
+    static const Smer7Table tbl;
+    return tbl;
+}
+
+// Zero-heap-allocation O(n) query syncmer extractor (uses 32-slot L1 stack ring, 0 bytes malloc even on 250-Mb chromosomes!)
+inline void extract_query_syncmers(const uint8_t* seq04, uint32_t n, std::vector<QuerySeed>& out) {
+    out.clear();
+    if (n < 15) return;
+    if (out.capacity() < n / 7 + 8) out.reserve(n / 7 + 8);
+    const auto& lut = smer7_lut().h;
+
+    uint32_t ring_h[32];
+    uint32_t ring_v[32];
+    uint64_t ring_f15[32];
+    uint64_t ring_r15[32];
+    for (int k = 0; k < 32; ++k) {
+        ring_h[k] = UINT32_MAX;
+        ring_v[k] = 0;
+        ring_f15[k] = 0;
+        ring_r15[k] = 0;
     }
 
-    bool is_n(uint64_t gpos) const noexcept {
-        if (n_runs.empty()) return false;
-        auto it = std::upper_bound(
-            n_runs.begin(), n_runs.end(), gpos,
-            [](uint64_t p, const std::pair<uint64_t, uint64_t>& r) { return p < r.second; }
-        );
-        return (it != n_runs.end() && gpos >= it->first && gpos < it->second);
-    }
+    uint32_t f7 = 0, r7 = 0, v = 0;
+    uint64_t f15 = 0, r15 = 0;
+    const uint32_t limit = n + 2; // +2 flush steps so centers c = n-9 and c = n-8 emit their 15-mers!
 
-    void extract_subseq(int32_t cid, int64_t start, int64_t end, std::string& out) const {
-        const auto& c = contigs[static_cast<size_t>(cid)];
-        if (start < 0) start = 0;
-        if (end > static_cast<int64_t>(c.len)) end = c.len;
-        if (end <= start) {
-            out.clear();
-            return;
+    for (uint32_t i = 0; i < limit; ++i) {
+        uint8_t b = (i < n) ? seq04[i] : 4u;
+        const uint32_t slot = i & 31u;
+        if (b >= 4) {
+            v = 0; f7 = 0; r7 = 0; f15 = 0; r15 = 0;
+            ring_h[slot] = UINT32_MAX;
+            ring_v[slot] = 0;
+        } else {
+            f7 = ((f7 << 2) | b) & 0x3FFFu;
+            r7 = (r7 >> 2) | (static_cast<uint32_t>(3u ^ b) << 12);
+            f15 = ((f15 << 2) | b) & 0x3FFFFFFFULL;
+            r15 = (r15 >> 2) | (static_cast<uint64_t>(3u ^ b) << 28);
+            ++v;
+            ring_v[slot] = v;
+            ring_f15[slot] = f15;
+            ring_r15[slot] = r15;
+            ring_h[slot] = (v >= 7) ? lut[(f7 < r7) ? f7 : r7] : UINT32_MAX;
         }
-        const size_t n = static_cast<size_t>(end - start);
-        out.resize(n);
-        const uint64_t base = c.offset + static_cast<uint64_t>(start);
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = BIT2NT[get_base_2bit(base + i)];
-        }
-        if (!n_runs.empty()) {
-            const uint64_t gend = base + n;
-            auto it = std::upper_bound(
-                n_runs.begin(), n_runs.end(), base,
-                [](uint64_t p, const std::pair<uint64_t, uint64_t>& r) { return p < r.second; }
-            );
-            while (it != n_runs.end() && it->first < gend) {
-                uint64_t lo = std::max(base, it->first);
-                uint64_t hi = std::min(gend, it->second);
-                for (uint64_t p = lo; p < hi; ++p) {
-                    out[static_cast<size_t>(p - base)] = 'N';
+
+        if (i >= 9) {
+            const uint32_t c = i - 9;
+            if (c < 7 || c + 7 >= n) continue;
+            const uint32_t e15 = i - 2; // c + 7
+            if (ring_v[e15 & 31u] < 15) continue;
+
+            const uint32_t mid = i - 6; // c + 3 (end of middle 7-mer [c-3 .. c+3])
+            const uint32_t hc = ring_h[mid & 31u];
+            if (hc >= ring_h[(mid - 1) & 31u] || hc >= ring_h[(mid + 1) & 31u]) continue;
+
+            bool ok15 = true;
+            for (int d = -4; d <= 4; ++d) {
+                if (d == 0) continue;
+                if (hc >= ring_h[static_cast<uint32_t>(static_cast<int32_t>(mid) + d) & 31u]) {
+                    ok15 = false;
+                    break;
                 }
-                ++it;
+            }
+            if (!ok15) continue;
+
+            const uint64_t cf15 = ring_f15[e15 & 31u];
+            const uint64_t cr15 = ring_r15[e15 & 31u];
+            const uint8_t sigma = (cf15 < cr15) ? 0u : 1u;
+            const uint32_t core30 = static_cast<uint32_t>((sigma == 0) ? cf15 : cr15);
+
+            bool ok19 = false;
+            uint8_t flank8 = 0;
+            if (i < n && ring_v[slot] >= 19) {
+                if (hc < ring_h[(mid - 6) & 31u] && hc < ring_h[(mid - 5) & 31u] &&
+                    hc < ring_h[(mid + 5) & 31u] && hc < ring_h[(mid + 6) & 31u]) {
+                    ok19 = true;
+                    uint8_t bL0 = seq04[c - 9], bL1 = seq04[c - 8];
+                    uint8_t bR0 = seq04[c + 8], bR1 = seq04[c + 9];
+                    if (sigma == 0) {
+                        flank8 = static_cast<uint8_t>((bL0 << 6) | (bL1 << 4) | (bR0 << 2) | bR1);
+                    } else {
+                        flank8 = static_cast<uint8_t>(((3u ^ bR1) << 6) | ((3u ^ bR0) << 4) |
+                                                      ((3u ^ bL1) << 2) | (3u ^ bL0));
+                    }
+                }
+            }
+
+            out.push_back(QuerySeed{mix30(core30), c, flank8, sigma, static_cast<uint8_t>(ok19 ? 1u : 0u), static_cast<uint8_t>(0u)});
+        }
+    }
+}
+
+class StadiaIndex {
+public:
+    static constexpr uint64_t MAGIC = 0x3149545344415453ULL; // "STADSTI1"
+
+    uint64_t total_bases = 0;
+    uint64_t num_seeds = 0;
+    uint32_t bucket_bits = 17; // 17 (<33.5 Mb -> 512 KiB dir) or 25 (>=33.5 Mb -> 128 MiB dir)
+    bool is_mmapped = false;
+
+    std::vector<ContigInfo> contigs;
+    std::vector<uint64_t> contig_ends; // sorted global end offsets for binary search
+    std::vector<AmbigRun> ambig_runs;
+    std::vector<uint64_t> ambig_block64_mask; // 1 bit per 64-bp block if block overlaps any N
+
+    // Owned buffers (when built in-memory)
+    std::vector<uint8_t> owned_pac;
+    std::vector<uint32_t> owned_buckets;
+    std::vector<uint16_t> owned_rem16;
+    std::vector<uint32_t> owned_pos32;
+
+    // Pointers (point either to owned_* or mmap region!)
+    const uint8_t* pac_ptr = nullptr;
+    const uint32_t* buckets_ptr = nullptr;
+    const uint16_t* rem16_ptr = nullptr;
+    const uint32_t* pos32_ptr = nullptr;
+
+    void* mmap_addr = nullptr;
+    size_t mmap_len = 0;
+
+    ~StadiaIndex() {
+        if (mmap_addr && mmap_addr != MAP_FAILED) {
+            munmap(mmap_addr, mmap_len);
+        }
+    }
+
+    // Unpack 1 base (0..4) at global coordinate gpos
+    inline uint8_t get_base_global(uint64_t gpos) const noexcept {
+        uint64_t blk = gpos >> 6;
+        if ((ambig_block64_mask[blk >> 6] >> (blk & 63u)) & 1ULL) {
+            if (is_ambig_slow(gpos)) return 4u;
+        }
+        uint8_t byte = pac_ptr[gpos >> 2];
+        return (byte >> ((gpos & 3u) << 1)) & 3u;
+    }
+
+    bool is_ambig_slow(uint64_t gpos) const noexcept {
+        auto it = std::upper_bound(
+            ambig_runs.begin(), ambig_runs.end(), gpos,
+            [](uint64_t p, const AmbigRun& r) { return p < r.start; });
+        if (it == ambig_runs.begin()) return false;
+        --it;
+        return gpos >= it->start && gpos < it->end;
+    }
+
+    // Extract reference slice [r_start, r_end) on contig cid into 0..4 buffer (super fast 4-base byte unpack!)
+    void extract_ref_slice(uint32_t cid, uint32_t r_start, uint32_t r_end, std::vector<uint8_t>& out) const {
+        const uint32_t len = r_end - r_start;
+        out.resize(len);
+        if (len == 0) return;
+        const uint64_t g0 = contigs[cid].global_offset + r_start;
+        const uint64_t g1 = g0 + len;
+        uint8_t* dst = out.data();
+
+        // Fast unpack 4 bases per byte from pac_ptr
+        uint64_t g = g0;
+        size_t i = 0;
+        while (i < len && (g & 3ULL) != 0) {
+            dst[i++] = (pac_ptr[g >> 2] >> ((g & 3ULL) << 1)) & 3u;
+            ++g;
+        }
+        const size_t vec_end = i + ((len - i) & ~size_t(3));
+        const uint8_t* p = pac_ptr + (g >> 2);
+        for (; i < vec_end; i += 4, ++p) {
+            uint8_t b = *p;
+            dst[i + 0] = b & 3u;
+            dst[i + 1] = (b >> 2) & 3u;
+            dst[i + 2] = (b >> 4) & 3u;
+            dst[i + 3] = (b >> 6) & 3u;
+        }
+        g = g0 + i;
+        while (i < len) {
+            dst[i++] = (pac_ptr[g >> 2] >> ((g & 3ULL) << 1)) & 3u;
+            ++g;
+        }
+
+        // Overlay any N runs intersecting [g0, g1) — O(1) via 64-bp block mask!
+        uint64_t blk_s = g0 >> 6;
+        uint64_t blk_e = (g1 - 1) >> 6;
+        bool any_n = false;
+        for (uint64_t b64 = blk_s; b64 <= blk_e; ++b64) {
+            if ((ambig_block64_mask[b64 >> 6] >> (b64 & 63u)) & 1ULL) {
+                any_n = true;
+                break;
+            }
+        }
+        if (any_n) {
+            auto it = std::upper_bound(
+                ambig_runs.begin(), ambig_runs.end(), g0,
+                [](uint64_t pos, const AmbigRun& r) { return pos < r.end; });
+            for (; it != ambig_runs.end() && it->start < g1; ++it) {
+                uint64_t s = std::max(g0, it->start);
+                uint64_t e = std::min(g1, it->end);
+                for (uint64_t x = s; x < e; ++x) dst[x - g0] = 4u;
             }
         }
     }
 
-    inline std::pair<int32_t, uint32_t> locate(uint64_t gpos) const noexcept {
-        auto it = std::upper_bound(contig_offsets.begin(), contig_offsets.end(), gpos);
-        int32_t cid = static_cast<int32_t>(it - contig_offsets.begin()) - 1;
-        return {cid, static_cast<uint32_t>(gpos - contig_offsets[static_cast<size_t>(cid)])};
+    inline uint32_t global_to_contig(uint64_t gpos, uint32_t& local_pos) const noexcept {
+        if (contigs.size() == 1) {
+            local_pos = static_cast<uint32_t>(gpos);
+            return 0;
+        }
+        auto it = std::upper_bound(contig_ends.begin(), contig_ends.end(), gpos);
+        uint32_t cid = static_cast<uint32_t>(it - contig_ends.begin());
+        local_pos = static_cast<uint32_t>(gpos - contigs[cid].global_offset);
+        return cid;
     }
 
-    void load_fasta(const std::string& path) {
-        gzFile gz = gzopen(path.c_str(), "rb");
-        if (!gz) throw std::runtime_error("Cannot open reference FASTA: " + path);
+    // Packing specification for (rem16, pos32):
+    // Mode Large (bucket_bits == 25, supports total_bases up to 2^34 = 17.18 Gb):
+    //   bucket = mixed_core30 >> 5 (25 bits)
+    //   core_rem5 = mixed_core30 & 31 (5 bits)
+    //   rem_key13 = (core_rem5 << 8) | flank8 (13 bits)
+    //   rem16 = (rem_key13 << 3) | (sigma << 2) | ((gpos >> 32) & 3)
+    //   pos32 = uint32_t(gpos)
+    // Mode Small (bucket_bits == 17, total_bases < 2^25 = 33.55 Mb -> 512 KiB bucket table):
+    //   bucket = mixed_core30 >> 13 (17 bits)
+    //   core_rem13 = mixed_core30 & 0x1FFF (13 bits)
+    //   rem16 = (core_rem13 << 3) | (sigma << 2) | ((flank8 >> 6) & 3)
+    //   pos32 = ((uint32_t(flank8 & 0x3F)) << 26) | uint32_t(gpos & 0x03FFFFFFu)
+    // Notice: in BOTH modes, rem16 >> 3 is the core_rem (plus flank8 in Large mode), sorted ascending!
+
+    static inline void pack_posting(uint32_t bucket_bits, uint32_t mixed_core30, uint8_t flank8,
+                                    uint8_t sigma, uint64_t gpos,
+                                    uint32_t& bucket, uint16_t& r16, uint32_t& p32) noexcept {
+        if (bucket_bits == 25) {
+            bucket = mixed_core30 >> 5;
+            uint16_t key13 = static_cast<uint16_t>(((mixed_core30 & 31u) << 8) | flank8);
+            r16 = static_cast<uint16_t>((key13 << 3) | ((sigma & 1u) << 2) | ((gpos >> 32) & 3ULL));
+            p32 = static_cast<uint32_t>(gpos);
+        } else {
+            bucket = mixed_core30 >> 13;
+            uint16_t core13 = static_cast<uint16_t>(mixed_core30 & 0x1FFFu);
+            r16 = static_cast<uint16_t>((core13 << 3) | ((sigma & 1u) << 2) | ((flank8 >> 6) & 3u));
+            p32 = (static_cast<uint32_t>(flank8 & 0x3Fu) << 26) | static_cast<uint32_t>(gpos & 0x03FFFFFFu);
+        }
+    }
+
+    static inline void unpack_posting(uint32_t bucket_bits, uint16_t r16, uint32_t p32,
+                                      uint32_t& core_rem, uint8_t& flank8, uint8_t& sigma, uint64_t& gpos) noexcept {
+        sigma = (r16 >> 2) & 1u;
+        if (bucket_bits == 25) {
+            uint16_t key13 = r16 >> 3;
+            core_rem = key13 >> 8;
+            flank8 = static_cast<uint8_t>(key13 & 0xFFu);
+            gpos = (static_cast<uint64_t>(r16 & 3u) << 32) | p32;
+        } else {
+            core_rem = r16 >> 3;
+            flank8 = static_cast<uint8_t>(((r16 & 3u) << 6) | (p32 >> 26));
+            gpos = p32 & 0x03FFFFFFu;
+        }
+    }
+
+    // Count exact occurrences of a 19-mer (or 15-mer if match_15mer_only) using SIMD scan!
+    // And retrieve up to max_occ hits into `hits`. Returns total count in index (for IDF weighting!).
+    uint32_t query_seed(uint32_t mixed_core30, uint8_t flank8, bool match_19mer,
+                        uint32_t max_occ, std::vector<RefHit>& hits) const {
+        if (bucket_bits == 25) {
+            const uint32_t b = mixed_core30 >> 5;
+            const uint32_t beg = buckets_ptr[b];
+            const uint32_t end = buckets_ptr[b + 1];
+            if (beg == end) return 0;
+
+            const uint32_t core5 = mixed_core30 & 31u;
+            if (match_19mer) {
+                const uint16_t target_hi13 = static_cast<uint16_t>(((core5 << 8) | flank8) << 3);
+                // Binary search / SIMD scan inside tiny bucket (avg 7 elements!)
+                uint32_t cnt = 0;
+                uint32_t i = beg;
+#if defined(__AVX2__)
+                if (end - beg >= 16) {
+                    const __m256i vmask = _mm256_set1_epi16(static_cast<int16_t>(0xFFF8u));
+                    const __m256i vtarg = _mm256_set1_epi16(static_cast<int16_t>(target_hi13));
+                    for (; i + 16 <= end; i += 16) {
+                        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rem16_ptr + i));
+                        __m256i vm = _mm256_and_si256(v, vmask);
+                        __m256i cmp = _mm256_cmpeq_epi16(vm, vtarg);
+                        uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(cmp));
+                        if (m != 0) {
+                            while (m) {
+                                uint32_t bit = static_cast<uint32_t>(__builtin_ctz(m));
+                                uint32_t idx = i + (bit >> 1);
+                                ++cnt;
+                                if (cnt <= max_occ) {
+                                    uint16_t r16 = rem16_ptr[idx];
+                                    uint64_t gpos = (static_cast<uint64_t>(r16 & 3u) << 32) | pos32_ptr[idx];
+                                    uint32_t lpos = 0;
+                                    uint32_t cid = global_to_contig(gpos, lpos);
+                                    hits.push_back(RefHit{cid, lpos, static_cast<uint8_t>((r16 >> 2) & 1u)});
+                                }
+                                m &= ~(3u << bit);
+                            }
+                        }
+                    }
+                }
+#endif
+                for (; i < end; ++i) {
+                    uint16_t r16 = rem16_ptr[i];
+                    if ((r16 & 0xFFF8u) == target_hi13) {
+                        ++cnt;
+                        if (cnt <= max_occ) {
+                            uint64_t gpos = (static_cast<uint64_t>(r16 & 3u) << 32) | pos32_ptr[i];
+                            uint32_t lpos = 0;
+                            uint32_t cid = global_to_contig(gpos, lpos);
+                            hits.push_back(RefHit{cid, lpos, static_cast<uint8_t>((r16 >> 2) & 1u)});
+                        }
+                    }
+                }
+                if (cnt > max_occ) {
+                    // Frequency exceeded threshold: discard partial subset so result is permutation-independent!
+                    hits.resize(hits.size() - max_occ);
+                }
+                return cnt;
+            } else {
+                // 15-mer fallback in the EXACT SAME bucket: match top 5 bits (bits 15..11 of rem16)!
+                const uint16_t target_hi5 = static_cast<uint16_t>(core5 << 11);
+                uint32_t cnt = 0;
+                const size_t orig_sz = hits.size();
+                for (uint32_t i = beg; i < end; ++i) {
+                    uint16_t r16 = rem16_ptr[i];
+                    if ((r16 & 0xF800u) == target_hi5) {
+                        ++cnt;
+                        if (cnt <= max_occ) {
+                            uint64_t gpos = (static_cast<uint64_t>(r16 & 3u) << 32) | pos32_ptr[i];
+                            uint32_t lpos = 0;
+                            uint32_t cid = global_to_contig(gpos, lpos);
+                            hits.push_back(RefHit{cid, lpos, static_cast<uint8_t>((r16 >> 2) & 1u)});
+                        }
+                    }
+                }
+                if (cnt > max_occ) hits.resize(orig_sz);
+                return cnt;
+            }
+        } else {
+            // Small genome mode (bucket_bits == 17)
+            const uint32_t b = mixed_core30 >> 13;
+            const uint32_t beg = buckets_ptr[b];
+            const uint32_t end = buckets_ptr[b + 1];
+            if (beg == end) return 0;
+            const uint16_t target_core13 = static_cast<uint16_t>((mixed_core30 & 0x1FFFu) << 3);
+            uint32_t cnt = 0;
+            const size_t orig_sz = hits.size();
+            for (uint32_t i = beg; i < end; ++i) {
+                uint16_t r16 = rem16_ptr[i];
+                if ((r16 & 0xFFF8u) != target_core13) continue;
+                uint32_t p32 = pos32_ptr[i];
+                if (match_19mer) {
+                    uint8_t fl = static_cast<uint8_t>(((r16 & 3u) << 6) | (p32 >> 26));
+                    if (fl != flank8) continue;
+                }
+                ++cnt;
+                if (cnt <= max_occ) {
+                    uint64_t gpos = p32 & 0x03FFFFFFu;
+                    uint32_t lpos = 0;
+                    uint32_t cid = global_to_contig(gpos, lpos);
+                    hits.push_back(RefHit{cid, lpos, static_cast<uint8_t>((r16 >> 2) & 1u)});
+                }
+            }
+            if (cnt > max_occ) hits.resize(orig_sz);
+            return cnt;
+        }
+    }
+
+    // Build index in-memory from FASTA (.fa or .fa.gz) with bounded single-pass atomic count + scatter!
+    bool build_from_fasta(const std::string& fasta_path, int num_threads) {
+        gzFile gz = gzopen(fasta_path.c_str(), "rb");
+        if (!gz) return false;
         gzbuffer(gz, 1 << 20);
 
         contigs.clear();
-        contig_offsets.clear();
-        packed2bit.clear();
-        n_runs.clear();
-        total_len = 0;
+        ambig_runs.clear();
+        owned_pac.clear();
 
-        std::vector<char> buf(1 << 20);
-        bool in_n = false;
-        uint64_t n_start = 0;
+        // Pre-reserve pac roughly from file size if uncompressed
+        struct stat st{};
+        if (stat(fasta_path.c_str(), &st) == 0 && st.st_size > 0) {
+            bool is_gz = fasta_path.size() >= 3 && fasta_path.substr(fasta_path.size() - 3) == ".gz";
+            size_t est_bases = is_gz ? static_cast<size_t>(st.st_size) * 3 : static_cast<size_t>(st.st_size);
+            owned_pac.reserve(est_bases / 4 + 1024);
+        }
 
-        auto flush_n = [&]() {
-            if (in_n) {
-                n_runs.emplace_back(n_start, total_len);
-                in_n = false;
-            }
-        };
-
+        uint64_t gpos = 0;
+        bool in_ambig = false;
+        uint64_t ambig_start = 0;
         std::string cur_name;
-        uint64_t cur_offset = 0;
-        bool has_contig = false;
+        uint64_t cur_start = 0;
 
         auto finish_contig = [&]() {
-            if (has_contig) {
-                flush_n();
+            if (!cur_name.empty()) {
                 ContigInfo ci;
-                ci.name = std::move(cur_name);
-                ci.offset = cur_offset;
-                ci.len = static_cast<uint32_t>(total_len - cur_offset);
+                ci.name = cur_name;
+                ci.global_offset = cur_start;
+                ci.length = static_cast<uint32_t>(gpos - cur_start);
                 contigs.push_back(std::move(ci));
             }
         };
 
-        bool at_line_start = true;
-        bool in_header = false;
-        bool header_got_space = false;
-
-        while (true) {
-            int nread = gzread(gz, buf.data(), static_cast<unsigned>(buf.size()));
-            if (nread < 0) {
-                gzclose(gz);
-                throw std::runtime_error("Error reading reference FASTA: " + path);
+        std::vector<char> line_buf(1 << 20);
+        uint8_t cur_byte = 0;
+        while (gzgets(gz, line_buf.data(), static_cast<int>(line_buf.size())) != nullptr) {
+            char* s = line_buf.data();
+            if (s[0] == '>') {
+                // Header line (consume until newline if very long)
+                size_t slen = std::strlen(s);
+                bool has_nl = (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r'));
+                finish_contig();
+                // Parse first whitespace-delimited token after '>'
+                size_t p = 1;
+                while (s[p] && s[p] != ' ' && s[p] != '\t' && s[p] != '\r' && s[p] != '\n') ++p;
+                cur_name.assign(s + 1, p - 1);
+                cur_start = gpos;
+                while (!has_nl && gzgets(gz, line_buf.data(), static_cast<int>(line_buf.size())) != nullptr) {
+                    size_t l2 = std::strlen(line_buf.data());
+                    has_nl = (l2 > 0 && (line_buf[l2 - 1] == '\n' || line_buf[l2 - 1] == '\r'));
+                }
+                continue;
             }
-            if (nread == 0) break;
-            for (int i = 0; i < nread; ++i) {
-                char ch = buf[static_cast<size_t>(i)];
-                if (ch == '\r') continue;
-                if (ch == '\n') {
-                    at_line_start = true;
-                    in_header = false;
-                    header_got_space = false;
-                    continue;
-                }
-                if (at_line_start && ch == '>') {
-                    finish_contig();
-                    cur_name.clear();
-                    cur_offset = total_len;
-                    has_contig = true;
-                    in_header = true;
-                    header_got_space = false;
-                    at_line_start = false;
-                    continue;
-                }
-                at_line_start = false;
-                if (in_header) {
-                    if (ch == ' ' || ch == '\t') {
-                        header_got_space = true;
-                    } else if (!header_got_space) {
-                        cur_name.push_back(ch);
-                    }
-                    continue;
-                }
-                if (ch == ' ' || ch == '\t') continue;
-                uint8_t b = base2bit(ch);
-                if ((total_len & 3ULL) == 0ULL) {
-                    packed2bit.push_back(0);
-                }
-                if (b < 4) {
-                    flush_n();
-                    packed2bit.back() |= static_cast<uint8_t>(b << ((total_len & 3ULL) << 1));
+            for (char* p = s; *p; ++p) {
+                unsigned char ch = static_cast<unsigned char>(*p);
+                if (ch <= ' ') continue;
+                uint8_t b = BASE_LUT[ch];
+                uint8_t b2 = (b < 4) ? b : 0u; // deterministic 'A' placeholder in pac, masked by ambig_runs
+                if (b >= 4) {
+                    if (!in_ambig) { in_ambig = true; ambig_start = gpos; }
                 } else {
-                    if (!in_n) {
-                        in_n = true;
-                        n_start = total_len;
+                    if (in_ambig) {
+                        ambig_runs.push_back(AmbigRun{ambig_start, gpos});
+                        in_ambig = false;
                     }
                 }
-                total_len++;
+                uint32_t shift = static_cast<uint32_t>((gpos & 3ULL) << 1);
+                if (shift == 0) cur_byte = b2;
+                else cur_byte |= static_cast<uint8_t>(b2 << shift);
+                if ((gpos & 3ULL) == 3ULL) {
+                    owned_pac.push_back(cur_byte);
+                    cur_byte = 0;
+                }
+                ++gpos;
             }
         }
+        if (in_ambig) ambig_runs.push_back(AmbigRun{ambig_start, gpos});
+        if ((gpos & 3ULL) != 0ULL) owned_pac.push_back(cur_byte);
         finish_contig();
         gzclose(gz);
 
-        contig_offsets.resize(contigs.size() + 1);
+        if (contigs.empty() || gpos == 0) return false;
+        total_bases = gpos;
+        pac_ptr = owned_pac.data();
+
+        // Build 64-bp block ambiguity bitmask
+        uint64_t n_blocks64 = (total_bases + 63ULL) >> 6;
+        ambig_block64_mask.assign((n_blocks64 + 63ULL) >> 6, 0ULL);
+        for (const auto& ar : ambig_runs) {
+            if (ar.end <= ar.start) continue;
+            uint64_t b0 = ar.start >> 6;
+            uint64_t b1 = (ar.end - 1) >> 6;
+            for (uint64_t b = b0; b <= b1; ++b) {
+                ambig_block64_mask[b >> 6] |= (1ULL << (b & 63u));
+            }
+        }
+
+        contig_ends.resize(contigs.size());
         for (size_t i = 0; i < contigs.size(); ++i) {
-            contig_offsets[i] = contigs[i].offset;
+            contig_ends[i] = contigs[i].global_offset + contigs[i].length;
         }
-        contig_offsets[contigs.size()] = total_len;
-        packed2bit.shrink_to_fit();
-        n_runs.shrink_to_fit();
-    }
-};
 
-struct MinEntry {
-    uint64_t h;
-    uint32_t pos;
-    uint8_t strand;
-    bool emitted;
-};
-
-// Exact RC-symmetric sliding-window minimizer extractor over any sequence (callback gets (h, pos, strand))
-template <typename BaseFn, typename EmitFn>
-static inline void extract_symmetric_minimizers(uint32_t len, int w, BaseFn&& get_base, EmitFn&& emit) {
-    if (len < static_cast<uint32_t>(KMER_K)) return;
-    const uint64_t k_mask = MASK34;
-    const int shift_rc = (KMER_K - 1) * 2;
-
-    std::deque<MinEntry> dq;
-    uint64_t fwd = 0, rc = 0;
-    uint32_t valid = 0;
-
-    auto flush_short = [&]() {
-        if (!dq.empty() && valid >= static_cast<uint32_t>(KMER_K) &&
-            valid < static_cast<uint32_t>(KMER_K + w - 1)) {
-            uint64_t min_h = dq.front().h;
-            for (auto& e : dq) {
-                if (e.h > min_h) break;
-                if (!e.emitted) {
-                    emit(e.h, e.pos, e.strand);
-                    e.emitted = true;
+        // Compute canonical contig hash & rank (for contig-order & RC(ref) invariant tie-breaking!)
+        {
+            std::vector<uint8_t> tmp;
+            for (size_t i = 0; i < contigs.size(); ++i) {
+                // Hash first+middle+last up to 64 kb symmetrically if huge, or full contig if <= 256 kb
+                uint32_t L = contigs[i].length;
+                if (L <= 262144) {
+                    extract_ref_slice(static_cast<uint32_t>(i), 0, L, tmp);
+                    contigs[i].canon_hash = canonical_seq_hash(tmp.data(), tmp.size());
+                } else {
+                    std::vector<uint8_t> ends_buf;
+                    extract_ref_slice(static_cast<uint32_t>(i), 0, 65536, tmp);
+                    ends_buf.insert(ends_buf.end(), tmp.begin(), tmp.end());
+                    extract_ref_slice(static_cast<uint32_t>(i), L - 65536, L, tmp);
+                    ends_buf.insert(ends_buf.end(), tmp.begin(), tmp.end());
+                    contigs[i].canon_hash = canonical_seq_hash(ends_buf.data(), ends_buf.size()) ^ mix64(L);
                 }
             }
+            std::vector<uint32_t> order(contigs.size());
+            for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                if (contigs[a].canon_hash != contigs[b].canon_hash)
+                    return contigs[a].canon_hash < contigs[b].canon_hash;
+                return contigs[a].name < contigs[b].name;
+            });
+            for (uint32_t r = 0; r < order.size(); ++r) contigs[order[r]].canon_rank = r;
         }
-        dq.clear();
-        valid = 0;
-        fwd = 0;
-        rc = 0;
-    };
 
-    for (uint32_t i = 0; i < len; ++i) {
-        uint8_t b = get_base(i);
-        if (b >= 4) {
-            flush_short();
-            continue;
-        }
-        fwd = ((fwd << 2) | static_cast<uint64_t>(b)) & k_mask;
-        rc = (rc >> 2) | (static_cast<uint64_t>(3U - b) << shift_rc);
-        valid++;
-        if (valid >= static_cast<uint32_t>(KMER_K)) {
-            uint32_t kpos = i - static_cast<uint32_t>(KMER_K - 1);
-            uint8_t strand = (fwd > rc) ? 1U : 0U;
-            uint64_t canon = strand ? rc : fwd;
-            uint64_t h = mix34(canon);
+        bucket_bits = (total_bases >= (1ULL << 25)) ? 25u : 17u;
+        const size_t n_buckets = (size_t(1) << bucket_bits);
+        owned_buckets.assign(n_buckets + 1, 0u);
 
-            while (!dq.empty() && dq.back().h > h) {
-                dq.pop_back();
+        // Partition reference into work chunks across contigs (disjoint ranges of center c in [9, L-10])
+        struct SliceTask {
+            uint32_t cid;
+            uint32_t c_beg; // inclusive center on contig
+            uint32_t c_end; // exclusive center on contig
+        };
+        std::vector<SliceTask> slices;
+        const uint32_t CHUNK_BP = 4u * 1024u * 1024u; // 4 Mb chunks
+        for (uint32_t cid = 0; cid < contigs.size(); ++cid) {
+            uint32_t L = contigs[cid].length;
+            if (L < 19) continue;
+            for (uint32_t cb = 9; cb <= L - 10; cb += CHUNK_BP) {
+                uint32_t ce = std::min(L - 9, cb + CHUNK_BP);
+                slices.push_back(SliceTask{cid, cb, ce});
             }
-            dq.push_back({h, kpos, strand, false});
+        }
 
-            if (valid >= static_cast<uint32_t>(KMER_K + w - 1)) {
-                uint32_t wstart = kpos - static_cast<uint32_t>(w - 1);
-                while (!dq.empty() && dq.front().pos < wstart) {
-                    dq.pop_front();
+        const int T = std::max(1, num_threads);
+
+        // Helper lambda scanning one SliceTask on 2-bit packed genome directly
+        auto scan_slice = [&](const SliceTask& sl, auto&& emit_fn) {
+            // Decode [c_beg - 9, c_end + 9) = [c_beg - 9, (c_end - 1) + 10)
+            const uint32_t r0 = sl.c_beg - 9;
+            const uint32_t r1 = sl.c_end + 9;
+            const uint32_t slen = r1 - r0;
+            std::vector<uint8_t> buf;
+            extract_ref_slice(sl.cid, r0, r1, buf);
+            const uint8_t* seq = buf.data();
+            const auto& lut = smer7_lut().h;
+
+            // Rolling 16-entry ring buffer of canonical 7-mer hashes! Zero heap alloc!
+            uint32_t ring[16];
+            for (int k = 0; k < 16; ++k) ring[k] = UINT32_MAX;
+
+            uint64_t f19 = 0, r19 = 0;
+            uint32_t f7 = 0, r7 = 0;
+            uint32_t v = 0;
+            const uint64_t c_global_base = contigs[sl.cid].global_offset + r0;
+
+            for (uint32_t i = 0; i < slen; ++i) {
+                uint8_t b = seq[i];
+                if (b >= 4) {
+                    v = 0; f19 = 0; r19 = 0; f7 = 0; r7 = 0;
+                    ring[i & 15u] = UINT32_MAX;
+                    continue;
                 }
-                uint64_t min_h = dq.front().h;
-                for (auto& e : dq) {
-                    if (e.h > min_h) break;
-                    if (!e.emitted) {
-                        emit(e.h, e.pos, e.strand);
-                        e.emitted = true;
+                f19 = ((f19 << 2) | b) & ((1ULL << 38) - 1ULL);
+                r19 = (r19 >> 2) | (static_cast<uint64_t>(3u ^ b) << 36);
+                f7 = static_cast<uint32_t>(f19) & 0x3FFFu;
+                r7 = (r7 >> 2) | (static_cast<uint32_t>(3u ^ b) << 12);
+                ++v;
+                if (v >= 7) {
+                    uint32_t c7 = (f7 < r7) ? f7 : r7;
+                    ring[i & 15u] = lut[c7]; // 7-mer ending at i
+                } else {
+                    ring[i & 15u] = UINT32_MAX;
+                }
+                if (v >= 19) {
+                    // 19-mer ends at i, center is i - 9, 13 7-mers end at i - 12 .. i, middle ends at i - 6!
+                    uint32_t hc = ring[(i - 6) & 15u];
+                    if (hc < ring[(i - 7) & 15u] && hc < ring[(i - 5) & 15u]) {
+                        bool ok = true;
+                        for (uint32_t end_j = i - 12; end_j <= i; ++end_j) {
+                            if (end_j == i - 6) continue;
+                            if (hc >= ring[end_j & 15u]) { ok = false; break; }
+                        }
+                        if (ok) {
+                            uint64_t f15 = (f19 >> 4) & 0x3FFFFFFFULL;
+                            uint64_t r15 = (r19 >> 4) & 0x3FFFFFFFULL;
+                            uint8_t sigma = (f15 < r15) ? 0u : 1u;
+                            uint32_t core30 = static_cast<uint32_t>((sigma == 0) ? f15 : r15);
+                            uint64_t src19 = (sigma == 0) ? f19 : r19;
+                            uint8_t flank8 = static_cast<uint8_t>(((src19 >> 30) & 0xF0u) | (src19 & 0x0Fu));
+                            uint32_t mixed = mix30(core30);
+                            uint64_t g_center = c_global_base + (i - 9);
+                            emit_fn(mixed, flank8, sigma, g_center);
+                        }
                     }
                 }
             }
-        }
-    }
-    flush_short();
-}
-
-// Collision-free exact 17-mer bucketed minimizer index (< 5.2 GiB RAM on 3.1-Gb GRCh38)
-struct MinimizerIndex {
-    int bucket_bits = 24;
-    int rem_bits = 10;
-    uint64_t rem_mask = (1ULL << 10) - 1ULL;
-    uint32_t occ_hard_cap = 1500;
-    std::vector<uint32_t> offsets;
-    std::vector<uint64_t> entries; // (rem << 44) | (strand << 43) | global_pos
-
-    static constexpr uint64_t POS_MASK = (1ULL << 43) - 1ULL;
-    static constexpr uint64_t STRAND_BIT = (1ULL << 43);
-
-    void build(const RefGenome& ref, int threads) {
-        (void)threads;
-        // Bucket bits strictly a function of total genome length (invariant to contig order & RC)
-        uint64_t target_b = std::max<uint64_t>(1ULL << 14, ref.total_len / 8ULL);
-        int bbits = 14;
-        while (bbits < 24 && (1ULL << bbits) < target_b) bbits++;
-        bucket_bits = bbits;
-        rem_bits = 34 - bucket_bits;
-        rem_mask = (1ULL << rem_bits) - 1ULL;
-        occ_hard_cap = static_cast<uint32_t>(std::max<uint64_t>(256ULL, ref.total_len / 2000000ULL));
-
-        const size_t n_buckets = 1ULL << bucket_bits;
-        std::vector<std::atomic<uint32_t>> counts(n_buckets);
-        for (size_t i = 0; i < n_buckets; ++i) counts[i].store(0, std::memory_order_relaxed);
-
-        const int n_ctg = static_cast<int>(ref.contigs.size());
-
-        // Helper to scan contig with N-awareness in O(L)
-        auto scan_contig = [&](int cid, auto&& on_min) {
-            const auto& c = ref.contigs[static_cast<size_t>(cid)];
-            const uint64_t base = c.offset;
-            const uint64_t gend = base + c.len;
-            // Find first N-run overlapping this contig
-            size_t n_idx = static_cast<size_t>(
-                std::upper_bound(
-                    ref.n_runs.begin(), ref.n_runs.end(), base,
-                    [](uint64_t p, const std::pair<uint64_t, uint64_t>& r) { return p < r.second; }
-                ) - ref.n_runs.begin()
-            );
-            auto get_base = [&](uint32_t i) -> uint8_t {
-                uint64_t gp = base + i;
-                while (n_idx < ref.n_runs.size() && ref.n_runs[n_idx].second <= gp) {
-                    n_idx++;
-                }
-                if (n_idx < ref.n_runs.size() && gp >= ref.n_runs[n_idx].first && gp < ref.n_runs[n_idx].second) {
-                    return 4U;
-                }
-                return ref.get_base_2bit(gp);
-            };
-            extract_symmetric_minimizers(c.len, MINIMIZER_W, get_base, [&](uint64_t h, uint32_t lpos, uint8_t strand) {
-                on_min(h, base + lpos, strand);
-            });
-            (void)gend;
         };
 
-        // Pass 1: Count entries per bucket
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
-        for (int cid = 0; cid < n_ctg; ++cid) {
-            scan_contig(cid, [&](uint64_t h, uint64_t /*gpos*/, uint8_t /*strand*/) {
-                size_t b = static_cast<size_t>(h >> rem_bits);
-                counts[b].fetch_add(1, std::memory_order_relaxed);
-            });
+        // Pass 1: Parallel lock-free atomic bucket counting
+        {
+            std::atomic<size_t> next_idx{0};
+            auto worker_p1 = [&](int) {
+                while (true) {
+                    size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= slices.size()) break;
+                    scan_slice(slices[idx], [&](uint32_t mixed, uint8_t, uint8_t, uint64_t) {
+                        uint32_t b = (bucket_bits == 25) ? (mixed >> 5) : (mixed >> 13);
+                        std::atomic_ref<uint32_t>(owned_buckets[b]).fetch_add(1u, std::memory_order_relaxed);
+                    });
+                }
+            };
+            run_parallel(T, worker_p1);
         }
 
-        // Prefix sum
-        offsets.assign(n_buckets + 1, 0);
-        uint64_t total = 0;
+        // Exclusive prefix sum in-place on owned_buckets
+        uint64_t acc = 0;
         for (size_t b = 0; b < n_buckets; ++b) {
-            offsets[b] = static_cast<uint32_t>(total);
-            total += counts[b].load(std::memory_order_relaxed);
+            uint32_t c = owned_buckets[b];
+            owned_buckets[b] = static_cast<uint32_t>(acc);
+            acc += c;
         }
-        offsets[n_buckets] = static_cast<uint32_t>(total);
+        owned_buckets[n_buckets] = static_cast<uint32_t>(acc);
+        num_seeds = acc;
 
-        // Reuse counts as write cursors
-        for (size_t b = 0; b < n_buckets; ++b) {
-            counts[b].store(offsets[b], std::memory_order_relaxed);
+        // Exact single allocation of SoA posting arrays (6 bytes * num_seeds, zero reallocation spike!)
+        owned_rem16.resize(num_seeds);
+        owned_pos32.resize(num_seeds);
+
+        // Pass 2: Parallel scatter using owned_buckets[b] as atomic write cursors!
+        {
+            std::atomic<size_t> next_idx{0};
+            auto worker_p2 = [&](int) {
+                while (true) {
+                    size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= slices.size()) break;
+                    scan_slice(slices[idx], [&](uint32_t mixed, uint8_t flank8, uint8_t sigma, uint64_t g_center) {
+                        uint32_t b = 0, p32 = 0;
+                        uint16_t r16 = 0;
+                        pack_posting(bucket_bits, mixed, flank8, sigma, g_center, b, r16, p32);
+                        uint32_t pos_idx = std::atomic_ref<uint32_t>(owned_buckets[b]).fetch_add(1u, std::memory_order_relaxed);
+                        owned_rem16[pos_idx] = r16;
+                        owned_pos32[pos_idx] = p32;
+                    });
+                }
+            };
+            run_parallel(T, worker_p2);
         }
 
-        entries.resize(static_cast<size_t>(total));
+        // Restore owned_buckets[0..n_buckets] by shifting right by 1 element! (Zero extra 128 MiB cursor buffer!)
+        for (size_t b = n_buckets; b > 0; --b) {
+            owned_buckets[b] = owned_buckets[b - 1];
+        }
+        owned_buckets[0] = 0u;
 
-        // Pass 2: Scatter entries
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
-        for (int cid = 0; cid < n_ctg; ++cid) {
-            scan_contig(cid, [&](uint64_t h, uint64_t gpos, uint8_t strand) {
-                size_t b = static_cast<size_t>(h >> rem_bits);
-                uint64_t rem = h & rem_mask;
-                uint64_t val = (rem << 44) | (static_cast<uint64_t>(strand) << 43) | (gpos & POS_MASK);
-                uint32_t idx = counts[b].fetch_add(1, std::memory_order_relaxed);
-                entries[idx] = val;
-            });
+        // Pass 3: Parallel canonical intra-bucket sort (average 7 elements/bucket -> L1 insertion sort!)
+        // Guarantees:
+        //   (1) rem16 >> 3 sorted ascending for SIMD / fast scan
+        //   (2) exact 1t == 16t determinism
+        //   (3) exact contig-order & RC(ref) canonical ordering inside every bucket!
+        {
+            std::atomic<size_t> next_blk{0};
+            const size_t BLK = 65536;
+            struct Entry {
+                uint16_t r16;
+                uint32_t p32;
+                uint32_t sort_hi; // rem_key
+                uint32_t crank;   // canonical contig rank
+                uint32_t sym_pos; // min(lpos, L - 1 - lpos)
+                uint32_t lpos;
+            };
+            auto worker_sort = [&](int) {
+                std::vector<Entry> tmp;
+                tmp.reserve(256);
+                while (true) {
+                    size_t b0 = next_blk.fetch_add(BLK, std::memory_order_relaxed);
+                    if (b0 >= n_buckets) break;
+                    size_t b1 = std::min(n_buckets, b0 + BLK);
+                    for (size_t b = b0; b < b1; ++b) {
+                        uint32_t beg = owned_buckets[b];
+                        uint32_t end = owned_buckets[b + 1];
+                        uint32_t len = end - beg;
+                        if (len <= 1) continue;
+                        tmp.resize(len);
+                        for (uint32_t k = 0; k < len; ++k) {
+                            uint16_t r16 = owned_rem16[beg + k];
+                            uint32_t p32 = owned_pos32[beg + k];
+                            uint32_t crem = 0; uint8_t fl = 0, sig = 0; uint64_t gp = 0;
+                            unpack_posting(bucket_bits, r16, p32, crem, fl, sig, gp);
+                            uint32_t lp = 0;
+                            uint32_t cid = global_to_contig(gp, lp);
+                            uint32_t L = contigs[cid].length;
+                            uint32_t sp = std::min(lp, L - 1 - lp);
+                            tmp[k] = Entry{r16, p32, (crem << 8) | fl, contigs[cid].canon_rank, sp, lp};
+                        }
+                        std::sort(tmp.begin(), tmp.end(), [](const Entry& a, const Entry& b) {
+                            if (a.sort_hi != b.sort_hi) return a.sort_hi < b.sort_hi;
+                            if (a.crank != b.crank) return a.crank < b.crank;
+                            if (a.sym_pos != b.sym_pos) return a.sym_pos < b.sym_pos;
+                            return a.lpos < b.lpos;
+                        });
+                        for (uint32_t k = 0; k < len; ++k) {
+                            owned_rem16[beg + k] = tmp[k].r16;
+                            owned_pos32[beg + k] = tmp[k].p32;
+                        }
+                    }
+                }
+            };
+            run_parallel(T, worker_sort);
         }
 
-        // Pass 3: Sort every bucket by (rem, gpos)
-        #pragma omp parallel for schedule(static, 4096) num_threads(threads)
-        for (int64_t b = 0; b < static_cast<int64_t>(n_buckets); ++b) {
-            uint32_t lo = offsets[static_cast<size_t>(b)];
-            uint32_t hi = offsets[static_cast<size_t>(b + 1)];
-            if (hi - lo > 1) {
-                std::sort(entries.begin() + lo, entries.begin() + hi);
+        buckets_ptr = owned_buckets.data();
+        rem16_ptr = owned_rem16.data();
+        pos32_ptr = owned_pos32.data();
+        is_mmapped = false;
+        return true;
+    }
+
+    // Save pointer-free cache-line-aligned mmap index (.sti) atomically via temp + rename
+    bool save_sti(const std::string& path) const {
+        std::string tmp_path = path + ".tmp." + std::to_string(::getpid());
+        FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+        if (!fp) return false;
+
+        auto write_exact = [&](const void* p, size_t n) -> bool {
+            return n == 0 || std::fwrite(p, 1, n, fp) == n;
+        };
+        auto align64 = [&]() -> bool {
+            long pos = std::ftell(fp);
+            if (pos < 0) return false;
+            size_t pad = (64 - (static_cast<size_t>(pos) & 63u)) & 63u;
+            static const uint8_t zeros[64] = {0};
+            return write_exact(zeros, pad);
+        };
+
+        uint64_t magic = MAGIC;
+        uint32_t n_ctg = static_cast<uint32_t>(contigs.size());
+        uint32_t n_amb = static_cast<uint32_t>(ambig_runs.size());
+        uint64_t pac_sz = (total_bases + 3ULL) >> 2;
+        if (!write_exact(&magic, 8) ||
+            !write_exact(&total_bases, 8) ||
+            !write_exact(&num_seeds, 8) ||
+            !write_exact(&bucket_bits, 4) ||
+            !write_exact(&n_ctg, 4) ||
+            !write_exact(&n_amb, 4) ||
+            !write_exact(&pac_sz, 8)) {
+            std::fclose(fp); ::unlink(tmp_path.c_str()); return false;
+        }
+        for (const auto& c : contigs) {
+            uint32_t nlen = static_cast<uint32_t>(c.name.size());
+            if (!write_exact(&nlen, 4) || !write_exact(c.name.data(), nlen) ||
+                !write_exact(&c.global_offset, 8) || !write_exact(&c.length, 4) ||
+                !write_exact(&c.canon_hash, 8) || !write_exact(&c.canon_rank, 4)) {
+                std::fclose(fp); ::unlink(tmp_path.c_str()); return false;
             }
         }
+        if (!write_exact(ambig_runs.data(), ambig_runs.size() * sizeof(AmbigRun))) {
+            std::fclose(fp); ::unlink(tmp_path.c_str()); return false;
+        }
+        uint64_t n_bmask = ambig_block64_mask.size();
+        if (!write_exact(&n_bmask, 8) ||
+            !write_exact(ambig_block64_mask.data(), n_bmask * sizeof(uint64_t))) {
+            std::fclose(fp); ::unlink(tmp_path.c_str()); return false;
+        }
+
+        size_t n_buckets = (size_t(1) << bucket_bits) + 1;
+        if (!align64() || !write_exact(pac_ptr, pac_sz) ||
+            !align64() || !write_exact(buckets_ptr, n_buckets * sizeof(uint32_t)) ||
+            !align64() || !write_exact(rem16_ptr, num_seeds * sizeof(uint16_t)) ||
+            !align64() || !write_exact(pos32_ptr, num_seeds * sizeof(uint32_t))) {
+            std::fclose(fp); ::unlink(tmp_path.c_str()); return false;
+        }
+        if (std::fclose(fp) != 0) { ::unlink(tmp_path.c_str()); return false; }
+        if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+            ::unlink(tmp_path.c_str()); return false;
+        }
+        return true;
     }
 
-    // Exact lookup: returns pointer range [beg, end) in entries for hash h = mix34(canon17)
-    inline std::pair<const uint64_t*, const uint64_t*> query_hash(uint64_t h) const noexcept {
-        size_t b = static_cast<size_t>(h >> rem_bits);
-        uint64_t rem = h & rem_mask;
-        const uint64_t* base = entries.data();
-        const uint64_t* lo = base + offsets[b];
-        const uint64_t* hi = base + offsets[b + 1];
-        if (lo == hi) return {lo, lo};
-        uint64_t key_lo = (rem << 44);
-        uint64_t key_hi = ((rem + 1ULL) << 44);
-        const uint64_t* p1 = std::lower_bound(lo, hi, key_lo);
-        if (p1 == hi || (*p1 >> 44) != rem) return {p1, p1};
-        const uint64_t* p2 = std::lower_bound(p1, hi, key_hi);
-        return {p1, p2};
+    // Zero-copy mmap load of .sti index
+    bool load_sti_mmap(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 44) { ::close(fd); return false; }
+        mmap_len = static_cast<size_t>(st.st_size);
+        mmap_addr = ::mmap(nullptr, mmap_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (mmap_addr == MAP_FAILED) { mmap_addr = nullptr; return false; }
+        ::madvise(mmap_addr, mmap_len, MADV_WILLNEED);
+
+        const uint8_t* p = static_cast<const uint8_t*>(mmap_addr);
+        size_t off = 0;
+        auto read_bytes = [&](void* dst, size_t n) -> bool {
+            if (off + n > mmap_len) return false;
+            if (n > 0) std::memcpy(dst, p + off, n);
+            off += n;
+            return true;
+        };
+        auto skip_align64 = [&]() -> bool {
+            off = (off + 63u) & ~size_t(63u);
+            return off <= mmap_len;
+        };
+
+        uint64_t magic = 0, pac_sz = 0;
+        uint32_t n_ctg = 0, n_amb = 0;
+        if (!read_bytes(&magic, 8) || magic != MAGIC ||
+            !read_bytes(&total_bases, 8) ||
+            !read_bytes(&num_seeds, 8) ||
+            !read_bytes(&bucket_bits, 4) ||
+            !read_bytes(&n_ctg, 4) ||
+            !read_bytes(&n_amb, 4) ||
+            !read_bytes(&pac_sz, 8)) return false;
+
+        contigs.resize(n_ctg);
+        contig_ends.resize(n_ctg);
+        for (uint32_t i = 0; i < n_ctg; ++i) {
+            uint32_t nlen = 0;
+            if (!read_bytes(&nlen, 4) || off + nlen > mmap_len) return false;
+            contigs[i].name.assign(reinterpret_cast<const char*>(p + off), nlen);
+            off += nlen;
+            if (!read_bytes(&contigs[i].global_offset, 8) ||
+                !read_bytes(&contigs[i].length, 4) ||
+                !read_bytes(&contigs[i].canon_hash, 8) ||
+                !read_bytes(&contigs[i].canon_rank, 4)) return false;
+            contig_ends[i] = contigs[i].global_offset + contigs[i].length;
+        }
+        ambig_runs.resize(n_amb);
+        if (!read_bytes(ambig_runs.data(), n_amb * sizeof(AmbigRun))) return false;
+        uint64_t n_bmask = 0;
+        if (!read_bytes(&n_bmask, 8)) return false;
+        ambig_block64_mask.resize(n_bmask);
+        if (!read_bytes(ambig_block64_mask.data(), n_bmask * sizeof(uint64_t))) return false;
+
+        size_t n_buckets = (size_t(1) << bucket_bits) + 1;
+        if (!skip_align64() || off + pac_sz > mmap_len) return false;
+        pac_ptr = p + off; off += pac_sz;
+        if (!skip_align64() || off + n_buckets * 4 > mmap_len) return false;
+        buckets_ptr = reinterpret_cast<const uint32_t*>(p + off); off += n_buckets * 4;
+        if (!skip_align64() || off + num_seeds * 2 > mmap_len) return false;
+        rem16_ptr = reinterpret_cast<const uint16_t*>(p + off); off += num_seeds * 2;
+        if (!skip_align64() || off + num_seeds * 4 > mmap_len) return false;
+        pos32_ptr = reinterpret_cast<const uint32_t*>(p + off); off += num_seeds * 4;
+
+        is_mmapped = true;
+        return true;
     }
 
-    // Smooth information-theoretic repeat weight (1.0 for unique, smoothly decaying with log2(occ))
-    inline double seed_weight(uint32_t occ) const noexcept {
-        if (occ == 0 || occ > occ_hard_cap) return 0.0;
-        if (occ == 1) return 1.0;
-        return 1.0 / (1.0 + 0.5 * std::log2(static_cast<double>(occ)));
+private:
+    template <typename Fn>
+    static void run_parallel(int T, Fn&& fn) {
+        if (T <= 1) {
+            fn(0);
+            return;
+        }
+        using FnVal = std::remove_reference_t<Fn>;
+        struct Ctx { FnVal* f; int tid; };
+        std::vector<pthread_t> ths(T - 1);
+        std::vector<Ctx> ctxs(T - 1);
+        auto tramp = +[](void* arg) -> void* {
+            auto* c = static_cast<Ctx*>(arg);
+            (*c->f)(c->tid);
+            return nullptr;
+        };
+        for (int t = 1; t < T; ++t) {
+            ctxs[t - 1] = Ctx{&fn, t};
+            pthread_create(&ths[t - 1], nullptr, tramp, &ctxs[t - 1]);
+        }
+        fn(0);
+        for (int t = 1; t < T; ++t) pthread_join(ths[t - 1], nullptr);
     }
 };
 
