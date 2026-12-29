@@ -1,0 +1,4 @@
+include LICENSE CITATION.cff CHANGELOG.md README.md
+recursive-include src *.hpp *.cpp
+recursive-include figures *.svg *.png
+recursive-exclude python/stadia/bin *

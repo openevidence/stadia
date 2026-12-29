@@ -272,6 +272,7 @@ struct MinimizerIndex {
     static constexpr uint64_t STRAND_BIT = (1ULL << 43);
 
     void build(const RefGenome& ref, int threads) {
+        (void)threads;
         // Bucket bits strictly a function of total genome length (invariant to contig order & RC)
         uint64_t target_b = std::max<uint64_t>(1ULL << 14, ref.total_len / 8ULL);
         int bbits = 14;

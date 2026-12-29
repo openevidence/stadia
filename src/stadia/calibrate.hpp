@@ -56,6 +56,7 @@ static inline CalibrationParams self_calibrate(
     const std::string& q2_path,
     int threads
 ) {
+    (void)threads;
     CalibrationParams cal;
     cal.is_paired = !q2_path.empty();
 
