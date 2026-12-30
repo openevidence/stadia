@@ -110,10 +110,11 @@ def test_r1_b2_exact_repeat_supplementary_mapq(tmp_path: pathlib.Path):
     dupB = rand_dna(rng, 2000)
     uniq = rand_dna(rng, 2000)
     c1 = rand_dna(rng, 3000) + dupA + rand_dna(rng, 3000) + uniq + rand_dna(rng, 3000)
-    c2 = rand_dna(rng, 3000) + dupA + rand_dna(rng, 3000) + dupB + rand_dna(rng, 3000)
+    c2 = rand_dna(rng, 3000) + dupA + rand_dna(rng, 3000)
     c3 = rand_dna(rng, 3000) + dupB + rand_dna(rng, 3000)
+    c4 = rand_dna(rng, 3000) + dupB + rand_dna(rng, 3000)
     ref = tmp_path / "rep_ref.fa"
-    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n>chr3\n{c3}\n", encoding="utf-8")
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n>chr3\n{c3}\n>chr4\n{c4}\n", encoding="utf-8")
 
     # Read 1: repeat pri (dupA) + repeat supp (dupB) -> BOTH must have MAPQ == 0!
     # Read 2: unique pri (uniq) + exact-repeat supp (dupB) -> pri MAPQ == 60, supp MAPQ == 0!

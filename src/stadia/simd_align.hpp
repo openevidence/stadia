@@ -1005,8 +1005,69 @@ inline void align_window_forward(const uint8_t* u, uint32_t nu,
         pins.emplace_back(au, av);
     }
 
+    if (pins.empty() && allow_end_clip && nu >= 11 && nv >= 11 && nu <= 4096 && nv <= 1024) {
+        // Local exact 11-mer diagonal pin finder (used when mate-rescue passes empty_pins with allow_end_clip=true)
+        // Groups exact 11-mer matches by diagonal d = u_pos - v_pos, picks the densest diagonal, and emits collinear pins!
+        std::vector<std::pair<uint32_t, uint32_t>> u_km;
+        u_km.reserve(nu - 10);
+        uint32_t km = 0;
+        uint32_t valid = 0;
+        for (uint32_t i = 0; i < nu; ++i) {
+            if (u[i] < 4) { km = ((km << 2) | u[i]) & 0x3FFFFFu; ++valid; }
+            else { valid = 0; }
+            if (valid >= 11) u_km.emplace_back(km, i - 10u);
+        }
+        std::sort(u_km.begin(), u_km.end());
+        std::vector<std::pair<int32_t, std::pair<uint32_t, uint32_t>>> dhits;
+        km = 0; valid = 0;
+        for (uint32_t j = 0; j < nv; ++j) {
+            if (v[j] < 4) { km = ((km << 2) | v[j]) & 0x3FFFFFu; ++valid; }
+            else { valid = 0; }
+            if (valid >= 11) {
+                uint32_t q0 = j - 10u;
+                auto it = std::lower_bound(u_km.begin(), u_km.end(), std::make_pair(km, 0u));
+                int cnt = 0;
+                while (it != u_km.end() && it->first == km && cnt < 4) {
+                    int32_t diag = static_cast<int32_t>(it->second) - static_cast<int32_t>(q0);
+                    dhits.push_back({diag, {it->second + 5u, q0 + 5u}});
+                    ++it; ++cnt;
+                }
+            }
+        }
+        if (!dhits.empty()) {
+            std::sort(dhits.begin(), dhits.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first < b.first;
+                return a.second.second < b.second.second;
+            });
+            size_t best_b = 0, best_e = 0, cur_b = 0;
+            while (cur_b < dhits.size()) {
+                size_t cur_e = cur_b + 1;
+                while (cur_e < dhits.size() && dhits[cur_e].first - dhits[cur_b].first <= 16) ++cur_e;
+                if (cur_e - cur_b > best_e - best_b) { best_b = cur_b; best_e = cur_e; }
+                // Advance to next distinct diagonal
+                int32_t d0 = dhits[cur_b].first;
+                while (cur_b < dhits.size() && dhits[cur_b].first == d0) ++cur_b;
+            }
+            if (best_e - best_b >= 4) {
+                std::vector<std::pair<uint32_t, uint32_t>> cand;
+                cand.reserve(best_e - best_b);
+                for (size_t k = best_b; k < best_e; ++k) cand.push_back(dhits[k].second);
+                std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                    if (a.second != b.second) return a.second < b.second;
+                    return a.first < b.first;
+                });
+                for (const auto& [au, av] : cand) {
+                    if (!pins.empty() && (au <= pins.back().first + 12 || av <= pins.back().second + 12)) continue;
+                    pins.emplace_back(au, av);
+                }
+            }
+        }
+    }
+
     if (pins.empty()) {
-        dp_2piece_banded_simd(u, nu, v, nv, true, true, 128, out.u_start, out.u_end, out.cigar);
+        uint32_t rve = nv;
+        dp_2piece_banded_simd(u, nu, v, nv, true, true, 128, out.u_start, out.u_end, out.cigar, allow_end_clip, &rve);
+        if (allow_end_clip && rve < nv) push_cigar(out.cigar, nv - rve, CIG_S);
         finalize_align_stats(u, v, out);
         return;
     }
