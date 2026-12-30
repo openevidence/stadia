@@ -15,24 +15,24 @@
       "ok": true,
       "perf": {
         "asm": {
-          "maxrss_kib": 13832,
+          "maxrss_kib": 13988,
           "rc": 0,
-          "wall_s": 0.0531
+          "wall_s": 0.0461
         },
         "hifi": {
-          "maxrss_kib": 13740,
+          "maxrss_kib": 14244,
           "rc": 0,
-          "wall_s": 0.0865
+          "wall_s": 0.0486
         },
         "illumina_pe": {
-          "maxrss_kib": 14756,
+          "maxrss_kib": 22184,
           "rc": 0,
-          "wall_s": 0.0447
+          "wall_s": 0.0593
         },
         "ont": {
-          "maxrss_kib": 14988,
+          "maxrss_kib": 15108,
           "rc": 0,
-          "wall_s": 0.2905
+          "wall_s": 0.1503
         }
       },
       "regimes": {
@@ -111,7 +111,7 @@
         "p0_pe_split_sa": {
           "bam_ok": true,
           "ok": true,
-          "split_pairs_with_0x800_and_SA": "9/12"
+          "split_pairs_with_0x800_and_SA": "12/12"
         },
         "p0_ubam_mm_ml": {
           "acc": "12/12",
@@ -197,24 +197,24 @@
       "sizes": {
         "100k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 12288,
-          "wall_s": 0.0339
+          "maxrss_kib": 13692,
+          "wall_s": 0.0368
         },
         "1200k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 12544,
-          "wall_s": 0.0561
+          "maxrss_kib": 15348,
+          "wall_s": 0.0578
         },
         "400k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 12416,
-          "wall_s": 0.0405
+          "maxrss_kib": 14148,
+          "wall_s": 0.0425
         }
       },
       "total_mapq_ge20_fp": 0
     }
   },
-  "label": "stadia-v0.1.0-spot-gate",
+  "label": "stadia-v0.1.0-r2-gate",
   "pass": true,
-  "timestamp_utc": "2026-12-30T00:17:05.310518+00:00"
+  "timestamp_utc": "2026-12-30T04:03:22.212619+00:00"
 }
