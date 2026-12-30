@@ -1,5 +1,5 @@
 {
-  "cmd": "/data/skein-root-agents/work/stadia_e1/repo/python/stadia/bin/stadia-bin",
+  "cmd": "stadia",
   "failures": [],
   "gates": {
     "gate0_fixtures": {
@@ -15,24 +15,24 @@
       "ok": true,
       "perf": {
         "asm": {
-          "maxrss_kib": 12060,
+          "maxrss_kib": 13832,
           "rc": 0,
-          "wall_s": 0.035
+          "wall_s": 0.0531
         },
         "hifi": {
-          "maxrss_kib": 11540,
+          "maxrss_kib": 13740,
           "rc": 0,
-          "wall_s": 0.0802
+          "wall_s": 0.0865
         },
         "illumina_pe": {
-          "maxrss_kib": 13468,
+          "maxrss_kib": 14756,
           "rc": 0,
-          "wall_s": 0.0277
+          "wall_s": 0.0447
         },
         "ont": {
-          "maxrss_kib": 12584,
+          "maxrss_kib": 14988,
           "rc": 0,
-          "wall_s": 0.3295
+          "wall_s": 0.2905
         }
       },
       "regimes": {
@@ -197,24 +197,24 @@
       "sizes": {
         "100k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 11572,
-          "wall_s": 0.0132
+          "maxrss_kib": 12288,
+          "wall_s": 0.0339
         },
         "1200k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 11536,
-          "wall_s": 0.0463
+          "maxrss_kib": 12544,
+          "wall_s": 0.0561
         },
         "400k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 11540,
-          "wall_s": 0.0207
+          "maxrss_kib": 12416,
+          "wall_s": 0.0405
         }
       },
       "total_mapq_ge20_fp": 0
     }
   },
-  "label": "stadia-v0.1.0-p0-unified",
+  "label": "stadia-v0.1.0-spot-gate",
   "pass": true,
-  "timestamp_utc": "2026-12-29T22:36:57.958185+00:00"
+  "timestamp_utc": "2026-12-30T00:17:05.310518+00:00"
 }
