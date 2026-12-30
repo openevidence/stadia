@@ -1347,17 +1347,30 @@ public:
             if (!items_.empty() && !spill_current_run()) {
                 std::fclose(fp); ::unlink(tmp_bam.c_str()); return false;
             }
+            static constexpr uint32_t SPILL_MAGIC = 0x50535453u; // "STSP"
             struct RunStream {
                 gzFile gz = nullptr;
+                uint64_t expected_recs = 0;
+                uint64_t read_recs = 0;
                 bool clean_eof = false;
-                ~RunStream() { if (gz) { gzclose(gz); gz = nullptr; } }
                 SortItem hdr{};
                 std::vector<uint8_t> payload;
+                ~RunStream() { if (gz) { gzclose(gz); gz = nullptr; } }
+                bool open(const std::string& path) {
+                    gz = gzopen(path.c_str(), "rb");
+                    if (!gz) return false;
+                    gzbuffer(gz, 1 << 18);
+                    uint32_t mag = 0;
+                    if (gzread(gz, &mag, 4) != 4 || mag != SPILL_MAGIC) return false;
+                    if (gzdirect(gz) != 0) return false;
+                    if (gzread(gz, &expected_recs, 8) != 8 || expected_recs == 0) return false;
+                    return true;
+                }
                 bool next() {
                     clean_eof = false;
                     int nr = gzread(gz, &hdr, sizeof(SortItem));
                     if (nr != static_cast<int>(sizeof(SortItem))) {
-                        clean_eof = (nr == 0);
+                        clean_eof = (nr == 0 && read_recs == expected_recs);
                         return false;
                     }
                     payload.resize(hdr.rec_len);
@@ -1365,14 +1378,25 @@ public:
                         clean_eof = false;
                         return false;
                     }
+                    ++read_recs;
                     return true;
                 }
+                bool close_and_verify() {
+                    if (!gz) return false;
+                    int gerr = Z_OK;
+                    gzerror(gz, &gerr);
+                    bool ok = clean_eof && (read_recs == expected_recs) &&
+                              (gzeof(gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                    int crc = gzclose(gz);
+                    gz = nullptr;
+                    return ok && (crc == Z_OK);
+                }
             };
-            // Multi-pass bounded fan-in merge (<= 32 open files at once, checked I/O + RAII cleanup!)
+            // Multi-pass bounded fan-in merge (<= 32 open files at once, exact record-count & magic verified!)
             while (spill_files_.size() > 32) {
                 std::vector<std::string> next_spills;
                 auto cleanup_fail = [&](gzFile og, std::vector<std::unique_ptr<RunStream>>& ms, const std::string& mp_cur) -> bool {
-                    for (auto& st : ms) if (st && st->gz) { gzclose(st->gz); st->gz = nullptr; }
+                    ms.clear(); // RAII closes all open gz handles exactly once
                     if (og) gzclose(og);
                     if (!mp_cur.empty()) ::unlink(mp_cur.c_str());
                     for (const auto& p : next_spills) ::unlink(p.c_str());
@@ -1386,45 +1410,40 @@ public:
                     gzFile out_gz = gzopen(mpath.c_str(), "wb1");
                     std::vector<std::unique_ptr<RunStream>> mstreams;
                     if (!out_gz) return cleanup_fail(nullptr, mstreams, mpath);
+                    uint64_t group_expected = 0;
                     for (size_t idx_s = g; idx_s < ge; ++idx_s) {
                         auto rs = std::make_unique<RunStream>();
-                        rs->gz = gzopen(spill_files_[idx_s].c_str(), "rb");
-                        if (!rs->gz) return cleanup_fail(out_gz, mstreams, mpath);
-                        if (rs->next()) mstreams.push_back(std::move(rs));
-                        else {
-                            int gerr = Z_OK;
-                            gzerror(rs->gz, &gerr);
-                            bool ok_eof = rs->clean_eof && (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
-                            int crc = gzclose(rs->gz);
-                            rs->gz = nullptr;
-                            if (!ok_eof || crc != Z_OK) return cleanup_fail(out_gz, mstreams, mpath);
+                        if (!rs->open(spill_files_[idx_s]) || !rs->next()) {
+                            return cleanup_fail(out_gz, mstreams, mpath);
                         }
+                        group_expected += rs->expected_recs;
+                        mstreams.push_back(std::move(rs));
+                    }
+                    uint32_t mag = SPILL_MAGIC;
+                    if (gzwrite(out_gz, &mag, 4) != 4 || gzwrite(out_gz, &group_expected, 8) != 8) {
+                        return cleanup_fail(out_gz, mstreams, mpath);
                     }
                     auto mcmp = [&](size_t a, size_t b) { return cmp_item(mstreams[b]->hdr, mstreams[a]->hdr); };
                     std::priority_queue<size_t, std::vector<size_t>, decltype(mcmp)> mpq(mcmp);
                     for (size_t k = 0; k < mstreams.size(); ++k) mpq.push(k);
+                    uint64_t written = 0;
                     while (!mpq.empty()) {
                         size_t k = mpq.top(); mpq.pop();
                         auto& s = *mstreams[k];
                         if (gzwrite(out_gz, &s.hdr, sizeof(SortItem)) != static_cast<int>(sizeof(SortItem)) ||
-                            gzwrite(out_gz, s.payload.data(), s.hdr.rec_len) != static_cast<int>(s.hdr.rec_len)) {
+                            (s.hdr.rec_len > 0 && gzwrite(out_gz, s.payload.data(), s.hdr.rec_len) != static_cast<int>(s.hdr.rec_len))) {
                             return cleanup_fail(out_gz, mstreams, mpath);
                         }
-                        if (s.next()) {
-                            mpq.push(k);
-                        } else {
-                            int gerr = Z_OK;
-                            gzerror(s.gz, &gerr);
-                            bool ok_eof = s.clean_eof && (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
-                            int crc = gzclose(s.gz);
-                            s.gz = nullptr;
-                            if (!ok_eof || crc != Z_OK) return cleanup_fail(out_gz, mstreams, mpath);
-                        }
+                        ++written;
+                        if (s.next()) mpq.push(k);
+                        else if (!s.close_and_verify()) return cleanup_fail(out_gz, mstreams, mpath);
                     }
+                    if (written != group_expected) return cleanup_fail(out_gz, mstreams, mpath);
                     if (gzclose(out_gz) != Z_OK) {
                         out_gz = nullptr;
                         return cleanup_fail(nullptr, mstreams, mpath);
                     }
+                    out_gz = nullptr;
                     for (size_t idx_s = g; idx_s < ge; ++idx_s) ::unlink(spill_files_[idx_s].c_str());
                     next_spills.push_back(mpath);
                 }
@@ -1439,19 +1458,8 @@ public:
             };
             for (const auto& sp : spill_files_) {
                 auto rs = std::make_unique<RunStream>();
-                rs->gz = gzopen(sp.c_str(), "rb");
-                if (!rs->gz) return fail_final_merge();
-                gzbuffer(rs->gz, 1 << 18);
-                if (rs->next()) {
-                    streams.push_back(std::move(rs));
-                } else {
-                    int gerr = Z_OK;
-                    gzerror(rs->gz, &gerr);
-                    bool ok_eof = rs->clean_eof && (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
-                    int crc = gzclose(rs->gz);
-                    rs->gz = nullptr;
-                    if (!ok_eof || crc != Z_OK) return fail_final_merge();
-                }
+                if (!rs->open(sp) || !rs->next()) return fail_final_merge();
+                streams.push_back(std::move(rs));
             }
             auto heap_cmp = [&](size_t a, size_t b) {
                 return cmp_item(streams[b]->hdr, streams[a]->hdr); // min-heap!
@@ -1467,16 +1475,8 @@ public:
                                               s.hdr.cid, s.hdr.pos, s.hdr.end_pos, s.hdr.flag)) {
                     return fail_final_merge();
                 }
-                if (s.next()) {
-                    pq.push(k);
-                } else {
-                    int gerr = Z_OK;
-                    gzerror(s.gz, &gerr);
-                    bool ok_eof = s.clean_eof && (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
-                    int crc = gzclose(s.gz);
-                    s.gz = nullptr;
-                    if (!ok_eof || crc != Z_OK) return fail_final_merge();
-                }
+                if (s.next()) pq.push(k);
+                else if (!s.close_and_verify()) return fail_final_merge();
             }
             for (const auto& sp : spill_files_) ::unlink(sp.c_str());
             spill_files_.clear();
@@ -1510,6 +1510,11 @@ private:
         gzFile gz = gzopen(sp.c_str(), "wb1"); // fast level-1 spill compression
         if (!gz) return false;
         gzbuffer(gz, 1 << 20);
+        uint32_t mag = 0x50535453u;
+        uint64_t n_items = static_cast<uint64_t>(items_.size());
+        if (gzwrite(gz, &mag, 4) != 4 || gzwrite(gz, &n_items, 8) != 8) {
+            gzclose(gz); ::unlink(sp.c_str()); return false;
+        }
         for (const auto& it : items_) {
             if (gzwrite(gz, &it, sizeof(SortItem)) != static_cast<int>(sizeof(SortItem)) ||
                 gzwrite(gz, arena_.data() + it.arena_off, it.rec_len) != static_cast<int>(it.rec_len)) {
