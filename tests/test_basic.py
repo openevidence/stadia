@@ -291,9 +291,15 @@ def test_r2_b1_no_supplementary_self_cloning(tmp_path: pathlib.Path):
     rep2 = rand_dna(rng, 655)
     parts.append(f">chr1\n{rand_dna(rng, 2000)}{seg1}{rand_dna(rng, 2000)}\n")
     parts.append(f">chr2\n{rand_dna(rng, 2000)}{seg2}{junc2}{rand_dna(rng, 2000)}\n")
+    def block_mut(s: str) -> str:
+        out = []
+        for i in range(0, len(s), 25):
+            out.append(s[i:i+20])
+            out.append("".join(rng.choice([b for b in "ACGT" if b != ch]) for ch in s[i+20:i+25]))
+        return "".join(out)
     for k in range(25):
-        mut_t = mutate(rng, rep_tail, 0.04, 0.0)
-        mut_r2 = mutate(rng, rep2, 0.04, 0.0)
+        mut_t = block_mut(rep_tail)
+        mut_r2 = block_mut(rep2)
         parts.append(f">rep_{k}\n{rand_dna(rng, 500)}{junc}{mut_t}{rand_dna(rng, 500)}{junc2}{mut_r2}{rand_dna(rng, 500)}\n")
     ref = tmp_path / "clone_ref.fa"
     ref.write_text("".join(parts), encoding="utf-8")
@@ -354,3 +360,76 @@ def test_r2_b2_tandem_vntr_mapq_calibration(tmp_path: pathlib.Path):
 
     false_mq20 = [r for r in recs if r["qname"].startswith("null_vntr_") and (r["flag"] & 0x904) == 0 and r["mapq"] >= 20]
     assert len(false_mq20) == 0, f"VNTR chimeric nulls got {len(false_mq20)} false MAPQ>=20 calls!"
+
+
+def test_r3_b2_tandem_dup_and_intrachr_dup_and_pe_inv(tmp_path: pathlib.Path):
+    """Query-disjoint tandem duplications (DUP), intra-chromosomal DUPs, and PE INV splits MUST be preserved."""
+    rng = random.Random(1010)
+    c1 = rand_dna(rng, 140000)
+    ref = tmp_path / "sv_ref.fa"
+    ref.write_text(f">chr1\n{c1}\n", encoding="utf-8")
+
+    # 1. 15-kb tandem duplication spanning read (tdup_15k_full): [2kb A][15kb B][15kb B][20kb C]
+    tdup_full = c1[10000:12000] + c1[12000:27000] + c1[12000:27000] + c1[27000:47000]
+    # 2. 15-kb intra-chromosomal dispersed duplication inside 100-kb primary span (disp_15k_inside_100k)
+    disp_in = c1[50000:65000] + c1[10000:110000]
+    q = tmp_path / "sv_lr.fq"
+    q.write_text(
+        f"@tdup_15k_full\n{tdup_full}\n+\n{'I'*len(tdup_full)}\n"
+        f"@disp_15k_inside_100k\n{disp_in}\n+\n{'I'*len(disp_in)}\n",
+        encoding="utf-8",
+    )
+    osam = tmp_path / "sv_lr.sam"
+    stadia.align(ref, q, output=osam, threads=2)
+    _, recs = parse_sam_records(osam)
+    for qn in ("tdup_15k_full", "disp_15k_inside_100k"):
+        prims = [r for r in recs if r["qname"] == qn and (r["flag"] & 0x800) == 0]
+        supps = [r for r in recs if r["qname"] == qn and (r["flag"] & 0x800) != 0]
+        assert len(prims) == 1 and "SA" in prims[0]["tags"], f"{qn} lost SA tag: {prims}"
+        assert len(supps) >= 1 and supps[0]["mapq"] == 60, f"{qn} dropped 0x800 DUP supplementary!"
+
+    # 3. PE intra-chromosomal inversion split read + concordant PE XS <= AS scale consistency!
+    r1_fq, r2_fq = tmp_path / "pe_r1.fq", tmp_path / "pe_r2.fq"
+    with r1_fq.open("w") as f1, r2_fq.open("w") as f2:
+        for i in range(20):
+            p = 15000 + i * 400
+            frag = c1[p:p + 350]
+            f1.write(f"@conc_{i}/1\n{frag[:150]}\n+\n{'I'*150}\n")
+            f2.write(f"@conc_{i}/2\n{revcomp(frag[-150:])}\n+\n{'I'*150}\n")
+        inv_r1 = c1[80000:80075] + revcomp(c1[80010:80085])
+        f1.write(f"@pe_inv_split/1\n{inv_r1}\n+\n{'I'*150}\n")
+        f2.write(f"@pe_inv_split/2\n{revcomp(c1[80250:80400])}\n+\n{'I'*150}\n")
+    pe_sam = tmp_path / "sv_pe.sam"
+    stadia.align(ref, r1_fq, r2_fq, output=pe_sam, threads=2)
+    _, precs = parse_sam_records(pe_sam)
+    inv_supps = [r for r in precs if r["qname"] == "pe_inv_split" and (r["flag"] & 0x800) != 0]
+    assert len(inv_supps) >= 1, f"PE intra-chr INV split dropped 0x800: {[r for r in precs if r['qname']=='pe_inv_split']}"
+    for r in precs:
+        if r["qname"].startswith("conc_") and (r["flag"] & 0x904) == 0:
+            as_v = int(r["tags"]["AS"][1])
+            xs_v = int(r["tags"]["XS"][1])
+            assert xs_v <= as_v, f"Concordant PE XS ({xs_v}) exceeded single-mate AS ({as_v})!"
+
+
+def test_r4_whitespace_fastx_and_end_proximal_35bp_del(tmp_path: pathlib.Path):
+    """Whitespace in FASTA/FASTQ lines is stripped cleanly, and >24 bp end-proximal deletions are NOT truncated."""
+    rng = random.Random(2020)
+    c1 = rand_dna(rng, 20000)
+    ref = tmp_path / "ws_ref.fa"
+    ref.write_text(f">chr1\n{c1}\n", encoding="utf-8")
+
+    s_clean = c1[4000:4200]
+    q_ws = tmp_path / "ws.fa"
+    q_ws.write_text(f">ws_read\n{s_clean[:100]}   \n{s_clean[100:150]} {s_clean[150:]}\n", encoding="utf-8")
+    os_ws = tmp_path / "ws.sam"
+    stadia.align(ref, q_ws, output=os_ws, threads=2)
+    _, wrecs = parse_sam_records(os_ws)
+    assert len(wrecs) == 1 and wrecs[0]["cigar"] == "200=" and wrecs[0]["tags"]["NM"] == ("i", "0"), f"Whitespace corrupted read: {wrecs}"
+
+    s_del35 = c1[8000:8115] + c1[8150:8185]
+    q_d35 = tmp_path / "d35.fq"
+    q_d35.write_text(f"@del35_end\n{s_del35}\n+\n{'I'*len(s_del35)}\n", encoding="utf-8")
+    os_d35 = tmp_path / "d35.sam"
+    stadia.align(ref, q_d35, output=os_d35, threads=2)
+    _, drecs = parse_sam_records(os_d35)
+    assert len(drecs) == 1 and "35D" in drecs[0]["cigar"], f"End-proximal 35-bp deletion truncated: {drecs}"

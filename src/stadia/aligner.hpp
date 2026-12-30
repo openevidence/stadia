@@ -47,11 +47,11 @@ inline double null_expected_score(uint64_t total_ref_bases, uint32_t qlen) noexc
     return 2.0 * std::log2(4.0 * g * q);
 }
 
-inline bool passes_mapping_filter(const CandAlign& c, uint64_t total_ref_bases, uint32_t qlen) noexcept {
+inline bool passes_mapping_filter(const CandAlign& c, uint64_t total_ref_bases, uint32_t qlen, uint32_t null_qlen = 0) noexcept {
     uint32_t aln_q = c.q_cov_end > c.q_cov_beg ? (c.q_cov_end - c.q_cov_beg) : 0;
     uint32_t min_aln = std::clamp<uint32_t>(static_cast<uint32_t>(0.42 * qlen), 38u, 200u);
     if (aln_q < min_aln) return false;
-    double s_null = null_expected_score(total_ref_bases, qlen);
+    double s_null = null_expected_score(total_ref_bases, null_qlen ? null_qlen : qlen);
     // Require strong separation above Karlin-Altschul random expectation AND positive per-base density
     double min_sc = std::max(s_null + 34.0, 1.10 * static_cast<double>(aln_q));
     if (c.eff_score < min_sc) return false;
@@ -463,7 +463,7 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
     }
     if (chains.empty() || best_span < static_cast<uint32_t>(0.40 * qlen)) {
         auto& fb_chains = cs.fb_chains;
-        collect_chains(true, 256, fb_chains);
+        collect_chains(true, eff_max_occ, fb_chains);
         chains.insert(chains.end(), fb_chains.begin(), fb_chains.end());
     }
     if (chains.empty()) return;
@@ -510,7 +510,7 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
         if (ovl >= static_cast<int64_t>(0.30 * min_w)) {
             if (aligned_pri >= 1 && !primary_cands.empty() && primary_cands[0].nm <= 1 &&
                 static_cast<int64_t>(ch.score) * 100 < static_cast<int64_t>(top_ch.score) * 55 && ch.anchors.size() < 3) {
-                break;
+                continue;
             }
             bool strong_competitor = (aligned_pri == 0) ||
                                      (static_cast<int64_t>(ch.score) * 100 >= static_cast<int64_t>(top_ch.score) * 45) ||
@@ -566,13 +566,6 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
             }
             return false;
         };
-        auto overlaps_emitted = [&](const CandAlign& x) noexcept -> bool {
-            if (cands_same_locus(primary_cands[0], x)) return true;
-            for (const auto& ex : supp_cands) {
-                if (cands_same_locus(ex, x)) return true;
-            }
-            return false;
-        };
 
         for (size_t ci = 0; ci < chains.size(); ++ci) {
             if (supp_cands.size() >= max_supps) break;
@@ -583,20 +576,11 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
             if (cspan < min_cspan) continue;
             if (overlaps_covered(cqf, cql + 1u, 0.20)) continue;
 
-            // Skip chains whose genomic locus is already emitted as primary or an earlier supplementary
-            bool em_pre = chain_overlaps_cand(ch, primary_cands[0]);
-            if (!em_pre) {
-                for (const auto& ex : supp_cands) {
-                    if (chain_overlaps_cand(ch, ex)) { em_pre = true; break; }
-                }
-            }
-            if (em_pre) continue;
-
             CandAlign sa;
             if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, true, sa, inner_threads)) {
                 uint32_t saln = sa.q_cov_end - sa.q_cov_beg;
-                if (saln >= min_saln && passes_mapping_filter(sa, idx.total_bases, saln) &&
-                    !overlaps_covered(sa.q_cov_beg, sa.q_cov_end, 0.25) && !overlaps_emitted(sa)) {
+                if (saln >= min_saln && passes_mapping_filter(sa, idx.total_bases, saln, qlen) &&
+                    !overlaps_covered(sa.q_cov_beg, sa.q_cov_end, 0.25)) {
                     const uint32_t orig_qb = sa.q_cov_beg;
                     const uint32_t orig_qe = sa.q_cov_end;
 
@@ -616,20 +600,17 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
                         // Require mutual overlap with THIS supplementary segment's own interval!
                         int64_t ovc = static_cast<int64_t>(std::min(orig_qe, ql2 + 1u)) - static_cast<int64_t>(std::max(orig_qb, qf2));
                         if (ovc < static_cast<int64_t>(0.50 * saln)) continue;
-                        // Skip shifted tandem-repeat chains already represented in scomp_alns or emitted loci BEFORE DP!
-                        bool pre_seen = chain_overlaps_cand(c2, primary_cands[0]);
-                        if (!pre_seen) {
-                            for (const auto& ex : supp_cands) if (chain_overlaps_cand(c2, ex)) { pre_seen = true; break; }
-                        }
-                        if (!pre_seen) {
-                            for (const auto& ex : scomp_alns) if (chain_overlaps_cand(c2, ex)) { pre_seen = true; break; }
+                        // Skip shifted tandem-repeat chains already represented inside scomp_alns BEFORE DP!
+                        bool pre_seen = false;
+                        for (const auto& ex : scomp_alns) {
+                            if (chain_overlaps_cand(c2, ex)) { pre_seen = true; break; }
                         }
                         if (pre_seen) continue;
 
                         ++raw_s_tries;
                         CandAlign alt;
                         if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, c2, true, alt, 1)) {
-                            if (overlaps_emitted(alt) || overlaps_covered(alt.q_cov_beg, alt.q_cov_end, 0.25)) continue;
+                            if (overlaps_covered(alt.q_cov_beg, alt.q_cov_end, 0.25)) continue;
                             int64_t ov_alt = static_cast<int64_t>(std::min(orig_qe, alt.q_cov_end)) - static_cast<int64_t>(std::max(orig_qb, alt.q_cov_beg));
                             if (ov_alt < static_cast<int64_t>(0.50 * saln)) continue;
                             bool same_loc = false;
@@ -655,12 +636,10 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
                     sa.is_supp = true;
                     // Always mark the tested tail interval covered so repeat chains cannot re-trigger!
                     covered.emplace_back(orig_qb, orig_qe);
-                    if (!overlaps_emitted(sa)) {
-                        if (sa.q_cov_beg != orig_qb || sa.q_cov_end != orig_qe) {
-                            covered.emplace_back(sa.q_cov_beg, sa.q_cov_end);
-                        }
-                        supp_cands.push_back(std::move(sa));
+                    if (sa.q_cov_beg != orig_qb || sa.q_cov_end != orig_qe) {
+                        covered.emplace_back(sa.q_cov_beg, sa.q_cov_end);
                     }
+                    supp_cands.push_back(std::move(sa));
                 }
             }
         }
@@ -860,7 +839,39 @@ inline OutRecord build_sam_record(const StadiaIndex& idx, const ReadRecord& rd,
         }
     }
     rec.md_tag = compute_md_and_eqx(idx, ca->cid, ca->r_start, ca->r_end, rec.cigar, rec.seq);
-    if (!ca->is_supp) rec.raw_bam_aux = rd.raw_bam_aux;
+    if (!ca->is_supp) {
+        rec.raw_bam_aux = rd.raw_bam_aux;
+    } else if (!rd.raw_bam_aux.empty()) {
+        // Carry RG:Z: from uBAM onto 0x800 supplementaries (omit MM/ML which belong to full-SEQ primary)
+        const uint8_t* src = rd.raw_bam_aux.data();
+        const size_t len = rd.raw_bam_aux.size();
+        size_t p = 0;
+        while (p + 3 <= len) {
+            char t0 = static_cast<char>(src[p]), t1 = static_cast<char>(src[p + 1]);
+            char vt = static_cast<char>(src[p + 2]);
+            size_t next_p = p + 3;
+            if (vt == 'A' || vt == 'c' || vt == 'C') next_p += 1;
+            else if (vt == 's' || vt == 'S') next_p += 2;
+            else if (vt == 'i' || vt == 'I' || vt == 'f') next_p += 4;
+            else if (vt == 'Z' || vt == 'H') {
+                while (next_p < len && src[next_p] != 0) ++next_p;
+                if (next_p < len) ++next_p;
+            } else if (vt == 'B') {
+                if (next_p + 5 > len) break;
+                char sub = static_cast<char>(src[next_p]);
+                uint32_t cnt = 0;
+                std::memcpy(&cnt, src + next_p + 1, 4);
+                size_t esz = (sub == 'c' || sub == 'C') ? 1 : (sub == 's' || sub == 'S') ? 2 : 4;
+                next_p += 5 + static_cast<size_t>(cnt) * esz;
+            } else break;
+            if (next_p > len) break;
+            if (t0 == 'R' && t1 == 'G' && vt == 'Z') {
+                rec.raw_bam_aux.insert(rec.raw_bam_aux.end(), src + p, src + next_p);
+                break;
+            }
+            p = next_p;
+        }
+    }
     return rec;
 }
 
@@ -1108,8 +1119,6 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
         segs.push_back(std::move(prim));
 
         for (auto sc : cand_supps) {
-            if (static_cast<int32_t>(sc.cid) == segs[0].cid &&
-                static_cast<int32_t>(sc.r_end) > segs[0].pos && static_cast<int32_t>(sc.r_start) < segs[0].end_pos) continue;
             uint32_t saln = (sc.q_cov_end > sc.q_cov_beg) ? (sc.q_cov_end - sc.q_cov_beg) : 0u;
             if (saln < min_saln) continue;
             bool q_dup = false;
@@ -1183,10 +1192,18 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
 
         uint16_t f1 = 0x1u | 0x2u | 0x40u | (c2.strand ? 0x20u : 0u);
         uint16_t f2 = 0x1u | 0x2u | 0x80u | (c1.strand ? 0x20u : 0u);
-        int64_t sub_p = (pairs.size() >= 2) ? pairs[1].pair_score : 0;
+        int64_t sub1 = 0, sub2 = 0;
+        for (size_t i = 0; i < h1.size(); ++i) {
+            if (i != pairs[0].i1 && h1[i].score > sub1) sub1 = h1[i].score;
+        }
+        for (size_t i = 0; i < h2.size(); ++i) {
+            if (i != pairs[0].i2 && h2[i].score > sub2) sub2 = h2[i].score;
+        }
+        sub1 = std::min(sub1, c1.score);
+        sub2 = std::min(sub2, c2.score);
 
-        OutRecord o1 = build_sam_record(idx, r1, &c1, f1, sub_p);
-        OutRecord o2 = build_sam_record(idx, r2, &c2, f2, sub_p);
+        OutRecord o1 = build_sam_record(idx, r1, &c1, f1, sub1);
+        OutRecord o2 = build_sam_record(idx, r2, &c2, f2, sub2);
         o1.next_cid = o2.cid; o1.next_pos = o2.pos;
         o2.next_cid = o1.cid; o2.next_pos = o1.pos;
         set_sam_tlen(o1, o2);
@@ -1233,63 +1250,5 @@ struct SketchItem {
     std::string s1;
     std::string s2;
 };
-
-inline CalibModel calibrate_from_sketch(const StadiaIndex& idx, const std::vector<SketchItem>& sketch, bool is_pe) {
-    CalibModel cal;
-    cal.is_pe = is_pe;
-    if (sketch.empty()) return cal;
-
-    int64_t sum_bases = 0;
-    int64_t sum_nm = 0;
-    int64_t n_conf_pe = 0;
-    int64_t sum_isize = 0;
-    int64_t sum_isize_sq = 0;
-
-    for (const auto& item : sketch) {
-        if (!is_pe) {
-            std::vector<CandAlign> pri, supp;
-            find_read_candidates(idx, item.s1, pri, supp);
-            if (!pri.empty() && (pri.size() == 1 || pri[0].score >= pri[1].score + 36)) {
-                uint32_t aln = pri[0].q_cov_end - pri[0].q_cov_beg;
-                sum_bases += aln;
-                sum_nm += pri[0].nm;
-            }
-        } else {
-            std::vector<CandAlign> h1, s1, h2, s2;
-            find_read_candidates(idx, item.s1, h1, s1);
-            find_read_candidates(idx, item.s2, h2, s2);
-            if (!h1.empty() && (h1.size() == 1 || h1[0].score >= h1[1].score + 24) &&
-                !h2.empty() && (h2.size() == 1 || h2[0].score >= h2[1].score + 24)) {
-                sum_bases += (h1[0].q_cov_end - h1[0].q_cov_beg) + (h2[0].q_cov_end - h2[0].q_cov_beg);
-                sum_nm += h1[0].nm + h2[0].nm;
-                if (h1[0].cid == h2[0].cid && h1[0].strand != h2[0].strand) {
-                    const CandAlign& hp = (h1[0].strand == 0) ? h1[0] : h2[0];
-                    const CandAlign& hm = (h1[0].strand == 0) ? h2[0] : h1[0];
-                    if (hm.r_end >= hp.r_start) {
-                        int64_t flen = static_cast<int64_t>(hm.r_end - hp.r_start);
-                        if (flen >= 50 && flen <= 2500) {
-                            ++n_conf_pe;
-                            sum_isize += flen;
-                            sum_isize_sq += flen * flen;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (sum_bases >= 500) {
-        cal.eps_hat = std::clamp(static_cast<double>(sum_nm) / static_cast<double>(sum_bases), 0.0015, 0.12);
-        // Log-likelihood ratio per mismatch (Delta S = 12): ln((1 - eps) / (eps / 3))
-        double llr = std::log((1.0 - cal.eps_hat) / (cal.eps_hat / 3.0));
-        cal.beta_mapq = std::clamp(llr / 12.0, 0.18, 0.50);
-    }
-    if (is_pe && n_conf_pe >= 8) {
-        cal.pe_mu = static_cast<double>(sum_isize) / static_cast<double>(n_conf_pe);
-        double var = static_cast<double>(sum_isize_sq) / static_cast<double>(n_conf_pe) - cal.pe_mu * cal.pe_mu;
-        cal.pe_sigma = std::clamp(std::sqrt(std::max(100.0, var)), 20.0, 300.0);
-    }
-    return cal;
-}
 
 } // namespace stadia

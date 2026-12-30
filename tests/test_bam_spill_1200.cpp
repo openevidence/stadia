@@ -109,5 +109,56 @@ int main(int argc, char** argv) {
     }
     std::fclose(bfp);
     std::cout << "SPILL_1200_CHUNKS_UNDER_ULIMIT_256_PASS: records=" << count << " sorted_bam_and_bai_ok=1\n";
+
+    // Fault-injection regression: corrupt gzip AND mid-record truncated chunk inside >32-chunk merge MUST return false with 0 ASan double-free!
+    for (int mode = 0; mode < 2; ++mode) {
+        std::string fbam = out_bam + (mode == 0 ? ".corrupt_fault.bam" : ".trunc_fault.bam");
+        BoundedBamSorter fs(fbam, 512);
+        for (int i = 0; i < 80; ++i) {
+            OutRecord r;
+            r.qname = "fault_r_" + std::to_string(i);
+            r.cid = 0; r.pos = i * 100; r.end_pos = i * 100 + 100;
+            r.flag = 0; r.mapq = 60;
+            r.cigar = {make_cigar_op(100, CIG_EQ)};
+            r.seq.assign(100, 'A'); r.qual.assign(100, 'I');
+            r.md_tag = "100";
+            assert(fs.push(r, 4));
+        }
+        std::string r0 = fbam + ".tmp." + std::to_string(::getpid()) + ".run0.gz";
+        FILE* cf = std::fopen(r0.c_str(), "wb");
+        assert(cf != nullptr);
+        if (mode == 0) {
+            const uint8_t bad_gz[12] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff};
+            assert(std::fwrite(bad_gz, 1, sizeof(bad_gz), cf) == sizeof(bad_gz));
+        } else {
+            const uint8_t trunc_bytes[18] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18};
+            assert(std::fwrite(trunc_bytes, 1, sizeof(trunc_bytes), cf) == sizeof(trunc_bytes));
+        }
+        std::fclose(cf);
+        bool ok_f = fs.finalize(idx, 2);
+        assert(!ok_f && "Corrupt/truncated >32-chunk spill MUST fail loudly!");
+        std::cout << "FAULT_INJECT_MODE_" << mode << "_OK" << std::endl;
+    }
+
+    // Multi-flush BGZF/BAI regression: >256 BGZF blocks (triggers mid-stream flush_pending with large 70-KB records!)
+    {
+        std::string mbam = out_bam + ".multiflush.bam";
+        BoundedBamSorter ms(mbam, size_t(64) << 20);
+        for (int i = 0; i < 300; ++i) {
+            OutRecord r;
+            r.qname = "big_r_" + std::to_string(i);
+            r.cid = i % 4; r.pos = i * 500; r.end_pos = i * 500 + 70000;
+            r.flag = 0; r.mapq = 60;
+            r.cigar = {make_cigar_op(70000, CIG_EQ)};
+            r.seq.assign(70000, 'C'); r.qual.assign(70000, 'I');
+            r.md_tag = "70000";
+            assert(ms.push(r, 4));
+        }
+        assert(ms.finalize(idx, 2));
+        ::unlink(mbam.c_str());
+        ::unlink((mbam + ".bai").c_str());
+        std::cout << "MULTIFLUSH_320_BGZF_BLOCKS_OK" << std::endl;
+    }
+
     return 0;
 }

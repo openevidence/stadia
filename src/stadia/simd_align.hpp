@@ -230,7 +230,11 @@ inline void dp_2piece_banded_scalar(const uint8_t* u, uint32_t nu,
         std::swap(I2_p, I2_c); std::swap(D2_p, D2_c);
         if (a >= 2) {
             for (int32_t k = spans[a - 2].i0; k <= spans[a - 2].i1; ++k)
-                H_c[k + PAD] = I1_c[k + PAD] = D1_c[k + PAD] = I2_c[k + PAD] = D2_c[k + PAD] = NEG_INF;
+                H_c[k + PAD] = NEG_INF;
+        }
+        if (a >= 1) {
+            for (int32_t k = spans[a - 1].i0; k <= spans[a - 1].i1; ++k)
+                I1_c[k + PAD] = D1_c[k + PAD] = I2_c[k + PAD] = D2_c[k + PAD] = NEG_INF;
         }
     }
 
@@ -571,7 +575,11 @@ inline void dp_2piece_banded_simd(const uint8_t* u, uint32_t nu,
         std::swap(I2_p, I2_c); std::swap(D2_p, D2_c);
         if (a >= 2) {
             for (int32_t k = spans[a - 2].i0; k <= spans[a - 2].i1; ++k)
-                H_c[k + PAD] = I1_c[k + PAD] = D1_c[k + PAD] = I2_c[k + PAD] = D2_c[k + PAD] = NEG_INF;
+                H_c[k + PAD] = NEG_INF;
+        }
+        if (a >= 1) {
+            for (int32_t k = spans[a - 1].i0; k <= spans[a - 1].i1; ++k)
+                I1_c[k + PAD] = D1_c[k + PAD] = I2_c[k + PAD] = D2_c[k + PAD] = NEG_INF;
         }
     }
 
@@ -973,17 +981,7 @@ inline void align_window_forward(const uint8_t* u, uint32_t nu,
                 return;
             }
         }
-        if (!allow_end_clip) {
-            uint32_t sub_s = static_cast<uint32_t>(std::max<int64_t>(0, d_min - 24));
-            uint32_t sub_e = static_cast<uint32_t>(std::min<int64_t>(nu, d_max + static_cast<int64_t>(nv) + 24));
-            if (sub_e > sub_s + nv / 2) {
-                uint32_t loc_s = 0, loc_e = 0;
-                dp_2piece_banded_simd(u + sub_s, sub_e - sub_s, v, nv, true, true, 32, loc_s, loc_e, out.cigar);
-                out.u_start = sub_s + loc_s;
-                finalize_align_stats(u, v, out);
-                return;
-            }
-        }
+
     }
 
     if (!allow_end_clip && nv <= 1000 && nu <= 2000) {

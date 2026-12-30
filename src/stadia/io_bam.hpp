@@ -378,8 +378,17 @@ private:
             const void* nl = std::memchr(start, '\n', avail);
             size_t span = nl ? static_cast<size_t>(static_cast<const char*>(nl) - start) : avail;
             size_t trim = (span > 0 && start[span - 1] == '\r') ? (span - 1) : span;
-            // Fast path: if no internal whitespace, append whole slice in 1 memcpy!
-            dst.append(start, trim);
+            bool has_ws = false;
+            for (size_t k = 0; k < trim; ++k) {
+                if (static_cast<unsigned char>(start[k]) <= 32u) { has_ws = true; break; }
+            }
+            if (!has_ws) {
+                dst.append(start, trim);
+            } else {
+                for (size_t k = 0; k < trim; ++k) {
+                    if (static_cast<unsigned char>(start[k]) > 32u) dst.push_back(start[k]);
+                }
+            }
             pos_ += nl ? (span + 1) : avail;
             if (nl) return;
         }
@@ -525,6 +534,16 @@ private:
     }
 };
 
+// Exact RC-symmetric bounded center slice (<= 4,096 bp) for calibration so 64-Mb assemblies never copy/align twice!
+inline std::string calib_center_slice(const std::string& seq) {
+    static constexpr size_t MAX_CAL_BP = 4096;
+    const size_t n = seq.size();
+    if (n <= MAX_CAL_BP) return seq;
+    const size_t len = MAX_CAL_BP - (n & 1u); // matches parity of n -> n - (off + len) == off -> exact RC symmetry!
+    const size_t off = (n - len) / 2;
+    return seq.substr(off, len);
+}
+
 // Build K=1024 sequence-canonical min-hash sketch over input stream(s)
 inline bool build_minhash_sketch(const std::string& q1_path, const std::string& q2_path,
                                  size_t K, std::vector<SketchItem>& out_sketch) {
@@ -560,8 +579,8 @@ inline bool build_minhash_sketch(const std::string& q1_path, const std::string& 
             uint64_t key = mix64(lo ^ mix64(hi + 0x9E3779B97F4A7C15ULL));
             if (heap.size() < K || key < heap.top().canon_key) {
                 // Canonicalize mate order inside SketchItem so R1<->R2 produces identical strings!
-                std::string ca = (h1 <= h2) ? r1.seq : r2.seq;
-                std::string cb = (h1 <= h2) ? r2.seq : r1.seq;
+                std::string ca = calib_center_slice((h1 <= h2) ? r1.seq : r2.seq);
+                std::string cb = calib_center_slice((h1 <= h2) ? r2.seq : r1.seq);
                 heap.push(SketchItem{key, std::move(ca), std::move(cb)});
                 if (heap.size() > K) heap.pop();
             }
@@ -569,7 +588,7 @@ inline bool build_minhash_sketch(const std::string& q1_path, const std::string& 
             if (!ok1) break;
             uint64_t key = canonical_ascii_hash(r1.seq);
             if (heap.size() < K || key < heap.top().canon_key) {
-                heap.push(SketchItem{key, r1.seq, {}});
+                heap.push(SketchItem{key, calib_center_slice(r1.seq), {}});
                 if (heap.size() > K) heap.pop();
             }
         }
@@ -768,8 +787,19 @@ inline void encode_bam_record(const OutRecord& r, std::vector<uint8_t>& out) {
     const uint16_t bin = mapped ? bam_reg2bin(r.pos, r.end_pos) : 4680u;
 
     const bool use_cg_tag = mapped && (r.cigar.size() > 65535);
-    const uint16_t n_cigar_op = mapped ? (use_cg_tag ? 2u : static_cast<uint16_t>(r.cigar.size())) : 0u;
     const int32_t l_seq = static_cast<int32_t>(r.seq.size());
+    uint32_t cg_ph[4];
+    uint16_t cg_ph_n = 0;
+    if (use_cg_tag) {
+        uint32_t lh = (!r.cigar.empty() && cigar_op(r.cigar.front()) == CIG_H) ? cigar_len(r.cigar.front()) : 0u;
+        uint32_t th = (r.cigar.size() > 1 && cigar_op(r.cigar.back()) == CIG_H) ? cigar_len(r.cigar.back()) : 0u;
+        if (lh > 0) cg_ph[cg_ph_n++] = make_cigar_op(lh, CIG_H);
+        if (l_seq > 0) cg_ph[cg_ph_n++] = make_cigar_op(static_cast<uint32_t>(l_seq), CIG_S);
+        uint32_t rspan = (r.end_pos > r.pos) ? static_cast<uint32_t>(r.end_pos - r.pos) : 1u;
+        cg_ph[cg_ph_n++] = make_cigar_op(rspan, CIG_N);
+        if (th > 0) cg_ph[cg_ph_n++] = make_cigar_op(th, CIG_H);
+    }
+    const uint16_t n_cigar_op = mapped ? (use_cg_tag ? cg_ph_n : static_cast<uint16_t>(r.cigar.size())) : 0u;
 
     auto push_u8 = [&](uint8_t v) { out.push_back(v); };
     auto push_u16 = [&](uint16_t v) {
@@ -806,8 +836,7 @@ inline void encode_bam_record(const OutRecord& r, std::vector<uint8_t>& out) {
         if (!use_cg_tag) {
             for (uint32_t c : r.cigar) push_i32(static_cast<int32_t>(c));
         } else {
-            push_i32(static_cast<int32_t>(make_cigar_op(static_cast<uint32_t>(l_seq), CIG_S)));
-            push_i32(static_cast<int32_t>(make_cigar_op(static_cast<uint32_t>(r.end_pos - r.pos), CIG_N)));
+            for (uint16_t ci = 0; ci < cg_ph_n; ++ci) push_i32(static_cast<int32_t>(cg_ph[ci]));
         }
     }
 
@@ -1188,6 +1217,9 @@ private:
     }
 
     bool flush_pending(bool flush_all_recs) {
+        if (!cur_uncomp_.empty()) {
+            if (!queue_current_block()) return false;
+        }
         const size_t nb = pending_blocks_.size();
         if (nb == 0 && !flush_all_recs) return true;
 
@@ -1219,16 +1251,9 @@ private:
         }
         blk_foff[nb] = file_off_;
 
-        // Emit BAI entries for all records whose end_blk_idx <= nb (if end_blk_idx == nb && end_uoff > 0, keep for next batch!)
-        std::vector<RecMeta> carry;
-        for (auto& r : pending_recs_) {
-            if (!flush_all_recs && r.end_blk_idx == nb && r.end_uoff > 0) {
-                // Wait: r's start block might be < nb! Store resolved v_beg if needed — even simpler:
-                // only flush at clean record boundaries! Notice queue_current_block() is called BEFORE adding a record
-                // whenever cur_uncomp_.size() + rec_len > 64000, so unless flush_pending was triggered mid-record
-                // (never! we check pending_blocks_.size() AFTER pushing pending_recs_, so cur_uncomp_ holds the tail!),
-                // let's queue cur_uncomp_ right BEFORE flush_pending so ALL pending_recs_ have end_blk_idx < nb or (==nb && uoff==0)!!
-            }
+        // All pending_recs_ ended inside queued blocks (cur_uncomp_ was queued above), so end_blk_idx <= nb strictly!
+        for (const auto& r : pending_recs_) {
+            if (r.beg_blk_idx > nb || r.end_blk_idx > nb) return false;
             uint64_t v_beg = (blk_foff[r.beg_blk_idx] << 16) | r.beg_uoff;
             uint64_t v_end = (blk_foff[r.end_blk_idx] << 16) | r.end_uoff;
             bai_.add_record(r.cid, r.pos, r.end_pos, r.flag, v_beg, v_end);
@@ -1272,6 +1297,11 @@ public:
                               (static_cast<uint64_t>(pos_ord) << 1) |
                               ((r.flag & 0x10u) ? 1ULL : 0ULL);
         uint64_t th = mix64(0x517CC1B727220A95ULL ^ r.flag ^ (static_cast<uint64_t>(r.cigar.size()) << 16));
+        th = mix64(th ^ static_cast<uint64_t>(static_cast<uint32_t>(r.cid)));
+        th = mix64(th ^ static_cast<uint64_t>(static_cast<uint32_t>(r.pos)));
+        th = mix64(th ^ static_cast<uint64_t>(static_cast<uint32_t>(r.end_pos)));
+        th = mix64(th ^ static_cast<uint64_t>(static_cast<uint32_t>(r.as_score)));
+        for (uint32_t cop : r.cigar) th = mix64(th ^ cop);
         for (unsigned char ch : r.qname) th = mix64(th ^ ch);
 
         if (!items_.empty() && arena_.size() + tmp_rec_.size() > max_arena_) {
@@ -1319,13 +1349,23 @@ public:
             }
             struct RunStream {
                 gzFile gz = nullptr;
+                bool clean_eof = false;
                 ~RunStream() { if (gz) { gzclose(gz); gz = nullptr; } }
                 SortItem hdr{};
                 std::vector<uint8_t> payload;
                 bool next() {
-                    if (gzread(gz, &hdr, sizeof(SortItem)) != static_cast<int>(sizeof(SortItem))) return false;
+                    clean_eof = false;
+                    int nr = gzread(gz, &hdr, sizeof(SortItem));
+                    if (nr != static_cast<int>(sizeof(SortItem))) {
+                        clean_eof = (nr == 0);
+                        return false;
+                    }
                     payload.resize(hdr.rec_len);
-                    return gzread(gz, payload.data(), hdr.rec_len) == static_cast<int>(hdr.rec_len);
+                    if (hdr.rec_len > 0 && gzread(gz, payload.data(), hdr.rec_len) != static_cast<int>(hdr.rec_len)) {
+                        clean_eof = false;
+                        return false;
+                    }
+                    return true;
                 }
             };
             // Multi-pass bounded fan-in merge (<= 32 open files at once, checked I/O + RAII cleanup!)
@@ -1354,8 +1394,9 @@ public:
                         else {
                             int gerr = Z_OK;
                             gzerror(rs->gz, &gerr);
-                            bool ok_eof = (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                            bool ok_eof = rs->clean_eof && (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
                             int crc = gzclose(rs->gz);
+                            rs->gz = nullptr;
                             if (!ok_eof || crc != Z_OK) return cleanup_fail(out_gz, mstreams, mpath);
                         }
                     }
@@ -1374,7 +1415,7 @@ public:
                         } else {
                             int gerr = Z_OK;
                             gzerror(s.gz, &gerr);
-                            bool ok_eof = (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                            bool ok_eof = s.clean_eof && (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
                             int crc = gzclose(s.gz);
                             s.gz = nullptr;
                             if (!ok_eof || crc != Z_OK) return cleanup_fail(out_gz, mstreams, mpath);
@@ -1406,7 +1447,7 @@ public:
                 } else {
                     int gerr = Z_OK;
                     gzerror(rs->gz, &gerr);
-                    bool ok_eof = (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                    bool ok_eof = rs->clean_eof && (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
                     int crc = gzclose(rs->gz);
                     rs->gz = nullptr;
                     if (!ok_eof || crc != Z_OK) return fail_final_merge();
@@ -1431,7 +1472,7 @@ public:
                 } else {
                     int gerr = Z_OK;
                     gzerror(s.gz, &gerr);
-                    bool ok_eof = (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                    bool ok_eof = s.clean_eof && (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
                     int crc = gzclose(s.gz);
                     s.gz = nullptr;
                     if (!ok_eof || crc != Z_OK) return fail_final_merge();

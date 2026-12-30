@@ -685,7 +685,7 @@ public:
         num_seeds = acc;
 
         // Exact single allocation of SoA posting arrays (6 bytes * num_seeds, zero reallocation spike!)
-        owned_rem16.resize(num_seeds);
+        owned_rem16.resize(num_seeds + 16, 0); // +16 zero tail padding for AVX2 load safety
         owned_pos32.resize(num_seeds);
 
         // Pass 2: Parallel scatter using owned_buckets[b] as atomic write cursors!
