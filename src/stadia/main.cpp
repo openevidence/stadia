@@ -4,7 +4,7 @@
 using namespace stadia;
 
 static void print_usage() {
-    std::cout << "STADIA v0.1.0 — Universal Zero-Tuning Genomic DNA Read Aligner\n"
+    std::cout << "STADIA v0.1.1 — Universal Zero-Tuning Genomic DNA Read Aligner\n"
               << "Usage:\n"
               << "  stadia align <ref.fa|ref.sti> <reads1.fq> [reads2.fq] -o <out.bam|out.sam|out.paf> [-t <threads>]\n"
               << "  stadia index <ref.fa> [-o <ref.fa.sti>] [-t <threads>]\n";
@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (sub == "--version" || sub == "-V") {
-        std::cout << "stadia 0.1.0\n";
+        std::cout << "stadia 0.1.1\n";
         return 0;
     }
 

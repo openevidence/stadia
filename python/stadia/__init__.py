@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from typing import Optional, Union
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["align", "index", "binary_path", "__version__"]
 
 

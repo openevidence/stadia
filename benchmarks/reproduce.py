@@ -292,8 +292,8 @@ def run_quick(threads: int, out_json: pathlib.Path | None) -> dict:
             for i in range(100):
                 fn.write(f"@rand_{i}\n{rand_dna(rng, 200)}\n+\n{'I'*200}\n")
             for i, unit in enumerate(("A", "AT", "GAA", "TGG", "GATA")):
-                s = (unit * 150)[:300]
-                fn.write(f"@ms_{i}\n{s}\n+\n{'I'*300}\n")
+                s = (unit * 300)[:300]
+                fn.write(f"@ms_{i}\n{s}\n+\n{'I'*len(s)}\n")
         nsam = tdp / "null1.sam"
         run_timed([stadia_bin, "align", str(sti), str(null_fq), "-o", str(nsam), "-t", str(threads)])
         fp1 = sum(1 for r in parse_sam(nsam) if (r["flag"] & 0x904) == 0 and r["mapq"] >= 20)

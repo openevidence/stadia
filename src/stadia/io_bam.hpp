@@ -119,97 +119,41 @@ private:
 class FastxReader {
 public:
     explicit FastxReader(const std::string& path, bool strip_mate_suffix = false)
-        : strip_mate_(strip_mate_suffix) {
-        int fd = -1;
-        bool is_stream = (path == "-");
-        if (is_stream) {
-            fd = ::dup(STDIN_FILENO);
-        } else {
-            fd = ::open(path.c_str(), O_RDONLY);
-        }
-        if (fd < 0) return;
-        struct stat st_in{};
-        if (!is_stream && (::fstat(fd, &st_in) != 0 || !S_ISREG(st_in.st_mode))) {
-            is_stream = true;
-        }
-        if (is_stream) {
-            // zlib gzdopen transparently handles plain FASTQ/FASTA, .gz, AND BGZF uBAM on stdin & FIFOs (<(...))!
-            is_gz_ = true;
-            gz_ = gzdopen(fd, "rb");
-            if (!gz_) { ::close(fd); return; }
-            gzbuffer(gz_, 1 << 20);
-            buf_.resize(4 << 20);
-            fill_buf();
-            if (ensure_bytes(4) && std::memcmp(buf_.data() + pos_, "BAM\1", 4) == 0) {
-                is_ubam_ = true;
-                if (!parse_ubam_header()) return;
-            }
-            ok_ = true;
+        : path_(path), strip_mate_(strip_mate_suffix) {
+        if (!stream_.open(path)) {
+            set_error(stream_.error_msg());
             return;
         }
-
-        // Peek first 2 bytes to detect gzip/BGZF vs plain text!
-        uint8_t magic[2] = {0, 0};
-        ssize_t npeek = 0;
-        while (npeek < 2) {
-            ssize_t r = ::read(fd, magic + npeek, static_cast<size_t>(2 - npeek));
-            if (r <= 0) break;
-            npeek += r;
-        }
-        if (npeek == 0) {
-            ::close(fd);
+        if (stream_.eof()) {
             ok_ = true;
             eof_ = true;
             return;
         }
+        buf_.resize(4 << 20);
+        fill_buf();
+        if (err_) return;
 
-        if (npeek == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
-            // Rewind fd if seekable; if pipe (ESPIPE), prepend the 2 magic bytes?
-            // Wait: on pipes, lseek fails with ESPIPE! Let's check lseek first:
-            if (::lseek(fd, 0, SEEK_SET) == 0) {
-                is_gz_ = true;
-                gz_ = gzdopen(fd, "rb");
-                if (!gz_) { ::close(fd); return; }
-                gzbuffer(gz_, 1 << 20);
-            } else {
-                // Non-seekable gzipped stdin pipe: create a tiny pipe/socketpair? Even simpler:
-                // check if plain vs gzip via pipe? Wait: in POSIX, pipe2() can feed a helper or usually stdin is plain SAM/FASTQ;
-                // if gzipped pipe, write the 2 bytes + splice? Let's support plain pipe directly and seekable gz/BAM cleanly!
-                ::close(fd);
-                return;
-            }
-            buf_.resize(4 << 20);
-            fill_buf();
-            if (len_ >= 4 && std::memcmp(buf_.data(), "BAM\1", 4) == 0) {
-                is_ubam_ = true;
-                if (!parse_ubam_header()) return;
-            }
-            ok_ = true;
-        } else {
-            // Plain uncompressed FASTA / FASTQ (works on BOTH regular files AND stdin pipes with zero lseek!!)
-            is_gz_ = false;
-            raw_fd_ = fd;
-            buf_.resize(4 << 20);
-            std::memcpy(buf_.data(), magic, static_cast<size_t>(npeek));
-            pos_ = 0;
-            len_ = static_cast<size_t>(npeek);
-            // Fill rest of initial buffer
-            ssize_t r = ::read(raw_fd_, buf_.data() + len_, buf_.size() - len_);
-            if (r > 0) len_ += static_cast<size_t>(r);
-            ok_ = true;
+        if (ensure_bytes(4) && std::memcmp(buf_.data() + pos_, "BAM\1", 4) == 0) {
+            is_ubam_ = true;
+            if (!parse_ubam_header()) return;
+        } else if (err_) {
+            return;
+        } else if (StrictStreamReader::has_suffix_ci(path, ".bam") && path != "-") {
+            set_error("invalid or truncated BAM file '" + path + "' (missing BAM\1 magic)");
+            return;
         }
+        ok_ = true;
     }
 
-    ~FastxReader() {
-        if (gz_) gzclose(gz_);
-        if (raw_fd_ >= 0) ::close(raw_fd_);
-    }
+    ~FastxReader() { stream_.close(); }
 
-    bool ok() const noexcept { return ok_; }
+    bool ok() const noexcept { return ok_ && !err_; }
+    bool has_error() const noexcept { return err_; }
+    const std::string& error_msg() const noexcept { return err_msg_; }
     const std::vector<std::string>& ubam_rg_headers() const noexcept { return ubam_rg_lines_; }
 
     bool next(ReadRecord& rec) {
-        if (!ok_ || eof_) return false;
+        if (!ok_ || err_ || eof_) return false;
         rec.raw_bam_aux.clear();
         if (is_ubam_) return next_ubam(rec);
 
@@ -219,18 +163,27 @@ public:
             ++pos_;
             c = peek_byte();
         }
+        if (err_) return false;
         if (c < 0) return false;
 
         const bool is_fq = (c == '@');
-        if (c != '@' && c != '>') return false;
+        if (c != '@' && c != '>') {
+            set_error("malformed FASTA/FASTQ record in '" + path_ + "' (expected '@' or '>')");
+            return false;
+        }
         ++pos_; // skip '@' or '>'
 
         // Read header line via fast memchr('\n')
         line_tmp_.clear();
         read_until_nl(line_tmp_);
+        if (err_) return false;
         size_t p = 0;
         while (p < line_tmp_.size() && static_cast<unsigned char>(line_tmp_[p]) > ' ') ++p;
         rec.name.assign(line_tmp_.data(), p);
+        if (rec.name.empty()) {
+            set_error("malformed FASTA/FASTQ record in '" + path_ + "' (empty read name)");
+            return false;
+        }
         if (strip_mate_ && rec.name.size() > 2 && rec.name[rec.name.size() - 2] == '/' &&
             (rec.name.back() == '1' || rec.name.back() == '2')) {
             rec.name.resize(rec.name.size() - 2);
@@ -241,47 +194,76 @@ public:
         if (!is_fq) {
             while (true) {
                 int pk = peek_byte();
+                if (err_) return false;
                 if (pk < 0 || pk == '>') break;
                 read_seq_line(rec.seq);
+                if (err_) return false;
             }
             rec.qual.assign(rec.seq.size(), 'I');
             rec.read_id = next_id_++;
-            return !rec.name.empty();
+            return true;
         } else {
             // FASTQ (supports both single-line fast-path and multi-line wrapped FASTQ!)
             while (true) {
                 int pk = peek_byte();
+                if (err_) return false;
                 if (pk < 0 || pk == '+') break;
                 read_seq_line(rec.seq);
+                if (err_) return false;
             }
-            if (peek_byte() == '+') {
-                skip_until_nl();
+            if (peek_byte() != '+') {
+                if (!err_) {
+                    set_error("truncated FASTQ record '" + rec.name + "' (missing '+' separator line) in '" + path_ + "'");
+                }
+                return false;
+            }
+            bool saw_plus_nl = skip_until_nl();
+            if (err_) return false;
+            if (!saw_plus_nl) {
+                set_error("truncated FASTQ record '" + rec.name + "' (EOF on '+' separator line) in '" + path_ + "'");
+                return false;
             }
             while (rec.qual.size() < rec.seq.size()) {
-                if (peek_byte() < 0) break;
+                int pk = peek_byte();
+                if (err_) return false;
+                if (pk < 0) break;
                 read_qual_line(rec.qual);
+                if (err_) return false;
             }
-            if (rec.qual.size() > rec.seq.size()) rec.qual.resize(rec.seq.size());
-            if (rec.qual.size() < rec.seq.size()) rec.qual.append(rec.seq.size() - rec.qual.size(), 'I');
+            if (err_) return false;
+            if (rec.qual.size() != rec.seq.size()) {
+                set_error("truncated or malformed FASTQ record '" + rec.name + "' (QUAL length " +
+                          std::to_string(rec.qual.size()) + " != SEQ length " +
+                          std::to_string(rec.seq.size()) + ") in '" + path_ + "'");
+                return false;
+            }
             rec.read_id = next_id_++;
-            return !rec.name.empty();
+            return true;
         }
     }
 
 private:
+    std::string path_;
     bool strip_mate_ = false;
     bool ok_ = false;
     bool eof_ = false;
-    bool is_gz_ = false;
+    bool err_ = false;
+    std::string err_msg_;
     bool is_ubam_ = false;
-    gzFile gz_ = nullptr;
-    int raw_fd_ = -1;
+    StrictStreamReader stream_;
     std::vector<char> buf_;
     size_t pos_ = 0;
     size_t len_ = 0;
     uint64_t next_id_ = 0;
     std::string line_tmp_;
     std::vector<std::string> ubam_rg_lines_;
+
+    void set_error(const std::string& msg) {
+        if (!err_) {
+            err_ = true;
+            err_msg_ = msg;
+        }
+    }
 
     void fill_buf() {
         if (pos_ < len_) {
@@ -293,35 +275,39 @@ private:
             pos_ = 0;
             len_ = 0;
         }
+        if (err_ || eof_) return;
         while (len_ < buf_.size()) {
-            if (is_gz_) {
-                int r = gzread(gz_, buf_.data() + len_, static_cast<unsigned>(buf_.size() - len_));
-                if (r <= 0) break;
-                len_ += static_cast<size_t>(r);
+            ssize_t r = stream_.read_some(buf_.data() + len_, buf_.size() - len_);
+            if (r < 0) {
+                set_error(stream_.error_msg());
+                eof_ = true;
                 break;
-            } else {
-                ssize_t r = ::read(raw_fd_, buf_.data() + len_, buf_.size() - len_);
-                if (r <= 0) break;
-                len_ += static_cast<size_t>(r);
-                if (len_ >= 65536) break; // yield promptly on pipes!
             }
+            if (r == 0) {
+                if (len_ == 0) eof_ = true;
+                break;
+            }
+            len_ += static_cast<size_t>(r);
+            if (stream_.is_gz() || len_ >= 65536) break; // yield promptly on pipes!
         }
-        if (len_ == 0) eof_ = true;
     }
 
     inline int peek_byte() {
+        if (err_) return -1;
         if (pos_ >= len_) {
             fill_buf();
-            if (len_ == 0) return -1;
+            if (err_ || len_ == 0) return -1;
         }
         return static_cast<unsigned char>(buf_[pos_]);
     }
 
     bool ensure_bytes(size_t need) {
+        if (err_) return false;
         while (len_ - pos_ < need) {
             if (need > buf_.size()) buf_.resize(need + (1 << 20));
             size_t prev_avail = len_ - pos_;
             fill_buf();
+            if (err_) return false;
             if (len_ - pos_ == prev_avail) return (len_ - pos_) >= need;
         }
         return true;
@@ -331,7 +317,7 @@ private:
         while (true) {
             if (pos_ >= len_) {
                 fill_buf();
-                if (len_ == 0) break;
+                if (err_ || len_ == 0) break;
             }
             const char* start = buf_.data() + pos_;
             size_t avail = len_ - pos_;
@@ -350,18 +336,18 @@ private:
         if (!dst.empty() && dst.back() == '\r') dst.pop_back();
     }
 
-    void skip_until_nl() {
+    bool skip_until_nl() {
         while (true) {
             if (pos_ >= len_) {
                 fill_buf();
-                if (len_ == 0) return;
+                if (err_ || len_ == 0) return false;
             }
             const char* start = buf_.data() + pos_;
             size_t avail = len_ - pos_;
             const void* nl = std::memchr(start, '\n', avail);
             if (nl) {
                 pos_ += static_cast<size_t>(static_cast<const char*>(nl) - start) + 1;
-                return;
+                return true;
             }
             pos_ = len_;
         }
@@ -371,7 +357,7 @@ private:
         while (true) {
             if (pos_ >= len_) {
                 fill_buf();
-                if (len_ == 0) return;
+                if (err_ || len_ == 0) return;
             }
             const char* start = buf_.data() + pos_;
             size_t avail = len_ - pos_;
@@ -397,12 +383,20 @@ private:
     void read_qual_line(std::string& dst) { read_seq_line(dst); }
 
     bool parse_ubam_header() {
-        if (!ensure_bytes(8)) return false;
+        static constexpr uint32_t MAX_HDR_TEXT = 256u << 20;
+        static constexpr uint32_t MAX_REF_NAME = 4u << 20;
+        if (!ensure_bytes(8)) {
+            if (!err_) set_error("truncated BAM header in '" + path_ + "'");
+            return false;
+        }
         pos_ += 4; // skip "BAM\1"
         uint32_t l_text = 0;
         std::memcpy(&l_text, buf_.data() + pos_, 4);
         pos_ += 4;
-        if (!ensure_bytes(l_text + 4)) return false;
+        if (l_text > MAX_HDR_TEXT || !ensure_bytes(static_cast<size_t>(l_text) + 4u)) {
+            if (!err_) set_error("truncated or corrupted BAM header text in '" + path_ + "'");
+            return false;
+        }
         std::string htxt(buf_.data() + pos_, l_text);
         pos_ += l_text;
         // Extract @RG lines from uBAM header
@@ -421,11 +415,17 @@ private:
         std::memcpy(&n_ref, buf_.data() + pos_, 4);
         pos_ += 4;
         for (uint32_t i = 0; i < n_ref; ++i) {
-            if (!ensure_bytes(4)) return false;
+            if (!ensure_bytes(4)) {
+                if (!err_) set_error("truncated BAM reference dictionary in '" + path_ + "'");
+                return false;
+            }
             uint32_t l_name = 0;
             std::memcpy(&l_name, buf_.data() + pos_, 4);
             pos_ += 4;
-            if (!ensure_bytes(l_name + 4)) return false;
+            if (l_name == 0 || l_name > MAX_REF_NAME || !ensure_bytes(static_cast<size_t>(l_name) + 4u)) {
+                if (!err_) set_error("truncated or corrupted BAM reference entry in '" + path_ + "'");
+                return false;
+            }
             pos_ += l_name + 4;
         }
         return true;
@@ -478,12 +478,33 @@ private:
     }
 
     bool next_ubam(ReadRecord& rec) {
+        static constexpr uint32_t MAX_BAM_REC = 512u << 20;
         while (true) {
-            if (!ensure_bytes(4)) { eof_ = true; return false; }
+            if (!ensure_bytes(4)) {
+                if (err_) return false;
+                if (len_ - pos_ > 0) {
+                    set_error("truncated BAM record header in '" + path_ + "' (" +
+                              std::to_string(len_ - pos_) + " trailing bytes)");
+                    return false;
+                }
+                if (stream_.is_bgzf() && !stream_.ended_with_bgzf_eof()) {
+                    set_error("truncated BGZF BAM file '" + path_ + "' (missing 28-byte BGZF EOF marker)");
+                    return false;
+                }
+                eof_ = true;
+                return false;
+            }
             uint32_t bsz = 0;
             std::memcpy(&bsz, buf_.data() + pos_, 4);
             pos_ += 4;
-            if (!ensure_bytes(bsz) || bsz < 32) { eof_ = true; return false; }
+            if (bsz < 32 || bsz > MAX_BAM_REC || !ensure_bytes(bsz)) {
+                if (!err_) {
+                    set_error("truncated or corrupted BAM record in '" + path_ + "' (block_size=" +
+                              std::to_string(bsz) + ")");
+                }
+                eof_ = true;
+                return false;
+            }
             const uint8_t* rp = reinterpret_cast<const uint8_t*>(buf_.data() + pos_);
             pos_ += bsz;
 
@@ -495,11 +516,21 @@ private:
             uint8_t l_rn = static_cast<uint8_t>(bin_mq_nl & 0xFFu);
             uint16_t flag = static_cast<uint16_t>((flag_nc >> 16) & 0xFFFFu);
             uint16_t n_cig = static_cast<uint16_t>(flag_nc & 0xFFFFu);
-            if (flag & 0x900u) continue; // skip secondary/supplementary if input was aligned BAM
-
-            if (l_seq < 0) return false;
+            if (l_rn == 0 || l_seq < 0) {
+                set_error("corrupted BAM record fields in '" + path_ + "'");
+                eof_ = true;
+                return false;
+            }
             size_t off = 32;
-            if (off + l_rn + static_cast<size_t>(n_cig) * 4 + static_cast<size_t>((l_seq + 1) / 2) + static_cast<size_t>(l_seq) > bsz) return false;
+            size_t seq_bytes = static_cast<size_t>((static_cast<uint64_t>(l_seq) + 1ULL) / 2ULL);
+            size_t need_rec = off + static_cast<size_t>(l_rn) + static_cast<size_t>(n_cig) * 4u +
+                              seq_bytes + static_cast<size_t>(l_seq);
+            if (need_rec > bsz) {
+                set_error("corrupted BAM record bounds in '" + path_ + "'");
+                eof_ = true;
+                return false;
+            }
+            if (flag & 0x900u) continue; // skip secondary/supplementary if input was aligned BAM
             rec.name.assign(reinterpret_cast<const char*>(rp + off), l_rn > 0 ? (l_rn - 1) : 0);
             off += l_rn + static_cast<size_t>(n_cig) * 4;
 
@@ -550,11 +581,17 @@ inline bool build_minhash_sketch(const std::string& q1_path, const std::string& 
     out_sketch.clear();
     const bool is_pe = !q2_path.empty();
     FastxReader f1(q1_path, is_pe);
-    if (!f1.ok()) return false;
+    if (!f1.ok()) {
+        if (!f1.error_msg().empty()) std::fprintf(stderr, "Error: %s\n", f1.error_msg().c_str());
+        return false;
+    }
     std::unique_ptr<FastxReader> f2;
     if (is_pe) {
         f2 = std::make_unique<FastxReader>(q2_path, true);
-        if (!f2->ok()) return false;
+        if (!f2->ok()) {
+            if (!f2->error_msg().empty()) std::fprintf(stderr, "Error: %s\n", f2->error_msg().c_str());
+            return false;
+        }
     }
 
     auto cmp = [](const SketchItem& a, const SketchItem& b) {
@@ -567,11 +604,27 @@ inline bool build_minhash_sketch(const std::string& q1_path, const std::string& 
     ReadRecord r1, r2;
     while (true) {
         bool ok1 = f1.next(r1);
+        if (f1.has_error()) {
+            std::fprintf(stderr, "Error: %s\n", f1.error_msg().c_str());
+            return false;
+        }
         if (is_pe) {
             bool ok2 = f2->next(r2);
-            if (ok1 != ok2) return false; // PE count mismatch!
+            if (f2->has_error()) {
+                std::fprintf(stderr, "Error: %s\n", f2->error_msg().c_str());
+                return false;
+            }
+            if (ok1 != ok2) {
+                std::fprintf(stderr, "Error: paired-end read count mismatch between '%s' and '%s'\n",
+                             q1_path.c_str(), q2_path.c_str());
+                return false;
+            }
             if (!ok1) break;
-            if (r1.name != r2.name) return false; // PE QNAME mismatch!
+            if (r1.name != r2.name) {
+                std::fprintf(stderr, "Error: paired-end QNAME mismatch ('%s' vs '%s')\n",
+                             r1.name.c_str(), r2.name.c_str());
+                return false;
+            }
             uint64_t h1 = canonical_ascii_hash(r1.seq);
             uint64_t h2 = canonical_ascii_hash(r2.seq);
             // Symmetric combination of {h1, h2} -> R1 <-> R2 swap invariant!
@@ -1104,7 +1157,7 @@ public:
             sam_hdr.append(lbuf, static_cast<size_t>(n));
         }
         if (!rg_line.empty()) sam_hdr += rg_line + "\n";
-        sam_hdr += "@PG\tID:stadia\tPN:stadia\tVN:0.1.0\n";
+        sam_hdr += "@PG\tID:stadia\tPN:stadia\tVN:0.1.1\n";
 
         std::vector<uint8_t> hbytes;
         auto push_i32 = [&](int32_t v) {
@@ -1475,11 +1528,21 @@ public:
         }
 
         std::string bai_path = base_path_ + ".bai";
-        if (!writer.finish(bai_path) || std::fclose(fp) != 0) {
-            ::unlink(tmp_bam.c_str()); return false;
+        if (!writer.finish(bai_path)) {
+            std::fclose(fp);
+            ::unlink(tmp_bam.c_str());
+            ::unlink(bai_path.c_str());
+            return false;
+        }
+        if (std::fclose(fp) != 0) {
+            ::unlink(tmp_bam.c_str());
+            ::unlink(bai_path.c_str());
+            return false;
         }
         if (std::rename(tmp_bam.c_str(), base_path_.c_str()) != 0) {
-            ::unlink(tmp_bam.c_str()); return false;
+            ::unlink(tmp_bam.c_str());
+            ::unlink(bai_path.c_str());
+            return false;
         }
         return true;
     }
@@ -1545,11 +1608,17 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
     }
 
     FastxReader f1(q1_path, is_pe);
-    if (!f1.ok()) return false;
+    if (!f1.ok()) {
+        if (!f1.error_msg().empty()) std::fprintf(stderr, "Error: %s\n", f1.error_msg().c_str());
+        return false;
+    }
     std::unique_ptr<FastxReader> f2;
     if (is_pe) {
         f2 = std::make_unique<FastxReader>(q2_path, true);
-        if (!f2->ok()) return false;
+        if (!f2->ok()) {
+            if (!f2->error_msg().empty()) std::fprintf(stderr, "Error: %s\n", f2->error_msg().c_str());
+            return false;
+        }
     }
 
     // Merge uBAM @RG header lines if CLI -R was not passed
@@ -1589,7 +1658,7 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
                 hdr.append(lbuf, static_cast<size_t>(n));
             }
             if (!rg_line.empty()) hdr += rg_line + "\n";
-            hdr += "@PG\tID:stadia\tPN:stadia\tVN:0.1.0\n";
+            hdr += "@PG\tID:stadia\tPN:stadia\tVN:0.1.1\n";
             if (std::fwrite(hdr.data(), 1, hdr.size(), text_fp) != hdr.size()) {
                 if (!to_stdout) { std::fclose(text_fp); ::unlink(tmp_text_path.c_str()); }
                 return false;
@@ -1604,20 +1673,47 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
         std::vector<ReadRecord> b1, b2;
         bool eof = false;
         bool pe_err = false;
+        bool io_err = false;
+        std::string err_msg;
     };
     auto fill_batch = [&](ReadBatch& rb) {
         rb.b1.clear();
         rb.b2.clear();
+        rb.eof = false;
         rb.pe_err = false;
+        rb.io_err = false;
+        rb.err_msg.clear();
         size_t batch_bases = 0;
         ReadRecord r1, r2;
         while (rb.b1.size() < BATCH_MAX_ITEMS && batch_bases < BATCH_MAX_BASES) {
             bool ok1 = f1.next(r1);
+            if (f1.has_error()) {
+                rb.io_err = true;
+                rb.err_msg = f1.error_msg();
+                rb.eof = true;
+                break;
+            }
             if (is_pe) {
                 bool ok2 = f2->next(r2);
-                if (ok1 != ok2) { rb.pe_err = true; rb.eof = true; break; }
+                if (f2->has_error()) {
+                    rb.io_err = true;
+                    rb.err_msg = f2->error_msg();
+                    rb.eof = true;
+                    break;
+                }
+                if (ok1 != ok2) {
+                    rb.pe_err = true;
+                    rb.err_msg = "paired-end read count mismatch between '" + q1_path + "' and '" + q2_path + "'";
+                    rb.eof = true;
+                    break;
+                }
                 if (!ok1) { rb.eof = true; break; }
-                if (r1.name != r2.name) { rb.pe_err = true; rb.eof = true; break; }
+                if (r1.name != r2.name) {
+                    rb.pe_err = true;
+                    rb.err_msg = "paired-end QNAME mismatch ('" + r1.name + "' vs '" + r2.name + "')";
+                    rb.eof = true;
+                    break;
+                }
                 batch_bases += r1.seq.size() + r2.seq.size();
                 rb.b1.push_back(std::move(r1));
                 rb.b2.push_back(std::move(r2));
@@ -1659,7 +1755,8 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
     }
 
     fill_batch(cur_rb);
-    if (cur_rb.pe_err) {
+    if (cur_rb.pe_err || cur_rb.io_err) {
+        if (!cur_rb.err_msg.empty()) std::fprintf(stderr, "Error: %s\n", cur_rb.err_msg.c_str());
         close_text_on_err();
         return false;
     }
@@ -1788,7 +1885,11 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
         });
 
         if (launched_io) { pthread_join(io_th, nullptr); }
-        if (next_rb.pe_err) { close_text_on_err(); return false; }
+        if (next_rb.pe_err || next_rb.io_err) {
+            if (!next_rb.err_msg.empty()) std::fprintf(stderr, "Error: %s\n", next_rb.err_msg.c_str());
+            close_text_on_err();
+            return false;
+        }
 
         // Retire results in strict canonical input order 0..N-1!
         if (fmt == OutFmt::BAM) {
@@ -1815,6 +1916,17 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
         std::swap(cur_rb.b1, next_rb.b1);
         std::swap(cur_rb.b2, next_rb.b2);
         cur_rb.eof = next_rb.eof;
+    }
+
+    if (f1.has_error()) {
+        std::fprintf(stderr, "Error: %s\n", f1.error_msg().c_str());
+        close_text_on_err();
+        return false;
+    }
+    if (is_pe && f2->has_error()) {
+        std::fprintf(stderr, "Error: %s\n", f2->error_msg().c_str());
+        close_text_on_err();
+        return false;
     }
 
     if (fmt == OutFmt::BAM) {

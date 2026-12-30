@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include <cerrno>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -8,6 +9,281 @@
 #include <zlib.h>
 
 namespace stadia {
+
+// Strict unified plain + gzip/BGZF stream reader (regular files, stdin "-", and FIFOs).
+// Uses raw zlib inflateInit2(16 + MAX_WBITS) so every gzip member MUST reach Z_STREAM_END
+// (verifying CRC32 + ISIZE), catching mid-stream/trailer truncation, mid-file corruption,
+// trailing non-gzip garbage, and missing BGZF EOF markers on BAM files.
+class StrictStreamReader {
+public:
+    StrictStreamReader() = default;
+    ~StrictStreamReader() { close(); }
+
+    StrictStreamReader(const StrictStreamReader&) = delete;
+    StrictStreamReader& operator=(const StrictStreamReader&) = delete;
+
+    static bool has_suffix_ci(const std::string& s, const char* suf) {
+        size_t sl = std::strlen(suf);
+        if (s.size() < sl) return false;
+        size_t off = s.size() - sl;
+        for (size_t i = 0; i < sl; ++i) {
+            unsigned char a = static_cast<unsigned char>(s[off + i]);
+            unsigned char b = static_cast<unsigned char>(suf[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    }
+
+    bool open(const std::string& path) {
+        close();
+        path_ = path;
+        err_ = false;
+        err_msg_.clear();
+        eof_ = false;
+        raw_eof_ = false;
+        is_gz_ = false;
+        is_bgzf_ = false;
+        in_member_ = false;
+        plain_pos_ = 0;
+        plain_len_ = 0;
+        member_in_bytes_ = 0;
+        member_out_bytes_ = 0;
+        last_member_in_bytes_ = 0;
+        last_member_out_bytes_ = 0;
+
+        if (path == "-") {
+            fd_ = ::dup(STDIN_FILENO);
+        } else {
+            fd_ = ::open(path.c_str(), O_RDONLY);
+        }
+        if (fd_ < 0) {
+            set_error("cannot open input file '" + path + "'");
+            return false;
+        }
+
+        const bool expect_gz = (path != "-") &&
+            (has_suffix_ci(path, ".gz") || has_suffix_ci(path, ".bgz") || has_suffix_ci(path, ".bam"));
+
+        // Peek up to 16 bytes (gzip magic 0x1f 0x8b + BGZF FEXTRA "BC" detection, zero lseek!)
+        in_buf_.resize(256u << 10);
+        size_t npeek = 0;
+        while (npeek < 16) {
+            ssize_t r = read_fd_eintr(in_buf_.data() + npeek, 16 - npeek);
+            if (r < 0) {
+                set_error("I/O read error while opening '" + path + "'");
+                close();
+                return false;
+            }
+            if (r == 0) {
+                raw_eof_ = true;
+                break;
+            }
+            npeek += static_cast<size_t>(r);
+            if (npeek >= 2 && !(in_buf_[0] == 0x1fu && in_buf_[1] == 0x8bu)) break;
+        }
+
+        if (npeek == 0) {
+            if (expect_gz) {
+                set_error("truncated or empty gzip/BGZF file '" + path + "'");
+                close();
+                return false;
+            }
+            eof_ = true;
+            return true;
+        }
+
+        if (npeek >= 2 && in_buf_[0] == 0x1fu && in_buf_[1] == 0x8bu) {
+            is_gz_ = true;
+            if (npeek >= 14 && in_buf_[2] == 0x08u && (in_buf_[3] & 0x04u) != 0 &&
+                in_buf_[12] == 'B' && in_buf_[13] == 'C') {
+                is_bgzf_ = true;
+            }
+            std::memset(&zs_, 0, sizeof(zs_));
+            if (inflateInit2(&zs_, 16 + MAX_WBITS) != Z_OK) {
+                set_error("zlib inflateInit2 failed for '" + path + "'");
+                close();
+                return false;
+            }
+            zs_init_ = true;
+            zs_.next_in = in_buf_.data();
+            zs_.avail_in = static_cast<uInt>(npeek);
+            in_member_ = true;
+            return true;
+        }
+
+        if (expect_gz) {
+            set_error("corrupted or truncated gzip/BGZF header in '" + path + "' (missing 0x1f 0x8b magic)");
+            close();
+            return false;
+        }
+
+        is_gz_ = false;
+        plain_pos_ = 0;
+        plain_len_ = npeek;
+        return true;
+    }
+
+    void close() {
+        if (zs_init_) {
+            inflateEnd(&zs_);
+            zs_init_ = false;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    // Returns >0 bytes produced, 0 on verified clean EOF, or -1 on I/O or gzip corruption/truncation.
+    ssize_t read_some(void* dst, size_t cap) {
+        if (err_) return -1;
+        if (eof_ || cap == 0) return 0;
+
+        if (!is_gz_) {
+            if (plain_pos_ < plain_len_) {
+                size_t take = std::min(cap, plain_len_ - plain_pos_);
+                std::memcpy(dst, in_buf_.data() + plain_pos_, take);
+                plain_pos_ += take;
+                return static_cast<ssize_t>(take);
+            }
+            if (raw_eof_) {
+                eof_ = true;
+                return 0;
+            }
+            ssize_t r = read_fd_eintr(dst, cap);
+            if (r < 0) {
+                set_error("I/O read error while reading '" + path_ + "'");
+                return -1;
+            }
+            if (r == 0) {
+                raw_eof_ = true;
+                eof_ = true;
+                return 0;
+            }
+            return r;
+        }
+
+        uInt out_cap = static_cast<uInt>(std::min<size_t>(cap, 1u << 30));
+        while (true) {
+            if (zs_.avail_in == 0 && !raw_eof_) {
+                ssize_t r = read_fd_eintr(in_buf_.data(), in_buf_.size());
+                if (r < 0) {
+                    set_error("I/O read error while reading gzip stream '" + path_ + "'");
+                    return -1;
+                }
+                if (r == 0) {
+                    raw_eof_ = true;
+                } else {
+                    zs_.next_in = in_buf_.data();
+                    zs_.avail_in = static_cast<uInt>(r);
+                }
+            }
+
+            if (!in_member_) {
+                if (zs_.avail_in == 0) {
+                    if (is_bgzf_ && !(last_member_in_bytes_ == 28 && last_member_out_bytes_ == 0)) {
+                        set_error("truncated BGZF stream in '" + path_ + "' (missing 28-byte BGZF EOF marker)");
+                        return -1;
+                    }
+                    eof_ = true;
+                    return 0;
+                }
+                if (inflateReset(&zs_) != Z_OK) {
+                    set_error("zlib inflateReset failed on '" + path_ + "'");
+                    return -1;
+                }
+                in_member_ = true;
+                member_in_bytes_ = 0;
+                member_out_bytes_ = 0;
+            }
+
+            if (zs_.avail_in == 0 && raw_eof_) {
+                set_error("truncated gzip stream in '" + path_ + "' (unexpected EOF before end of gzip member)");
+                return -1;
+            }
+
+            zs_.next_out = static_cast<Bytef*>(dst);
+            zs_.avail_out = out_cap;
+            uInt in_before = zs_.avail_in;
+            uInt out_before = zs_.avail_out;
+            int ret = inflate(&zs_, Z_NO_FLUSH);
+            uint64_t used_in = static_cast<uint64_t>(in_before - zs_.avail_in);
+            uint64_t produced = static_cast<uint64_t>(out_before - zs_.avail_out);
+            member_in_bytes_ += used_in;
+            member_out_bytes_ += produced;
+
+            if (ret == Z_STREAM_END) {
+                last_member_in_bytes_ = member_in_bytes_;
+                last_member_out_bytes_ = member_out_bytes_;
+                in_member_ = false;
+                if (produced > 0) return static_cast<ssize_t>(produced);
+                continue;
+            } else if (ret == Z_OK) {
+                if (produced > 0) return static_cast<ssize_t>(produced);
+                continue;
+            } else if (ret == Z_BUF_ERROR) {
+                if (produced > 0) return static_cast<ssize_t>(produced);
+                if (zs_.avail_in == 0 && raw_eof_) {
+                    set_error("truncated gzip stream in '" + path_ + "' (incomplete deflate block or trailer)");
+                    return -1;
+                }
+                if (zs_.avail_in == 0 && !raw_eof_) continue;
+                set_error("corrupted gzip stream in '" + path_ + "' (zlib Z_BUF_ERROR)");
+                return -1;
+            } else {
+                std::string zmsg = zs_.msg ? std::string(zs_.msg) : ("code " + std::to_string(ret));
+                set_error("corrupted gzip stream in '" + path_ + "' (zlib: " + zmsg + ")");
+                return -1;
+            }
+        }
+    }
+
+    bool has_error() const noexcept { return err_; }
+    const std::string& error_msg() const noexcept { return err_msg_; }
+    bool eof() const noexcept { return eof_; }
+    bool is_gz() const noexcept { return is_gz_; }
+    bool is_bgzf() const noexcept { return is_bgzf_; }
+    bool ended_with_bgzf_eof() const noexcept {
+        return eof_ && !err_ && is_bgzf_ && last_member_in_bytes_ == 28 && last_member_out_bytes_ == 0;
+    }
+
+private:
+    std::string path_;
+    int fd_ = -1;
+    bool is_gz_ = false;
+    bool is_bgzf_ = false;
+    bool zs_init_ = false;
+    bool in_member_ = false;
+    bool raw_eof_ = false;
+    bool eof_ = false;
+    bool err_ = false;
+    std::string err_msg_;
+    z_stream zs_{};
+    std::vector<uint8_t> in_buf_;
+    size_t plain_pos_ = 0;
+    size_t plain_len_ = 0;
+    uint64_t member_in_bytes_ = 0;
+    uint64_t member_out_bytes_ = 0;
+    uint64_t last_member_in_bytes_ = 0;
+    uint64_t last_member_out_bytes_ = 0;
+
+    void set_error(const std::string& msg) {
+        if (!err_) {
+            err_ = true;
+            err_msg_ = msg;
+        }
+    }
+
+    ssize_t read_fd_eintr(void* dst, size_t n) {
+        while (true) {
+            ssize_t r = ::read(fd_, dst, n);
+            if (r < 0 && errno == EINTR) continue;
+            return r;
+        }
+    }
+};
 
 // ============================================================================
 // Nested (k=19, k_core=15, s=7) Centered Canonical Open-Syncmer SoA Index
@@ -433,9 +709,11 @@ public:
 
     // Build index in-memory from FASTA (.fa or .fa.gz) with bounded single-pass atomic count + scatter!
     bool build_from_fasta(const std::string& fasta_path, int num_threads) {
-        gzFile gz = gzopen(fasta_path.c_str(), "rb");
-        if (!gz) return false;
-        gzbuffer(gz, 1 << 20);
+        StrictStreamReader stream;
+        if (!stream.open(fasta_path)) {
+            std::fprintf(stderr, "Error: %s\n", stream.error_msg().c_str());
+            return false;
+        }
 
         contigs.clear();
         ambig_runs.clear();
@@ -444,7 +722,7 @@ public:
         // Pre-reserve pac roughly from file size if uncompressed
         struct stat st{};
         if (stat(fasta_path.c_str(), &st) == 0 && st.st_size > 0) {
-            bool is_gz = fasta_path.size() >= 3 && fasta_path.substr(fasta_path.size() - 3) == ".gz";
+            bool is_gz = stream.is_gz();
             size_t est_bases = is_gz ? static_cast<size_t>(st.st_size) * 3 : static_cast<size_t>(st.st_size);
             owned_pac.reserve(est_bases / 4 + 1024);
         }
@@ -456,6 +734,8 @@ public:
         uint64_t cur_start = 0;
 
         bool bounds_err = false;
+        bool fmt_err = false;
+        std::string fmt_err_msg;
         auto finish_contig = [&]() {
             if (!cur_name.empty()) {
                 uint64_t clen = gpos - cur_start;
@@ -471,29 +751,62 @@ public:
             }
         };
 
-        std::vector<char> line_buf(1 << 20);
+        std::vector<char> chunk_buf(1 << 20);
         uint8_t cur_byte = 0;
-        while (gzgets(gz, line_buf.data(), static_cast<int>(line_buf.size())) != nullptr) {
-            char* s = line_buf.data();
-            if (s[0] == '>') {
-                // Header line (consume until newline if very long)
-                size_t slen = std::strlen(s);
-                bool has_nl = (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r'));
-                finish_contig();
-                // Parse first whitespace-delimited token after '>'
-                size_t p = 1;
-                while (s[p] && s[p] != ' ' && s[p] != '\t' && s[p] != '\r' && s[p] != '\n') ++p;
-                cur_name.assign(s + 1, p - 1);
-                cur_start = gpos;
-                while (!has_nl && gzgets(gz, line_buf.data(), static_cast<int>(line_buf.size())) != nullptr) {
-                    size_t l2 = std::strlen(line_buf.data());
-                    has_nl = (l2 > 0 && (line_buf[l2 - 1] == '\n' || line_buf[l2 - 1] == '\r'));
-                }
-                continue;
+        bool at_line_start = true;
+        bool in_header = false;
+        bool header_got_space = false;
+
+        while (true) {
+            ssize_t nr = stream.read_some(chunk_buf.data(), chunk_buf.size());
+            if (nr < 0) {
+                std::fprintf(stderr, "Error: %s\n", stream.error_msg().c_str());
+                return false;
             }
-            for (char* p = s; *p; ++p) {
-                unsigned char ch = static_cast<unsigned char>(*p);
+            if (nr == 0) break;
+            const char* data = chunk_buf.data();
+            const size_t n = static_cast<size_t>(nr);
+            for (size_t i = 0; i < n; ++i) {
+                unsigned char ch = static_cast<unsigned char>(data[i]);
+                if (in_header) {
+                    if (ch == '\n') {
+                        in_header = false;
+                        at_line_start = true;
+                        if (cur_name.empty()) {
+                            fmt_err = true;
+                            fmt_err_msg = "malformed FASTA header (empty contig name) in '" + fasta_path + "'";
+                            break;
+                        }
+                    } else if (ch == '\r' || ch == ' ' || ch == '\t') {
+                        header_got_space = true;
+                    } else if (!header_got_space) {
+                        cur_name.push_back(static_cast<char>(ch));
+                    }
+                    continue;
+                }
+                if (at_line_start) {
+                    if (ch == '>') {
+                        finish_contig();
+                        cur_name.clear();
+                        cur_start = gpos;
+                        in_header = true;
+                        header_got_space = false;
+                        at_line_start = false;
+                        continue;
+                    }
+                    if (ch == '\n' || ch == '\r') continue;
+                    at_line_start = false;
+                }
+                if (ch == '\n') {
+                    at_line_start = true;
+                    continue;
+                }
                 if (ch <= ' ') continue;
+                if (cur_name.empty()) {
+                    fmt_err = true;
+                    fmt_err_msg = "malformed FASTA input (sequence data before any '>' header) in '" + fasta_path + "'";
+                    break;
+                }
                 uint8_t b = BASE_LUT[ch];
                 uint8_t b2 = (b < 4) ? b : 0u; // deterministic 'A' placeholder in pac, masked by ambig_runs
                 if (b >= 4) {
@@ -513,11 +826,24 @@ public:
                 }
                 ++gpos;
             }
+            if (fmt_err) break;
+        }
+        stream.close();
+        if (stream.has_error()) {
+            std::fprintf(stderr, "Error: %s\n", stream.error_msg().c_str());
+            return false;
+        }
+        if (fmt_err) {
+            std::fprintf(stderr, "Error: %s\n", fmt_err_msg.c_str());
+            return false;
+        }
+        if (in_header && cur_name.empty()) {
+            std::fprintf(stderr, "Error: malformed FASTA header (empty contig name) in '%s'\n", fasta_path.c_str());
+            return false;
         }
         if (in_ambig) ambig_runs.push_back(AmbigRun{ambig_start, gpos});
         if ((gpos & 3ULL) != 0ULL) owned_pac.push_back(cur_byte);
         finish_contig();
-        gzclose(gz);
         if (bounds_err || gpos >= (1ULL << 34)) {
             std::fprintf(stderr, "Error: reference exceeds STADIA limits (max 17.18 Gb total, max 2.14 Gb per contig)\n");
             return false;
