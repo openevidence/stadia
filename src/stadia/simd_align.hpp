@@ -4,7 +4,7 @@
 namespace stadia {
 
 struct AlignResult {
-    int32_t score = 0;
+    int64_t score = 0;
     uint32_t u_start = 0;
     uint32_t u_end = 0;
     uint32_t nm = 0;
@@ -34,7 +34,7 @@ struct Chain {
 inline void finalize_align_stats(const uint8_t* u, const uint8_t* v, AlignResult& res) noexcept {
     uint32_t ui = res.u_start, vi = 0;
     uint32_t nm = 0, matches = 0, mdel = 0, mins = 0;
-    int32_t sc = 0;
+    int64_t sc = 0;
     for (uint32_t c : res.cigar) {
         uint32_t len = cigar_len(c);
         uint32_t op = cigar_op(c);
@@ -50,12 +50,12 @@ inline void finalize_align_stats(const uint8_t* u, const uint8_t* v, AlignResult
             }
         } else if (op == CIG_I) {
             vi += len; nm += len; mins = std::max(mins, len);
-            sc -= std::min(GAP_OPEN1 + static_cast<int32_t>(len) * GAP_EXT1,
-                           GAP_OPEN2 + static_cast<int32_t>(len) * GAP_EXT2);
+            sc -= std::min<int64_t>(GAP_OPEN1 + static_cast<int64_t>(len) * GAP_EXT1,
+                                    GAP_OPEN2 + static_cast<int64_t>(len) * GAP_EXT2);
         } else if (op == CIG_D) {
             ui += len; nm += len; mdel = std::max(mdel, len);
-            sc -= std::min(GAP_OPEN1 + static_cast<int32_t>(len) * GAP_EXT1,
-                           GAP_OPEN2 + static_cast<int32_t>(len) * GAP_EXT2);
+            sc -= std::min<int64_t>(GAP_OPEN1 + static_cast<int64_t>(len) * GAP_EXT1,
+                                    GAP_OPEN2 + static_cast<int64_t>(len) * GAP_EXT2);
         } else if (op == CIG_S) {
             vi += len;
         }
@@ -1161,7 +1161,7 @@ inline int32_t chain_gap_penalty(int32_t dr, int32_t dq) noexcept {
 }
 
 inline void chain_dp_core(const Anchor* anc, size_t n, int32_t max_gap, int32_t max_desert,
-                          bool use_simd, std::vector<int32_t>& dp, std::vector<int32_t>& pred) {
+                          bool use_simd, std::vector<int64_t>& dp, std::vector<int32_t>& pred) {
     (void)use_simd;
     dp.resize(n);
     pred.assign(n, -1);
@@ -1179,7 +1179,7 @@ inline void chain_dp_core(const Anchor* anc, size_t n, int32_t max_gap, int32_t 
         const int32_t ri = r_arr[i];
         const int32_t qi = q_arr[i];
         const int32_t wi = anc[i].weight;
-        int32_t best_sc = wi * 19;
+        int64_t best_sc = static_cast<int64_t>(wi) * 19;
         int32_t best_j = -1;
 
         size_t j_stop = (i > MAX_BACK) ? (i - MAX_BACK) : 0;
@@ -1219,19 +1219,17 @@ inline void chain_dp_core(const Anchor* anc, size_t n, int32_t max_gap, int32_t 
                 __m256i vp1 = _mm256_add_epi32(vdelta, vdelta);
                 __m256i vp2 = _mm256_add_epi32(v_32, _mm256_srli_epi32(vdelta, 3));
                 __m256i vpen_lin = _mm256_min_epi32(vp1, vp2);
-                __m256i vdp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&dp[j]));
-                __m256i vbase = _mm256_sub_epi32(_mm256_add_epi32(vdp, vgain), _mm256_add_epi32(vpen_lin, _mm256_srli_epi32(vdmin, 8)));
+                __m256i vstep = _mm256_sub_epi32(vgain, _mm256_add_epi32(vpen_lin, _mm256_srli_epi32(vdmin, 8)));
 
-                alignas(32) int32_t base_arr[8], del_arr[8], m_arr[8];
-                _mm256_store_si256(reinterpret_cast<__m256i*>(base_arr), vbase);
+                alignas(32) int32_t step_arr[8], del_arr[8], m_arr[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(step_arr), vstep);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(del_arr), vdelta);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(m_arr), valid);
                 for (size_t k = 0; k < 8; ++k) {
                     if (m_arr[k] == 0) continue;
                     int32_t d = del_arr[k];
                     int32_t plog = (d == 0) ? 0 : (4 * (31 - __builtin_clz(static_cast<uint32_t>(d + 1))));
-                    // Note: when d == 0, vpen_lin was min(0, 32) = 0, so base_arr[k] - plog is exact!
-                    int32_t sc = base_arr[k] - plog;
+                    int64_t sc = dp[j + k] + static_cast<int64_t>(step_arr[k] - plog);
                     if (sc > best_sc || (sc == best_sc && static_cast<int32_t>(j + k) > best_j)) {
                         best_sc = sc;
                         best_j = static_cast<int32_t>(j + k);
@@ -1247,7 +1245,7 @@ inline void chain_dp_core(const Anchor* anc, size_t n, int32_t max_gap, int32_t 
             int32_t dmin = std::min(dr, dq);
             if (dmin > max_desert) continue;
             int32_t span = std::min(19, dmin);
-            int32_t sc = dp[j] + span * wi - chain_gap_penalty(dr, dq);
+            int64_t sc = dp[j] + static_cast<int64_t>(span * wi - chain_gap_penalty(dr, dq));
             if (sc > best_sc || (sc == best_sc && static_cast<int32_t>(j) > best_j)) {
                 best_sc = sc;
                 best_j = static_cast<int32_t>(j);
@@ -1301,7 +1299,8 @@ inline void extract_chains_canonical(uint32_t cid, uint8_t strand, uint32_t cont
 
     struct ChainTls {
         std::vector<Anchor> work;
-        std::vector<int32_t> dp, pred;
+        std::vector<int64_t> dp;
+        std::vector<int32_t> pred;
         std::vector<uint32_t> order, chain_idx;
         std::vector<uint8_t> used;
     };
@@ -1321,7 +1320,8 @@ inline void extract_chains_canonical(uint32_t cid, uint8_t strand, uint32_t cont
     int32_t max_gap = static_cast<int32_t>(std::min<uint32_t>(12000u, std::max<uint32_t>(600u, 2u * q_len)));
     int32_t max_desert = 850;
 
-    auto &dp = ctls.dp, &pred = ctls.pred;
+    auto& dp = ctls.dp;
+    auto& pred = ctls.pred;
     chain_dp_core(ptr, w, max_gap, max_desert, true, dp, pred);
 
     auto& order = ctls.order;
@@ -1349,7 +1349,7 @@ inline void extract_chains_canonical(uint32_t cid, uint8_t strand, uint32_t cont
             // Recompute exact score of remaining unused suffix
             if (chain_idx.size() < 2) continue;
         }
-        int32_t sc = 0;
+        int64_t sc = 0;
         if (!hit_used) {
             sc = dp[end_i];
         } else {

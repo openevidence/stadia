@@ -136,7 +136,8 @@ static void test_9mb_contig_no_overflow() {
     std::string c2 = c1;
     for (uint32_t i = 500; i < L; i += 500) c2[i] = "ACGT"[(BASE_LUT[static_cast<uint8_t>(c2[i])] + 1u) & 3u];
 
-    std::string ref_p = "/tmp/stadia_r1b1_9mb_ref.fa";
+    const char* td = std::getenv("TMPDIR");
+    std::string ref_p = std::string(td && td[0] ? td : ".") + "/stadia_r1b1_9mb_ref.fa";
     FILE* fp = std::fopen(ref_p.c_str(), "wb");
     assert(fp != nullptr);
     std::fprintf(fp, ">chr1\n%s\n>chr2\n%s\n", c1.c_str(), c2.c_str());

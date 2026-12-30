@@ -485,14 +485,29 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
     uint32_t top_qf = (top_ch.strand == 0) ? top_ch.q_first : (qlen - 1 - top_ch.q_last);
     uint32_t top_ql = (top_ch.strand == 0) ? top_ch.q_last  : (qlen - 1 - top_ch.q_first);
 
+    auto chain_overlaps_cand = [](const Chain& ch, const CandAlign& ex) noexcept -> bool {
+        if (ex.cid != ch.cid || ex.strand != ch.strand) return false;
+        uint32_t cb = (ch.r_first > 9u) ? (ch.r_first - 9u) : 0u;
+        uint32_t ce = ch.r_last + 10u;
+        int64_t rovl = static_cast<int64_t>(std::min(ex.r_end, ce)) - static_cast<int64_t>(std::max(ex.r_start, cb));
+        uint32_t mn = std::max(1u, std::min(ex.r_end - ex.r_start, ce - cb));
+        return rovl >= static_cast<int64_t>(0.50 * mn);
+    };
+    auto cands_same_locus = [](const CandAlign& a, const CandAlign& b) noexcept -> bool {
+        if (a.cid != b.cid || a.strand != b.strand) return false;
+        int64_t rovl = static_cast<int64_t>(std::min(a.r_end, b.r_end)) - static_cast<int64_t>(std::max(a.r_start, b.r_start));
+        uint32_t mn = std::max(1u, std::min(a.r_end - a.r_start, b.r_end - b.r_start));
+        return rovl >= static_cast<int64_t>(0.50 * mn);
+    };
+
     size_t aligned_pri = 0;
+    size_t raw_pri_tries = 0;
     for (const auto& ch : chains) {
         uint32_t cqf = (ch.strand == 0) ? ch.q_first : (qlen - 1 - ch.q_last);
         uint32_t cql = (ch.strand == 0) ? ch.q_last  : (qlen - 1 - ch.q_first);
         int64_t ovl = static_cast<int64_t>(std::min(top_ql, cql)) - static_cast<int64_t>(std::max(top_qf, cqf));
         uint32_t min_w = std::max(1u, std::min(top_ql - top_qf + 1, cql - cqf + 1));
         if (ovl >= static_cast<int64_t>(0.30 * min_w)) {
-            // Early exit when primary is already near-exact (<=1 edit) and remaining chains are weak (<55% of top chain score)
             if (aligned_pri >= 1 && !primary_cands.empty() && primary_cands[0].nm <= 1 &&
                 static_cast<int64_t>(ch.score) * 100 < static_cast<int64_t>(top_ch.score) * 55 && ch.anchors.size() < 3) {
                 break;
@@ -500,25 +515,30 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
             bool strong_competitor = (aligned_pri == 0) ||
                                      (static_cast<int64_t>(ch.score) * 100 >= static_cast<int64_t>(top_ch.score) * 45) ||
                                      (ch.anchors.size() >= 3 && static_cast<int64_t>(ch.score) * 100 >= static_cast<int64_t>(top_ch.score) * 30);
-            if (aligned_pri < 6 && strong_competitor) {
+            if (aligned_pri < 6 && raw_pri_tries < 24 && strong_competitor) {
+                // Skip shifted tandem-repeat chains already covered by an accepted primary locus BEFORE DP!
+                bool pre_dup = false;
+                for (const auto& ex : primary_cands) {
+                    if (chain_overlaps_cand(ch, ex)) { pre_dup = true; break; }
+                }
+                if (pre_dup) continue;
+                ++raw_pri_tries;
                 CandAlign ca;
                 if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, false, ca, inner_threads)) {
-                    // Deduplicate overlapping alignments at same genomic locus
                     bool dup = false;
                     for (auto& ex : primary_cands) {
-                        if (ex.cid == ca.cid && ex.strand == ca.strand) {
-                            int64_t rovl = static_cast<int64_t>(std::min(ex.r_end, ca.r_end)) - static_cast<int64_t>(std::max(ex.r_start, ca.r_start));
-                            if (rovl >= static_cast<int64_t>(0.5 * std::min(ex.r_end - ex.r_start, ca.r_end - ca.r_start))) {
-                                if (cand_better_canonical(idx, ca, ex)) ex = ca;
-                                dup = true;
-                                break;
-                            }
+                        if (cands_same_locus(ex, ca)) {
+                            if (cand_better_canonical(idx, ca, ex)) ex = ca;
+                            dup = true;
+                            break;
                         }
                     }
-                    if (!dup && passes_mapping_filter(ca, idx.total_bases, qlen)) {
-                        primary_cands.push_back(std::move(ca));
+                    if (!dup) {
+                        if (passes_mapping_filter(ca, idx.total_bases, qlen)) {
+                            primary_cands.push_back(std::move(ca));
+                        }
+                        ++aligned_pri;
                     }
-                    ++aligned_pri;
                 }
             }
         }
@@ -529,14 +549,30 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
     });
     if (primary_cands.empty()) return;
 
-    // Extract disjoint query-interval supplementary split-SV alignments with smooth monotone thresholds
-    // and per-supplementary competing paralog scoring (zero hardcoded 4-supp cap, zero fabricated MAPQ!)
+    // Extract disjoint query-interval supplementary split-SV alignments with smooth monotone thresholds,
+    // strict disjointness against covered/emitted loci (zero self-cloning!), and exact per-supp Bayesian MAPQ.
     if (qlen >= 90) {
         const uint32_t min_cspan = std::clamp<uint32_t>(qlen / 6u, 34u, 200u);
         const uint32_t min_saln  = std::clamp<uint32_t>(qlen / 5u, 45u, 200u);
         const size_t max_supps   = std::max<size_t>(16u, static_cast<size_t>(qlen / 50000u));
         std::vector<std::pair<uint32_t, uint32_t>> covered;
         covered.emplace_back(primary_cands[0].q_cov_beg, primary_cands[0].q_cov_end);
+
+        auto overlaps_covered = [&](uint32_t qb, uint32_t qe, double frac) noexcept -> bool {
+            uint32_t len = (qe > qb) ? (qe - qb) : 1u;
+            for (const auto& [cb, ce] : covered) {
+                int64_t ov = static_cast<int64_t>(std::min(ce, qe)) - static_cast<int64_t>(std::max(cb, qb));
+                if (ov > static_cast<int64_t>(frac * len)) return true;
+            }
+            return false;
+        };
+        auto overlaps_emitted = [&](const CandAlign& x) noexcept -> bool {
+            if (cands_same_locus(primary_cands[0], x)) return true;
+            for (const auto& ex : supp_cands) {
+                if (cands_same_locus(ex, x)) return true;
+            }
+            return false;
+        };
 
         for (size_t ci = 0; ci < chains.size(); ++ci) {
             if (supp_cands.size() >= max_supps) break;
@@ -545,63 +581,84 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
             uint32_t cql = (ch.strand == 0) ? ch.q_last  : (qlen - 1 - ch.q_first);
             uint32_t cspan = cql - cqf + 19;
             if (cspan < min_cspan) continue;
+            if (overlaps_covered(cqf, cql + 1u, 0.20)) continue;
 
-            bool overlaps_cov = false;
-            for (const auto& [cb, ce] : covered) {
-                int64_t ov = static_cast<int64_t>(std::min(ce, cql)) - static_cast<int64_t>(std::max(cb, cqf));
-                if (ov > static_cast<int64_t>(0.20 * cspan)) { overlaps_cov = true; break; }
+            // Skip chains whose genomic locus is already emitted as primary or an earlier supplementary
+            bool em_pre = chain_overlaps_cand(ch, primary_cands[0]);
+            if (!em_pre) {
+                for (const auto& ex : supp_cands) {
+                    if (chain_overlaps_cand(ch, ex)) { em_pre = true; break; }
+                }
             }
-            if (overlaps_cov) continue;
+            if (em_pre) continue;
 
             CandAlign sa;
             if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, true, sa, inner_threads)) {
                 uint32_t saln = sa.q_cov_end - sa.q_cov_beg;
-                if (saln >= min_saln && passes_mapping_filter(sa, idx.total_bases, saln)) {
-                    bool ov2 = false;
-                    for (const auto& [cb, ce] : covered) {
-                        int64_t ov = static_cast<int64_t>(std::min(ce, sa.q_cov_end)) - static_cast<int64_t>(std::max(cb, sa.q_cov_beg));
-                        if (ov > static_cast<int64_t>(0.25 * saln)) { ov2 = true; break; }
-                    }
-                    if (!ov2) {
-                        // Score competing paralog chains covering THIS supplementary segment's query interval [sa.q_cov_beg, sa.q_cov_end)
-                        std::vector<CandAlign> scomp_alns;
-                        scomp_alns.push_back(sa);
-                        size_t s_eval = 0;
-                        for (size_t cj = 0; cj < chains.size() && s_eval < 5; ++cj) {
-                            if (cj == ci) continue;
-                            const auto& c2 = chains[cj];
-                            if (static_cast<int64_t>(c2.score) * 100 < static_cast<int64_t>(ch.score) * 45) continue;
-                            uint32_t qf2 = (c2.strand == 0) ? c2.q_first : (qlen - 1 - c2.q_last);
-                            uint32_t ql2 = (c2.strand == 0) ? c2.q_last  : (qlen - 1 - c2.q_first);
-                            int64_t ovc = static_cast<int64_t>(std::min(sa.q_cov_end, ql2 + 1u)) - static_cast<int64_t>(std::max(sa.q_cov_beg, qf2));
-                            uint32_t mnw = std::max(1u, std::min(saln, ql2 - qf2 + 1u));
-                            if (ovc < static_cast<int64_t>(0.30 * mnw)) continue;
-                            CandAlign alt;
-                            if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, c2, true, alt, 1)) {
-                                bool same_loc = false;
-                                for (const auto& ex : scomp_alns) {
-                                    if (ex.cid == alt.cid && ex.strand == alt.strand) {
-                                        int64_t rov = static_cast<int64_t>(std::min(ex.r_end, alt.r_end)) - static_cast<int64_t>(std::max(ex.r_start, alt.r_start));
-                                        if (rov >= static_cast<int64_t>(0.5 * std::min(ex.r_end - ex.r_start, alt.r_end - alt.r_start))) {
-                                            same_loc = true; break;
-                                        }
-                                    }
+                if (saln >= min_saln && passes_mapping_filter(sa, idx.total_bases, saln) &&
+                    !overlaps_covered(sa.q_cov_beg, sa.q_cov_end, 0.25) && !overlaps_emitted(sa)) {
+                    const uint32_t orig_qb = sa.q_cov_beg;
+                    const uint32_t orig_qe = sa.q_cov_end;
+
+                    // Score competing paralog chains mutually covering THIS supplementary interval [orig_qb, orig_qe)
+                    std::vector<CandAlign> scomp_alns;
+                    scomp_alns.push_back(sa);
+                    size_t s_eval = 0;
+                    size_t raw_s_tries = 0;
+                    for (size_t cj = 0; cj < chains.size() && s_eval < 5 && raw_s_tries < 20; ++cj) {
+                        if (cj == ci) continue;
+                        const auto& c2 = chains[cj];
+                        if (static_cast<int64_t>(c2.score) * 100 < static_cast<int64_t>(ch.score) * 45) continue;
+                        uint32_t qf2 = (c2.strand == 0) ? c2.q_first : (qlen - 1 - c2.q_last);
+                        uint32_t ql2 = (c2.strand == 0) ? c2.q_last  : (qlen - 1 - c2.q_first);
+                        // Exclude chains overlapping any already-covered primary/supp interval!
+                        if (overlaps_covered(qf2, ql2 + 1u, 0.25)) continue;
+                        // Require mutual overlap with THIS supplementary segment's own interval!
+                        int64_t ovc = static_cast<int64_t>(std::min(orig_qe, ql2 + 1u)) - static_cast<int64_t>(std::max(orig_qb, qf2));
+                        if (ovc < static_cast<int64_t>(0.50 * saln)) continue;
+                        // Skip shifted tandem-repeat chains already represented in scomp_alns or emitted loci BEFORE DP!
+                        bool pre_seen = chain_overlaps_cand(c2, primary_cands[0]);
+                        if (!pre_seen) {
+                            for (const auto& ex : supp_cands) if (chain_overlaps_cand(c2, ex)) { pre_seen = true; break; }
+                        }
+                        if (!pre_seen) {
+                            for (const auto& ex : scomp_alns) if (chain_overlaps_cand(c2, ex)) { pre_seen = true; break; }
+                        }
+                        if (pre_seen) continue;
+
+                        ++raw_s_tries;
+                        CandAlign alt;
+                        if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, c2, true, alt, 1)) {
+                            if (overlaps_emitted(alt) || overlaps_covered(alt.q_cov_beg, alt.q_cov_end, 0.25)) continue;
+                            int64_t ov_alt = static_cast<int64_t>(std::min(orig_qe, alt.q_cov_end)) - static_cast<int64_t>(std::max(orig_qb, alt.q_cov_beg));
+                            if (ov_alt < static_cast<int64_t>(0.50 * saln)) continue;
+                            bool same_loc = false;
+                            for (auto& ex : scomp_alns) {
+                                if (cands_same_locus(ex, alt)) {
+                                    if (cand_better_canonical(idx, alt, ex)) ex = alt;
+                                    same_loc = true;
+                                    break;
                                 }
-                                if (!same_loc) {
-                                    scomp_alns.push_back(std::move(alt));
-                                }
+                            }
+                            if (!same_loc) {
+                                scomp_alns.push_back(std::move(alt));
                                 ++s_eval;
                             }
                         }
-                        // Sort canonically so best locus wins and store all competing scores for exact Bayesian MAPQ!
-                        std::sort(scomp_alns.begin(), scomp_alns.end(), [&](const CandAlign& a, const CandAlign& b) {
-                            return cand_better_canonical(idx, a, b);
-                        });
-                        sa = std::move(scomp_alns[0]);
-                        sa.comp_scores.clear();
-                        for (size_t k = 1; k < scomp_alns.size(); ++k) sa.comp_scores.push_back(scomp_alns[k].score);
-                        sa.is_supp = true;
-                        covered.emplace_back(sa.q_cov_beg, sa.q_cov_end);
+                    }
+                    std::sort(scomp_alns.begin(), scomp_alns.end(), [&](const CandAlign& a, const CandAlign& b) {
+                        return cand_better_canonical(idx, a, b);
+                    });
+                    sa = std::move(scomp_alns[0]);
+                    sa.comp_scores.clear();
+                    for (size_t k = 1; k < scomp_alns.size(); ++k) sa.comp_scores.push_back(scomp_alns[k].score);
+                    sa.is_supp = true;
+                    // Always mark the tested tail interval covered so repeat chains cannot re-trigger!
+                    covered.emplace_back(orig_qb, orig_qe);
+                    if (!overlaps_emitted(sa)) {
+                        if (sa.q_cov_beg != orig_qb || sa.q_cov_end != orig_qe) {
+                            covered.emplace_back(sa.q_cov_beg, sa.q_cov_end);
+                        }
                         supp_cands.push_back(std::move(sa));
                     }
                 }
@@ -609,7 +666,6 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
         }
     }
 }
-
 
 struct OutRecord {
     std::string qname;
@@ -738,17 +794,6 @@ inline uint8_t compute_supp_bayesian_mapq(const CandAlign& sa, uint64_t total_re
     if (p_wrong <= 1e-6) return 60;
     int mq = static_cast<int>(std::llround(-10.0 * std::log10(p_wrong)));
     return static_cast<uint8_t>(std::clamp(mq, 0, 60));
-}
-
-inline std::string format_sa_entry(const StadiaIndex& idx, const CandAlign& c) {
-    char buf[64];
-    int n = std::snprintf(buf, sizeof(buf), ",%u,%c,", c.r_start + 1u, c.strand ? '-' : '+');
-    std::string s = idx.contigs[c.cid].name;
-    s.append(buf, static_cast<size_t>(n));
-    s += cigar_to_string(c.cigar);
-    n = std::snprintf(buf, sizeof(buf), ",%u,%u;", static_cast<unsigned>(c.mapq), c.nm);
-    s.append(buf, static_cast<size_t>(n));
-    return s;
 }
 
 inline OutRecord build_sam_record(const StadiaIndex& idx, const ReadRecord& rd,
@@ -933,7 +978,9 @@ inline void rescue_mate_from_anchors(const StadiaIndex& idx, const CalibModel& c
         ca.max_del = ar.max_del;
         ca.max_ins = ar.max_ins;
         ca.cigar = std::move(ar.cigar);
-        double h2 = seq_entropy_bits(v, qlen);
+        uint32_t cov_len = (ca.q_cov_end > ca.q_cov_beg) ? (ca.q_cov_end - ca.q_cov_beg) : 0u;
+        uint32_t o_beg = (target_strand == 0) ? ca.q_cov_beg : (qlen - ca.q_cov_end);
+        double h2 = seq_entropy_bits(v + o_beg, cov_len);
         ca.eff_score = static_cast<double>(ca.score) * std::clamp(h2 / 1.72, 0.0, 1.0);
         if (passes_mapping_filter(ca, idx.total_bases, qlen)) {
             mate_hits.push_back(std::move(ca));

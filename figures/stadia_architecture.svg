@@ -1,38 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 240" width="840" height="240">
-  <rect width="840" height="240" fill="#f8fafc" rx="10"/>
-  <text x="420" y="34" text-anchor="middle" font-family="system-ui,sans-serif" font-size="18" font-weight="700" fill="#0f172a">STADIA: Unified Zero-Preset Genomic DNA Alignment Core</text>
-  <rect x="24" y="62" width="176" height="128" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
-  <text x="112" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#1e3a8a">1. Open-Syncmer .sti</text>
-  <text x="112" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Nested (19,15,7) mix30</text>
-  <text x="112" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">6 B/posting mmap SoA</text>
-  <text x="112" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">2.10 GiB on GRCh38</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 226" width="860" height="226">
+  <rect width="860" height="226" fill="#f8fafc" rx="10"/>
+  <text x="430" y="34" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="17" font-weight="700" fill="#0f172a">STADIA: Unified Zero-Preset Genomic DNA Alignment Core</text>
 
-  <line x1="200" y1="126" x2="226" y2="126" stroke="#475569" stroke-width="2"/>
-  <polygon points="226,121 236,126 226,131" fill="#475569"/>
+  <rect x="16" y="56" width="190" height="126" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+  <text x="111" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#1e3a8a">1. Open-Syncmer .sti</text>
+  <text x="111" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Nested (19,15,7) mix30</text>
+  <text x="111" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">6 B/posting mmap SoA</text>
+  <text x="111" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">2.10 GiB on GRCh38</text>
 
-  <rect x="236" y="62" width="176" height="128" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
-  <text x="324" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#115e59">2. Self-Calibration</text>
-  <text x="324" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Global min-hash sketch</text>
-  <text x="324" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Error &amp; MAPQ temperature</text>
-  <text x="324" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Paired-end insert fit</text>
+  <line x1="206" y1="119" x2="220" y2="119" stroke="#475569" stroke-width="2"/>
+  <polygon points="220,114 228,119 220,124" fill="#475569"/>
 
-  <line x1="412" y1="126" x2="438" y2="126" stroke="#475569" stroke-width="2"/>
-  <polygon points="438,121 448,126 438,131" fill="#475569"/>
+  <rect x="228" y="56" width="190" height="126" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
+  <text x="323" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#115e59">2. Self-Calibration</text>
+  <text x="323" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Global min-hash sketch</text>
+  <text x="323" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Error &amp; MAPQ fit</text>
+  <text x="323" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Paired-end insert fit</text>
 
-  <rect x="448" y="62" width="176" height="128" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
-  <text x="536" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#4c1d95">3. WFA + SIMD DP</text>
-  <text x="536" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">2-piece convex affine</text>
-  <text x="536" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">AVX-512/AVX2 + pthread</text>
-  <text x="536" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Exact RC symmetry</text>
+  <line x1="418" y1="119" x2="432" y2="119" stroke="#475569" stroke-width="2"/>
+  <polygon points="432,114 440,119 432,124" fill="#475569"/>
 
-  <line x1="624" y1="126" x2="650" y2="126" stroke="#475569" stroke-width="2"/>
-  <polygon points="650,121 660,126 650,131" fill="#475569"/>
+  <rect x="440" y="56" width="190" height="126" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="535" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#4c1d95">3. WFA + SIMD DP</text>
+  <text x="535" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">2-piece convex affine</text>
+  <text x="535" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">AVX-512/AVX2 + pthread</text>
+  <text x="535" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Exact RC symmetry</text>
 
-  <rect x="660" y="62" width="156" height="128" rx="8" fill="#ffffff" stroke="#ea580c" stroke-width="2"/>
-  <text x="738" y="90" text-anchor="middle" font-family="system-ui,sans-serif" font-size="14" font-weight="700" fill="#9a3412">4. MAPQ &amp; BAM</text>
-  <text x="738" y="116" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Per-segment Bayesian</text>
-  <text x="738" y="138" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">Parallel BGZF + O(1) BAI</text>
-  <text x="738" y="160" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#334155">uBAM MM/ML &amp; CG:B:I</text>
+  <line x1="630" y1="119" x2="644" y2="119" stroke="#475569" stroke-width="2"/>
+  <polygon points="644,114 652,119 644,124" fill="#475569"/>
 
-  <text x="420" y="220" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" fill="#475569">PacBio HiFi  ·  Oxford Nanopore R10.4.1  ·  Illumina PE/SE  ·  Assembly Liftover</text>
+  <rect x="652" y="56" width="192" height="126" rx="8" fill="#ffffff" stroke="#ea580c" stroke-width="2"/>
+  <text x="748" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#9a3412">4. MAPQ &amp; BAM</text>
+  <text x="748" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Per-segment Bayesian</text>
+  <text x="748" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">BGZF BAM + O(1) BAI</text>
+  <text x="748" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">uBAM MM/ML &amp; CG:B:I</text>
+
+  <text x="430" y="208" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#475569">PacBio HiFi  ·  Oxford Nanopore R10.4.1  ·  Illumina PE/SE  ·  Assembly Liftover</text>
 </svg>

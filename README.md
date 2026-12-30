@@ -6,7 +6,7 @@ Universal, zero-tuning genomic DNA read aligner for PacBio HiFi, Oxford Nanopore
 
 ## Why STADIA
 
-Genomic pipelines typically juggle separate aligners and platform flags for short reads, long reads, and assemblies while spending tens of gigabytes of memory on a human genome. STADIA unifies all four DNA regimes inside one self-calibrating mathematical core that fits a full human genome index into a 2.10 GiB memory-mapped `.sti` file, aligns sequencing reads in 4–5 GiB peak memory, and writes coordinate-sorted BGZF BAM + BAI files natively.
+Genomic pipelines typically juggle separate aligners and platform flags for short reads, long reads, and assemblies while spending tens of gigabytes of memory on a human genome. STADIA unifies all four DNA regimes inside one self-calibrating mathematical core that fits a full human genome index into a 2.10 GiB memory-mapped `.sti` file, aligns sequencing reads in 4–6 GiB peak memory (7–8 GiB on whole-chromosome assemblies), and writes coordinate-sorted BGZF BAM + BAI files natively.
 
 ## Install
 

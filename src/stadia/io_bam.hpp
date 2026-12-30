@@ -1319,6 +1319,7 @@ public:
             }
             struct RunStream {
                 gzFile gz = nullptr;
+                ~RunStream() { if (gz) { gzclose(gz); gz = nullptr; } }
                 SortItem hdr{};
                 std::vector<uint8_t> payload;
                 bool next() {
@@ -1389,13 +1390,27 @@ public:
                 spill_files_ = std::move(next_spills);
             }
             std::vector<std::unique_ptr<RunStream>> streams;
+            auto fail_final_merge = [&]() -> bool {
+                streams.clear();
+                std::fclose(fp);
+                ::unlink(tmp_bam.c_str());
+                return false;
+            };
             for (const auto& sp : spill_files_) {
                 auto rs = std::make_unique<RunStream>();
                 rs->gz = gzopen(sp.c_str(), "rb");
-                if (!rs->gz) { std::fclose(fp); ::unlink(tmp_bam.c_str()); return false; }
+                if (!rs->gz) return fail_final_merge();
                 gzbuffer(rs->gz, 1 << 18);
-                if (rs->next()) streams.push_back(std::move(rs));
-                else gzclose(rs->gz);
+                if (rs->next()) {
+                    streams.push_back(std::move(rs));
+                } else {
+                    int gerr = Z_OK;
+                    gzerror(rs->gz, &gerr);
+                    bool ok_eof = (gzeof(rs->gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                    int crc = gzclose(rs->gz);
+                    rs->gz = nullptr;
+                    if (!ok_eof || crc != Z_OK) return fail_final_merge();
+                }
             }
             auto heap_cmp = [&](size_t a, size_t b) {
                 return cmp_item(streams[b]->hdr, streams[a]->hdr); // min-heap!
@@ -1409,11 +1424,18 @@ public:
                 auto& s = *streams[k];
                 if (!writer.add_sorted_record(s.payload.data(), s.hdr.rec_len,
                                               s.hdr.cid, s.hdr.pos, s.hdr.end_pos, s.hdr.flag)) {
-                    for (auto& st : streams) if (st->gz) gzclose(st->gz);
-                    std::fclose(fp); ::unlink(tmp_bam.c_str()); return false;
+                    return fail_final_merge();
                 }
-                if (s.next()) pq.push(k);
-                else { gzclose(s.gz); s.gz = nullptr; }
+                if (s.next()) {
+                    pq.push(k);
+                } else {
+                    int gerr = Z_OK;
+                    gzerror(s.gz, &gerr);
+                    bool ok_eof = (gzeof(s.gz) != 0) && (gerr == Z_OK || gerr == Z_STREAM_END);
+                    int crc = gzclose(s.gz);
+                    s.gz = nullptr;
+                    if (!ok_eof || crc != Z_OK) return fail_final_merge();
+                }
             }
             for (const auto& sp : spill_files_) ::unlink(sp.c_str());
             spill_files_.clear();

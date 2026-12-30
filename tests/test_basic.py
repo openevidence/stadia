@@ -274,3 +274,83 @@ def test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo(tmp_path: pathlib.Path):
         capture_output=True, text=True, check=True,
     )
     assert "\tr0\t" in "\n" + pr.stdout or "\nr0\t" in pr.stdout
+
+
+def test_r2_b1_no_supplementary_self_cloning(tmp_path: pathlib.Path):
+    """Per-supplementary paralog search must NEVER clone primary or earlier 0x800 alignments."""
+    rng = random.Random(707)
+    pri_seg = rand_dna(rng, 415)
+    junc = rand_dna(rng, 185)
+    rep_tail = rand_dna(rng, 815)
+    # Build reference with unique chr_pri + 25 mutated copies of (junc + rep_tail)
+    parts = [f">chr_pri\n{rand_dna(rng, 2000)}{pri_seg}{junc}{rand_dna(rng, 2000)}\n"]
+    # Also build 3-segment contig test (edge3d): 2000bp chr1 + 450bp chr2 + 145bp shared junc + 655bp mutated repeat
+    seg1 = rand_dna(rng, 2000)
+    seg2 = rand_dna(rng, 305)
+    junc2 = rand_dna(rng, 145)
+    rep2 = rand_dna(rng, 655)
+    parts.append(f">chr1\n{rand_dna(rng, 2000)}{seg1}{rand_dna(rng, 2000)}\n")
+    parts.append(f">chr2\n{rand_dna(rng, 2000)}{seg2}{junc2}{rand_dna(rng, 2000)}\n")
+    for k in range(25):
+        mut_t = mutate(rng, rep_tail, 0.04, 0.0)
+        mut_r2 = mutate(rng, rep2, 0.04, 0.0)
+        parts.append(f">rep_{k}\n{rand_dna(rng, 500)}{junc}{mut_t}{rand_dna(rng, 500)}{junc2}{mut_r2}{rand_dna(rng, 500)}\n")
+    ref = tmp_path / "clone_ref.fa"
+    ref.write_text("".join(parts), encoding="utf-8")
+
+    q = tmp_path / "clone_q.fq"
+    q_pri2 = pri_seg + junc + rep_tail
+    q_edge3d = seg1 + seg2 + junc2 + rep2
+    q.write_text(
+        f"@clone_pri2\n{q_pri2}\n+\n{'I'*len(q_pri2)}\n"
+        f"@edge3d\n{q_edge3d}\n+\n{'I'*len(q_edge3d)}\n",
+        encoding="utf-8",
+    )
+    osam = tmp_path / "clone_out.sam"
+    stadia.align(ref, q, output=osam, threads=2)
+    _, recs = parse_sam_records(osam)
+
+    for qn in ("clone_pri2", "edge3d"):
+        qrecs = [r for r in recs if r["qname"] == qn]
+        assert len(qrecs) >= 1
+        loci = [(r["rname"], r["pos"]) for r in qrecs]
+        assert len(loci) == len(set(loci)), f"{qn} emitted duplicate cloned alignments: {loci}"
+        for r in qrecs:
+            sa = r["tags"].get("SA", ("", ""))[1]
+            self_key = f"{r['rname']},{r['pos']},"
+            assert self_key not in sa, f"{qn} emitted self-referential SA:Z: {sa}"
+
+
+def test_r2_b2_tandem_vntr_mapq_calibration(tmp_path: pathlib.Path):
+    """Shifted tandem-repeat chains must NOT exhaust competitor budgets and fabricate MAPQ=60."""
+    rng = random.Random(808)
+    vntr = "ACAGATAG" * 80  # 640-bp period-8 tandem array
+    uniq = rand_dna(rng, 1000)
+    c1 = rand_dna(rng, 20000) + uniq + rand_dna(rng, 20000)
+    c2 = rand_dna(rng, 42000) + vntr + rand_dna(rng, 20000)
+    c3 = rand_dna(rng, 42000) + vntr + rand_dna(rng, 20000)
+    ref = tmp_path / "vntr_ref.fa"
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n>chr3\n{c3}\n", encoding="utf-8")
+
+    q = tmp_path / "vntr_q.fq"
+    lines = []
+    # 1. Chimeric read: 1,000 bp unique chr1 + 320 bp exact 2-chr VNTR -> 0x800 supp MUST have MAPQ == 0!
+    chim = uniq + vntr[:320]
+    lines.append(f"@chim_uniq_vntr\n{chim}\n+\n{'I'*len(chim)}\n")
+    # 2. 40 null chimeric VNTR reads (75 bp VNTR + 75 bp random) -> 0 false MAPQ >= 20 calls!
+    for i in range(40):
+        nr = vntr[:75] + rand_dna(rng, 75)
+        lines.append(f"@null_vntr_{i}\n{nr}\n+\n{'I'*len(nr)}\n")
+    q.write_text("".join(lines), encoding="utf-8")
+
+    osam = tmp_path / "vntr_out.sam"
+    stadia.align(ref, q, output=osam, threads=2)
+    _, recs = parse_sam_records(osam)
+
+    cv_prims = [r for r in recs if r["qname"] == "chim_uniq_vntr" and (r["flag"] & 0x800) == 0]
+    cv_supps = [r for r in recs if r["qname"] == "chim_uniq_vntr" and (r["flag"] & 0x800) != 0]
+    assert len(cv_prims) == 1 and cv_prims[0]["mapq"] == 60
+    assert len(cv_supps) >= 1 and cv_supps[0]["mapq"] == 0, f"VNTR exact-repeat supp got MAPQ={cv_supps[0]['mapq']}"
+
+    false_mq20 = [r for r in recs if r["qname"].startswith("null_vntr_") and (r["flag"] & 0x904) == 0 and r["mapq"] >= 20]
+    assert len(false_mq20) == 0, f"VNTR chimeric nulls got {len(false_mq20)} false MAPQ>=20 calls!"
