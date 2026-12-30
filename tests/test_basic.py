@@ -433,3 +433,76 @@ def test_r4_whitespace_fastx_and_end_proximal_35bp_del(tmp_path: pathlib.Path):
     stadia.align(ref, q_d35, output=os_d35, threads=2)
     _, drecs = parse_sam_records(os_d35)
     assert len(drecs) == 1 and "35D" in drecs[0]["cigar"], f"End-proximal 35-bp deletion truncated: {drecs}"
+
+
+def test_r5_long_cigar_hard_clipped_supp_bam(tmp_path: pathlib.Path):
+    """SAMv1 §4.2.2: >65,535-op hard-clipped 0x800 supplementaries MUST emit strict 2-op kSmN placeholder + CG:B:I."""
+    import gzip, shutil, struct
+    rng = random.Random(5050)
+    c1 = rand_dna(rng, 380000)
+    c2 = rand_dna(rng, 340000)
+    ref = tmp_path / "cg_ref.fa"
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n", encoding="utf-8")
+
+    # 350-kb primary on chr1 + 310-kb supplementary on chr2 with 26-bp exact syncmer anchors + 6 SNPs per 50 bp -> >74,000 =/X ops + 350000H!
+    pri_part = c1[10000:360000]
+    supp_src = list(c2[10000:320000])
+    for blk in range(50, len(supp_src) - 50, 50):
+        for off_m in (26, 30, 34, 38, 42, 46):
+            p = blk + off_m
+            supp_src[p] = {"A": "C", "C": "G", "G": "T", "T": "A"}[supp_src[p]]
+    supp_part = "".join(supp_src)
+    q_fwd = pri_part + supp_part
+    q_rc = revcomp(q_fwd)
+
+    q_fa = tmp_path / "cg_q.fa"
+    q_fa.write_text(f">lead_h\n{q_fwd}\n>trail_h\n{q_rc}\n", encoding="utf-8")
+    out_bam = tmp_path / "cg_out.bam"
+    stadia.align(ref, q_fa, output=out_bam, threads=2)
+
+    # Pure-Python binary BAM inspection: verify strict 2-op kSmN placeholder AND H inside CG:B:I!
+    raw = gzip.decompress(out_bam.read_bytes())
+    assert raw[:4] == b"BAM\x01"
+    l_text = struct.unpack_from("<I", raw, 4)[0]
+    off = 8 + l_text
+    n_ref = struct.unpack_from("<I", raw, off)[0]
+    off += 4
+    for _ in range(n_ref):
+        l_nm = struct.unpack_from("<I", raw, off)[0]
+        off += 4 + l_nm + 4
+
+    seen_supps = {}
+    while off < len(raw):
+        bsz = struct.unpack_from("<I", raw, off)[0]
+        rec = raw[off + 4 : off + 4 + bsz]
+        off += 4 + bsz
+        ref_id, pos, l_rn, mapq, b_bin, n_cig, flag, l_seq = struct.unpack_from("<iiBBHHHi", rec, 0)
+        qn = rec[32 : 32 + l_rn - 1].decode()
+        if (flag & 0x800) != 0:
+            assert n_cig == 2, f"{qn} 0x800 long-CIGAR placeholder must have strictly n_cigar_op==2 (kSmN), got {n_cig}"
+            c0, c1_op = struct.unpack_from("<II", rec, 32 + l_rn)
+            assert (c0 & 0xF) == 4 and (c0 >> 4) == l_seq, f"{qn} cigar[0] must be {l_seq}S, got op={c0&0xF} len={c0>>4}"
+            assert (c1_op & 0xF) == 3 and (c1_op >> 4) > 150000, f"{qn} cigar[1] must be <rspan>N, got op={c1_op&0xF} len={c1_op>>4}"
+            # Locate CG:B:I tag in aux and verify >65535 ops + H clip preserved!
+            aux_off = 32 + l_rn + n_cig * 4 + (l_seq + 1) // 2 + l_seq
+            cg_idx = rec.find(b"CGBI", aux_off)
+            assert cg_idx != -1, f"{qn} missing CG:B:I tag!"
+            cg_cnt = struct.unpack_from("<I", rec, cg_idx + 4)[0]
+            assert cg_cnt > 65535, f"{qn} CG:B:I count too small: {cg_cnt}"
+            first_op = struct.unpack_from("<I", rec, cg_idx + 8)[0]
+            last_op = struct.unpack_from("<I", rec, cg_idx + 8 + (cg_cnt - 1) * 4)[0]
+            assert (first_op & 0xF) == 5 or (last_op & 0xF) == 5, f"{qn} CG:B:I lost hard-clip H!"
+            seen_supps[qn] = (cg_cnt, first_op, last_op)
+    assert set(seen_supps) == {"lead_h", "trail_h"}, f"Expected both lead_h & trail_h 0x800 supps, got {seen_supps}"
+    assert seen_supps["lead_h"][0] == seen_supps["trail_h"][0], "RC BAM CG:B:I op count asymmetry!"
+
+    # Also verify live htslib/samtools decoding if samtools is on PATH!
+    if shutil.which("samtools"):
+        sv = subprocess.run(["samtools", "view", str(out_bam)], capture_output=True, text=True, check=True)
+        for ln in sv.stdout.splitlines():
+            cols = ln.split("\t")
+            flg = int(cols[1])
+            if (flg & 0x800) != 0:
+                cig = cols[5]
+                assert "H" in cig and "=" in cig and "X" in cig, f"htslib failed to decode CG:B:I: {cols[0]} {cig[:80]}"
+                assert "CG:B:I" not in ln, f"htslib left dangling raw CG:B:I tag on {cols[0]}!"

@@ -20,6 +20,8 @@
 
 namespace stadia {
 
+static_assert(std::endian::native == std::endian::little, "STADIA requires a little-endian host");
+
 // Scoring constants: 2-piece convex affine gap
 // M = +4, X = -8, Gap1(g) = 8 + 4*g, Gap2(g) = 48 + 1*g (crossover at g = 14 bp)
 // Under M=+4, Karlin-Altschul lambda = ln(2)/2 = 0.34657359 (each match = 2 bits).

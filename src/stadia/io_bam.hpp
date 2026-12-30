@@ -787,19 +787,8 @@ inline void encode_bam_record(const OutRecord& r, std::vector<uint8_t>& out) {
     const uint16_t bin = mapped ? bam_reg2bin(r.pos, r.end_pos) : 4680u;
 
     const bool use_cg_tag = mapped && (r.cigar.size() > 65535);
+    const uint16_t n_cigar_op = mapped ? (use_cg_tag ? 2u : static_cast<uint16_t>(r.cigar.size())) : 0u;
     const int32_t l_seq = static_cast<int32_t>(r.seq.size());
-    uint32_t cg_ph[4];
-    uint16_t cg_ph_n = 0;
-    if (use_cg_tag) {
-        uint32_t lh = (!r.cigar.empty() && cigar_op(r.cigar.front()) == CIG_H) ? cigar_len(r.cigar.front()) : 0u;
-        uint32_t th = (r.cigar.size() > 1 && cigar_op(r.cigar.back()) == CIG_H) ? cigar_len(r.cigar.back()) : 0u;
-        if (lh > 0) cg_ph[cg_ph_n++] = make_cigar_op(lh, CIG_H);
-        if (l_seq > 0) cg_ph[cg_ph_n++] = make_cigar_op(static_cast<uint32_t>(l_seq), CIG_S);
-        uint32_t rspan = (r.end_pos > r.pos) ? static_cast<uint32_t>(r.end_pos - r.pos) : 1u;
-        cg_ph[cg_ph_n++] = make_cigar_op(rspan, CIG_N);
-        if (th > 0) cg_ph[cg_ph_n++] = make_cigar_op(th, CIG_H);
-    }
-    const uint16_t n_cigar_op = mapped ? (use_cg_tag ? cg_ph_n : static_cast<uint16_t>(r.cigar.size())) : 0u;
 
     auto push_u8 = [&](uint8_t v) { out.push_back(v); };
     auto push_u16 = [&](uint16_t v) {
@@ -836,7 +825,10 @@ inline void encode_bam_record(const OutRecord& r, std::vector<uint8_t>& out) {
         if (!use_cg_tag) {
             for (uint32_t c : r.cigar) push_i32(static_cast<int32_t>(c));
         } else {
-            for (uint16_t ci = 0; ci < cg_ph_n; ++ci) push_i32(static_cast<int32_t>(cg_ph[ci]));
+            // SAMv1 §4.2.2 mandatory 2-op placeholder kSmN (real CIGAR incl. any H ops lives in CG:B:I)
+            uint32_t rspan = (r.end_pos > r.pos) ? static_cast<uint32_t>(r.end_pos - r.pos) : 1u;
+            push_i32(static_cast<int32_t>(make_cigar_op(static_cast<uint32_t>(l_seq), CIG_S)));
+            push_i32(static_cast<int32_t>(make_cigar_op(rspan, CIG_N)));
         }
     }
 
@@ -1699,10 +1691,10 @@ inline bool run_alignment_pipeline(const StadiaIndex& idx,
                 uint64_t h1 = canonical_ascii_hash(cur_rb.b1[idx_i].seq);
                 uint64_t h2 = canonical_ascii_hash(cur_rb.b2[idx_i].seq);
                 sketch[k] = SketchItem{keys[idx_i],
-                                       (h1 <= h2) ? cur_rb.b1[idx_i].seq : cur_rb.b2[idx_i].seq,
-                                       (h1 <= h2) ? cur_rb.b2[idx_i].seq : cur_rb.b1[idx_i].seq};
+                                       calib_center_slice((h1 <= h2) ? cur_rb.b1[idx_i].seq : cur_rb.b2[idx_i].seq),
+                                       calib_center_slice((h1 <= h2) ? cur_rb.b2[idx_i].seq : cur_rb.b1[idx_i].seq)};
             } else {
-                sketch[k] = SketchItem{keys[idx_i], cur_rb.b1[idx_i].seq, {}};
+                sketch[k] = SketchItem{keys[idx_i], calib_center_slice(cur_rb.b1[idx_i].seq), {}};
             }
         }
     }
