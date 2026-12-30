@@ -28,14 +28,15 @@ struct CandAlign {
     uint32_t r_end = 0;     // 0-based exclusive
     uint32_t q_cov_beg = 0; // query interval in FORWARD read coordinates [0, |Q|)
     uint32_t q_cov_end = 0;
-    int32_t score = 0;
-    int32_t sub_score = 0;
+    int64_t score = 0;
+    int64_t sub_score = 0;
     uint32_t nm = 0;
     uint32_t matches = 0;
     uint32_t max_del = 0;
     uint32_t max_ins = 0;
     uint8_t mapq = 0;
     double eff_score = 0.0;
+    std::vector<int64_t> comp_scores; // competing locus scores overlapping this segment's query interval
     std::vector<uint32_t> cigar;
 };
 
@@ -48,7 +49,7 @@ inline double null_expected_score(uint64_t total_ref_bases, uint32_t qlen) noexc
 
 inline bool passes_mapping_filter(const CandAlign& c, uint64_t total_ref_bases, uint32_t qlen) noexcept {
     uint32_t aln_q = c.q_cov_end > c.q_cov_beg ? (c.q_cov_end - c.q_cov_beg) : 0;
-    uint32_t min_aln = (qlen <= 400) ? std::max<uint32_t>(38u, static_cast<uint32_t>(0.42 * qlen)) : std::min<uint32_t>(200u, static_cast<uint32_t>(0.42 * qlen));
+    uint32_t min_aln = std::clamp<uint32_t>(static_cast<uint32_t>(0.42 * qlen), 38u, 200u);
     if (aln_q < min_aln) return false;
     double s_null = null_expected_score(total_ref_bases, qlen);
     // Require strong separation above Karlin-Altschul random expectation AND positive per-base density
@@ -89,9 +90,215 @@ inline void compute_query_cov(const std::vector<uint32_t>& cigar, uint32_t qlen,
     }
 }
 
+// Streaming Z2-canonicalized mega-contig piecewise aligner (>64 kb up to 250-Mb chromosomes!)
+// 100% RC(ref) symmetric, O(1) RAM per gap, respects inner_threads strictly (0 nested pthreads when inner_threads <= 1).
+inline void align_mega_streaming_core(
+    const StadiaIndex& idx, uint32_t cid, uint32_t win_s, uint32_t win_e,
+    const uint8_t* sv_fwd, uint32_t sub_nv,
+    const std::vector<std::pair<uint32_t, uint32_t>>& rel_anc,
+    bool allow_clip, bool mirror, int inner_threads, AlignResult& ar
+) {
+    const uint32_t nu = win_e - win_s;
+    ar = AlignResult{};
+
+    // Helper: extract u[a..b) in canonical orientation (forward if !mirror, RC of [win_s, win_e) if mirror)
+    auto get_u = [&](uint32_t a, uint32_t b, std::vector<uint8_t>& dst) {
+        if (!mirror) {
+            idx.extract_ref_slice(cid, win_s + a, win_s + b, dst);
+        } else {
+            idx.extract_ref_slice(cid, win_e - b, win_e - a, dst);
+            uint32_t m = static_cast<uint32_t>(dst.size());
+            for (uint32_t i = 0; i < m / 2; ++i) {
+                uint8_t x = dst[i], y = dst[m - 1 - i];
+                dst[i] = (y < 4) ? static_cast<uint8_t>(3u - y) : 4u;
+                dst[m - 1 - i] = (x < 4) ? static_cast<uint8_t>(3u - x) : 4u;
+            }
+            if (m & 1u) {
+                uint8_t x = dst[m / 2];
+                dst[m / 2] = (x < 4) ? static_cast<uint8_t>(3u - x) : 4u;
+            }
+        }
+    };
+    auto get_v = [&](uint32_t a, uint32_t b, std::vector<uint8_t>& dst) {
+        uint32_t m = b - a;
+        dst.resize(m);
+        if (!mirror) {
+            std::memcpy(dst.data(), sv_fwd + a, m);
+        } else {
+            for (uint32_t i = 0; i < m; ++i) {
+                uint8_t x = sv_fwd[sub_nv - 1u - (a + i)];
+                dst[i] = (x < 4) ? static_cast<uint8_t>(3u - x) : 4u;
+            }
+        }
+    };
+
+    // Build canonical-direction anchor list
+    std::vector<std::pair<uint32_t, uint32_t>> can_anc;
+    can_anc.reserve(rel_anc.size());
+    if (!mirror) {
+        can_anc = rel_anc;
+    } else {
+        for (auto it = rel_anc.rbegin(); it != rel_anc.rend(); ++it) {
+            can_anc.emplace_back(nu - 1u - it->first, sub_nv - 1u - it->second);
+        }
+    }
+
+    std::vector<std::pair<uint32_t, uint32_t>> pins;
+    std::vector<uint8_t> tiny_u, tiny_v;
+    for (const auto& [au, av] : can_anc) {
+        if (au < 5 || av < 5 || au + 6 > nu || av + 6 > sub_nv) continue;
+        get_u(au - 5, au + 6, tiny_u);
+        get_v(av - 5, av + 6, tiny_v);
+        if (fast_hamming_mismatches(tiny_u.data(), tiny_v.data(), 11) != 0) continue;
+        if (!pins.empty()) {
+            if (au <= pins.back().first + 12 || av <= pins.back().second + 12) continue;
+            if (au - pins.back().first < 256 && av - pins.back().second < 256) continue;
+        }
+        pins.emplace_back(au, av);
+    }
+    if (pins.empty()) return;
+
+    // 1. Left overhang extension — STRICTLY SYMMETRIC bounds with right overhang (2500u)!
+    uint32_t u0 = pins.front().first, q0 = pins.front().second;
+    if (q0 == 0) {
+        ar.u_start = u0;
+    } else {
+        uint32_t ext_q = std::min(q0, 2500u);
+        uint32_t cap_u = std::min(u0, ext_q + std::max(96u, ext_q / 5u));
+        get_u(u0 - cap_u, u0, tiny_u);
+        get_v(q0 - ext_q, q0, tiny_v);
+        std::vector<uint8_t> ur(cap_u), vr(ext_q);
+        for (uint32_t k = 0; k < cap_u; ++k) ur[k] = tiny_u[cap_u - 1 - k];
+        for (uint32_t k = 0; k < ext_q; ++k) vr[k] = tiny_v[ext_q - 1 - k];
+        uint32_t rus = 0, rue = 0, rve = ext_q;
+        std::vector<uint32_t> lcig;
+        bool do_clip = (allow_clip && q0 > 200u) || (q0 > 2500u);
+        dp_2piece_banded_simd(ur.data(), cap_u, vr.data(), ext_q, false, true, 64, rus, rue, lcig, do_clip, &rve);
+        ar.u_start = u0 - rue;
+        if (rve < q0) push_cigar(ar.cigar, q0 - rve, CIG_S);
+        for (auto it = lcig.rbegin(); it != lcig.rend(); ++it) push_cigar(ar.cigar, cigar_len(*it), cigar_op(*it));
+    }
+
+    // 2. Inter-pin gaps (parallelized ONLY when inner_threads > 1; strictly 0 pthreads when inner_threads <= 1!)
+    const size_t n_gaps = (pins.size() > 1) ? (pins.size() - 1) : 0;
+    const int GT = (n_gaps >= 512 && inner_threads > 1) ? std::min(inner_threads, 16) : 1;
+    if (GT <= 1) {
+        std::vector<uint32_t> gcig;
+        for (size_t p = 0; p < n_gaps; ++p) {
+            uint32_t ua = pins[p].first, qa = pins[p].second;
+            uint32_t ub = pins[p + 1].first, qb = pins[p + 1].second;
+            get_u(ua, ub, tiny_u);
+            get_v(qa, qb, tiny_v);
+            align_global_gap_fast(tiny_u.data(), ub - ua, tiny_v.data(), qb - qa, 64, gcig);
+            for (uint32_t c : gcig) push_cigar(ar.cigar, cigar_len(c), cigar_op(c));
+        }
+    } else {
+        std::vector<std::vector<uint32_t>> gap_cigs(n_gaps);
+        std::atomic<size_t> next_g{0};
+        auto gap_worker = [&]() {
+            std::vector<uint8_t> loc_u, loc_v;
+            while (true) {
+                size_t p = next_g.fetch_add(32, std::memory_order_relaxed);
+                if (p >= n_gaps) break;
+                size_t pe = std::min(n_gaps, p + 32);
+                for (size_t g = p; g < pe; ++g) {
+                    uint32_t ua = pins[g].first, qa = pins[g].second;
+                    uint32_t ub = pins[g + 1].first, qb = pins[g + 1].second;
+                    get_u(ua, ub, loc_u);
+                    get_v(qa, qb, loc_v);
+                    align_global_gap_fast(loc_u.data(), ub - ua, loc_v.data(), qb - qa, 64, gap_cigs[g]);
+                }
+            }
+        };
+        std::vector<pthread_t> gths(static_cast<size_t>(GT - 1));
+        auto gtramp = +[](void* a) -> void* { (*static_cast<decltype(gap_worker)*>(a))(); return nullptr; };
+        for (int t = 1; t < GT; ++t) pthread_create(&gths[static_cast<size_t>(t - 1)], nullptr, gtramp, &gap_worker);
+        gap_worker();
+        for (int t = 1; t < GT; ++t) pthread_join(gths[static_cast<size_t>(t - 1)], nullptr);
+        for (size_t p = 0; p < n_gaps; ++p) {
+            for (uint32_t c : gap_cigs[p]) push_cigar(ar.cigar, cigar_len(c), cigar_op(c));
+        }
+    }
+
+    // 3. Right overhang extension — IDENTICAL symmetric bounds with left overhang (2500u)!
+    uint32_t uk = pins.back().first, qk = pins.back().second;
+    uint32_t q_tail = sub_nv - qk;
+    if (q_tail > 0) {
+        uint32_t ext_q = std::min(q_tail, 2500u);
+        uint32_t cap_u = std::min(nu - uk, ext_q + std::max(96u, ext_q / 5u));
+        get_u(uk, uk + cap_u, tiny_u);
+        get_v(qk, qk + ext_q, tiny_v);
+        uint32_t rus = 0, rue = 0, rve = ext_q;
+        std::vector<uint32_t> rcig;
+        bool do_clip = (allow_clip && q_tail > 200u) || (q_tail > 2500u);
+        dp_2piece_banded_simd(tiny_u.data(), cap_u, tiny_v.data(), ext_q, false, true, 64, rus, rue, rcig, do_clip, &rve);
+        for (uint32_t c : rcig) push_cigar(ar.cigar, cigar_len(c), cigar_op(c));
+        if (rve < q_tail) push_cigar(ar.cigar, q_tail - rve, CIG_S);
+    }
+
+    // 4. Streaming exact stats in 64-KiB chunks (64-bit score!)
+    ar.u_end = ar.u_start + cigar_ref_span(ar.cigar);
+    uint32_t ui = ar.u_start, vi = 0, cbeg = 0, cend = 0, vbeg = 0, vend = 0;
+    for (uint32_t c : ar.cigar) {
+        uint32_t len = cigar_len(c), op = cigar_op(c);
+        if (op == CIG_M || op == CIG_EQ || op == CIG_X) {
+            for (uint32_t k = 0; k < len; ++k) {
+                if (ui >= cend || ui < cbeg) {
+                    cbeg = ui; cend = std::min(ar.u_end, ui + 65536u);
+                    get_u(cbeg, cend, tiny_u);
+                }
+                if (vi >= vend || vi < vbeg) {
+                    vbeg = vi; vend = std::min(sub_nv, vi + 65536u);
+                    get_v(vbeg, vend, tiny_v);
+                }
+                uint8_t bu = tiny_u[ui++ - cbeg], bv = tiny_v[vi++ - vbeg];
+                if (bu < 4 && bv < 4) {
+                    if (bu == bv) { ar.score += SCORE_MATCH; ++ar.matches; }
+                    else { ar.score += SCORE_MISMATCH; ++ar.nm; }
+                } else { ar.score += SCORE_AMBIG; ++ar.nm; }
+            }
+        } else if (op == CIG_I) {
+            vi += len; ar.nm += len; ar.max_ins = std::max(ar.max_ins, len);
+            ar.score -= std::min<int64_t>(GAP_OPEN1 + static_cast<int64_t>(len) * GAP_EXT1,
+                                          GAP_OPEN2 + static_cast<int64_t>(len) * GAP_EXT2);
+        } else if (op == CIG_D) {
+            ui += len; ar.nm += len; ar.max_del = std::max(ar.max_del, len);
+            ar.score -= std::min<int64_t>(GAP_OPEN1 + static_cast<int64_t>(len) * GAP_EXT1,
+                                          GAP_OPEN2 + static_cast<int64_t>(len) * GAP_EXT2);
+        } else if (op == CIG_S) { vi += len; }
+    }
+}
+
+// Streaming O(1)-RAM Z2 lexicographical comparison of (U, V) vs (RC(U), RC(V))
+inline int cmp_mega_vs_rc(const StadiaIndex& idx, uint32_t cid, uint32_t win_s, uint32_t win_e,
+                          const uint8_t* sv, uint32_t sub_nv) {
+    const uint32_t nu = win_e - win_s;
+    std::vector<uint8_t> uf, ur;
+    constexpr uint32_t CH = 4096u;
+    for (uint32_t off = 0; off < nu; off += CH) {
+        uint32_t take = std::min(CH, nu - off);
+        idx.extract_ref_slice(cid, win_s + off, win_s + off + take, uf);
+        idx.extract_ref_slice(cid, win_e - off - take, win_e - off, ur);
+        for (uint32_t i = 0; i < take; ++i) {
+            uint8_t a = uf[i];
+            uint8_t b0 = ur[take - 1u - i];
+            uint8_t b = (b0 < 4) ? static_cast<uint8_t>(3u - b0) : 4u;
+            if (a != b) return (a < b) ? -1 : 1;
+        }
+    }
+    for (uint32_t i = 0; i < sub_nv; ++i) {
+        uint8_t a = sv[i];
+        uint8_t b0 = sv[sub_nv - 1u - i];
+        uint8_t b = (b0 < 4) ? static_cast<uint8_t>(3u - b0) : 4u;
+        if (a != b) return (a < b) ? -1 : 1;
+    }
+    return 0;
+}
+
 // Align one chain using symmetric window padding + canonical (U,V) vs (RC(U),RC(V)) involution
 inline bool align_chain_candidate(const StadiaIndex& idx, const uint8_t* q_fwd04, const uint8_t* q_rc04,
-                                  uint32_t qlen, const Chain& ch, bool force_end_clip, CandAlign& out) {
+                                  uint32_t qlen, const Chain& ch, bool force_end_clip, CandAlign& out,
+                                  int inner_threads = 1) {
     const uint32_t L = idx.contigs[ch.cid].length;
     const uint8_t* v = (ch.strand == 0) ? q_fwd04 : q_rc04;
 
@@ -100,8 +307,6 @@ inline bool align_chain_candidate(const StadiaIndex& idx, const uint8_t* q_fwd04
     uint32_t clip_thr = std::min<uint32_t>(220u, std::max<uint32_t>(32u, qlen / 3u));
     bool allow_clip = force_end_clip || (q_first > clip_thr) || (q_rem > clip_thr);
 
-    // If clipping long unchained overhangs (e.g. supplementary split or INV1500), cap window around chain span + 320bp;
-    // otherwise pad enough to align the full read end-to-end!
     uint32_t pad_L = (allow_clip && q_first > 300) ? 320u : (q_first + std::max(64u, (q_first * 3u) / 16u + 16u));
     uint32_t pad_R = (allow_clip && q_rem > 300)   ? 320u : (q_rem   + std::max(64u, (q_rem   * 3u) / 16u + 16u));
 
@@ -129,131 +334,20 @@ inline bool align_chain_candidate(const StadiaIndex& idx, const uint8_t* q_fwd04
         idx.extract_ref_slice(ch.cid, win_s, win_e, u_win);
         align_window_canonical(u_win.data(), nu, v + v_s, sub_nv, rel_anc, allow_clip, ar);
     } else {
-        // Streaming O(1)-RAM mega-contig piecewise aligner (>64 kb up to 250-Mb chromosomes!):
-        // Extracts ONLY tiny local reference slices (~300 bp) per inter-pin gap instead of allocating 64+ MB!
-        const uint8_t* sv = v + v_s;
-        std::vector<std::pair<uint32_t, uint32_t>> pins;
-        std::vector<uint8_t> tiny_u;
-        for (const auto& [au, av] : rel_anc) {
-            if (au < 5 || av < 5 || au + 6 > nu || av + 6 > sub_nv) continue;
-            idx.extract_ref_slice(ch.cid, win_s + au - 5, win_s + au + 6, tiny_u);
-            if (fast_hamming_mismatches(tiny_u.data(), sv + av - 5, 11) != 0) continue;
-            if (!pins.empty()) {
-                if (au <= pins.back().first + 12 || av <= pins.back().second + 12) continue;
-                if (au - pins.back().first < 256 && av - pins.back().second < 256) continue;
-            }
-            pins.emplace_back(au, av);
-        }
-        if (!pins.empty()) {
-            uint32_t u0 = pins.front().first, q0 = pins.front().second;
-            if (q0 == 0) {
-                ar.u_start = u0;
-            } else if (q0 > 2500) {
-                // Clip unchained mega-overhang cleanly after 1500bp X-drop extension!
-                uint32_t ext_q = 1500u;
-                uint32_t cap_u = std::min(u0, ext_q + 256u);
-                idx.extract_ref_slice(ch.cid, win_s + u0 - cap_u, win_s + u0, tiny_u);
-                std::vector<uint8_t> ur(cap_u), vr(ext_q);
-                for (uint32_t k = 0; k < cap_u; ++k) ur[k] = tiny_u[cap_u - 1 - k];
-                for (uint32_t k = 0; k < ext_q; ++k) vr[k] = sv[q0 - 1 - k];
-                uint32_t rus = 0, rue = 0, rve = ext_q;
-                std::vector<uint32_t> lcig;
-                dp_2piece_banded_simd(ur.data(), cap_u, vr.data(), ext_q, false, true, 64, rus, rue, lcig, true, &rve);
-                ar.u_start = u0 - rue;
-                if (rve < q0) push_cigar(ar.cigar, q0 - rve, CIG_S);
-                for (auto it = lcig.rbegin(); it != lcig.rend(); ++it) push_cigar(ar.cigar, cigar_len(*it), cigar_op(*it));
-            } else {
-                uint32_t cap_u = std::min(u0, q0 + std::max(96u, q0 / 5));
-                idx.extract_ref_slice(ch.cid, win_s + u0 - cap_u, win_s + u0, tiny_u);
-                std::vector<uint8_t> ur(cap_u), vr(q0);
-                for (uint32_t k = 0; k < cap_u; ++k) ur[k] = tiny_u[cap_u - 1 - k];
-                for (uint32_t k = 0; k < q0; ++k) vr[k] = sv[q0 - 1 - k];
-                uint32_t rus = 0, rue = 0, rve = q0;
-                std::vector<uint32_t> lcig;
-                dp_2piece_banded_simd(ur.data(), cap_u, vr.data(), q0, false, true, 64, rus, rue, lcig, allow_clip && q0 > 200, &rve);
-                ar.u_start = u0 - rue;
-                if (rve < q0) push_cigar(ar.cigar, q0 - rve, CIG_S);
-                for (auto it = lcig.rbegin(); it != lcig.rend(); ++it) push_cigar(ar.cigar, cigar_len(*it), cigar_op(*it));
-            }
-
-            const size_t n_gaps = (pins.size() > 1) ? (pins.size() - 1) : 0;
-            if (n_gaps < 512) {
-                std::vector<uint32_t> gcig;
-                for (size_t p = 0; p < n_gaps; ++p) {
-                    uint32_t ua = pins[p].first, qa = pins[p].second;
-                    uint32_t ub = pins[p + 1].first, qb = pins[p + 1].second;
-                    idx.extract_ref_slice(ch.cid, win_s + ua, win_s + ub, tiny_u);
-                    align_global_gap_fast(tiny_u.data(), ub - ua, sv + qa, qb - qa, 64, gcig);
-                    for (uint32_t c : gcig) push_cigar(ar.cigar, cigar_len(c), cigar_op(c));
-                }
-            } else {
-                // Parallelize independent inter-pin gaps across hardware threads on mega-chromosomes (1t == Nt bit-exact!)
-                std::vector<std::vector<uint32_t>> gap_cigs(n_gaps);
-                std::atomic<size_t> next_g{0};
-                auto gap_worker = [&]() {
-                    std::vector<uint8_t> loc_u;
-                    while (true) {
-                        size_t p = next_g.fetch_add(32, std::memory_order_relaxed);
-                        if (p >= n_gaps) break;
-                        size_t pe = std::min(n_gaps, p + 32);
-                        for (size_t g = p; g < pe; ++g) {
-                            uint32_t ua = pins[g].first, qa = pins[g].second;
-                            uint32_t ub = pins[g + 1].first, qb = pins[g + 1].second;
-                            idx.extract_ref_slice(ch.cid, win_s + ua, win_s + ub, loc_u);
-                            align_global_gap_fast(loc_u.data(), ub - ua, sv + qa, qb - qa, 64, gap_cigs[g]);
-                        }
-                    }
-                };
-                const int GT = 8;
-                std::vector<pthread_t> gths(GT - 1);
-                auto gtramp = +[](void* a) -> void* { (*static_cast<decltype(gap_worker)*>(a))(); return nullptr; };
-                for (int t = 1; t < GT; ++t) pthread_create(&gths[t - 1], nullptr, gtramp, &gap_worker);
-                gap_worker();
-                for (int t = 1; t < GT; ++t) pthread_join(gths[t - 1], nullptr);
-                for (size_t p = 0; p < n_gaps; ++p) {
-                    for (uint32_t c : gap_cigs[p]) push_cigar(ar.cigar, cigar_len(c), cigar_op(c));
-                }
-            }
-
-            uint32_t uk = pins.back().first, qk = pins.back().second;
-            uint32_t q_tail = sub_nv - qk;
-            if (q_tail > 0) {
-                uint32_t ext_q = std::min(q_tail, 2500u);
-                uint32_t cap_u = std::min(nu - uk, ext_q + std::max(96u, ext_q / 5));
-                idx.extract_ref_slice(ch.cid, win_s + uk, win_s + uk + cap_u, tiny_u);
-                uint32_t rus = 0, rue = 0, rve = ext_q;
-                std::vector<uint32_t> rcig;
-                bool do_clip = (allow_clip && q_tail > 200) || (q_tail > 2500u);
-                dp_2piece_banded_simd(tiny_u.data(), cap_u, sv + qk, ext_q, false, true, 64, rus, rue, rcig, do_clip, &rve);
-                for (uint32_t c : rcig) push_cigar(ar.cigar, cigar_len(c), cigar_op(c));
-                if (rve < q_tail) push_cigar(ar.cigar, q_tail - rve, CIG_S);
-            }
-
-            // Compute stats streaming in 64-KiB chunks (zero mega-allocation!)
-            ar.u_end = ar.u_start + cigar_ref_span(ar.cigar);
-            uint32_t ui = ar.u_start, vi = 0, cbeg = 0, cend = 0;
-            for (uint32_t c : ar.cigar) {
-                uint32_t len = cigar_len(c), op = cigar_op(c);
-                if (op == CIG_M || op == CIG_EQ || op == CIG_X) {
-                    for (uint32_t k = 0; k < len; ++k) {
-                        if (ui >= cend || ui < cbeg) {
-                            cbeg = ui; cend = std::min(ar.u_end, ui + 65536u);
-                            idx.extract_ref_slice(ch.cid, win_s + cbeg, win_s + cend, tiny_u);
-                        }
-                        uint8_t bu = tiny_u[ui++ - cbeg], bv = sv[vi++];
-                        if (bu < 4 && bv < 4) {
-                            if (bu == bv) { ar.score += SCORE_MATCH; ++ar.matches; }
-                            else { ar.score += SCORE_MISMATCH; ++ar.nm; }
-                        } else { ar.score += SCORE_AMBIG; ++ar.nm; }
-                    }
-                } else if (op == CIG_I) {
-                    vi += len; ar.nm += len; ar.max_ins = std::max(ar.max_ins, len);
-                    ar.score -= std::min(GAP_OPEN1 + static_cast<int32_t>(len) * GAP_EXT1, GAP_OPEN2 + static_cast<int32_t>(len) * GAP_EXT2);
-                } else if (op == CIG_D) {
-                    ui += len; ar.nm += len; ar.max_del = std::max(ar.max_del, len);
-                    ar.score -= std::min(GAP_OPEN1 + static_cast<int32_t>(len) * GAP_EXT1, GAP_OPEN2 + static_cast<int32_t>(len) * GAP_EXT2);
-                } else if (op == CIG_S) { vi += len; }
-            }
+        int cmp = cmp_mega_vs_rc(idx, ch.cid, win_s, win_e, v + v_s, sub_nv);
+        if (cmp <= 0) {
+            align_mega_streaming_core(idx, ch.cid, win_s, win_e, v + v_s, sub_nv, rel_anc, allow_clip, false, inner_threads, ar);
+        } else {
+            AlignResult ar_rc;
+            align_mega_streaming_core(idx, ch.cid, win_s, win_e, v + v_s, sub_nv, rel_anc, allow_clip, true, inner_threads, ar_rc);
+            ar.score = ar_rc.score;
+            ar.nm = ar_rc.nm;
+            ar.matches = ar_rc.matches;
+            ar.max_del = ar_rc.max_del;
+            ar.max_ins = ar_rc.max_ins;
+            ar.u_start = nu - ar_rc.u_end;
+            ar.u_end   = nu - ar_rc.u_start;
+            ar.cigar.assign(ar_rc.cigar.rbegin(), ar_rc.cigar.rend());
         }
     }
     if (ar.cigar.empty() || ar.u_end <= ar.u_start) return false;
@@ -339,7 +433,7 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
             return a.ckey < b.ckey;
         });
 
-        int32_t min_ch_sc = (qlen <= 250) ? 54 : 90;
+        int32_t min_ch_sc = std::clamp<int32_t>(36 + static_cast<int32_t>(qlen / 8u), 54, 90);
         auto& grp = cs.grp;
         size_t i = 0;
         while (i < all_anc.size()) {
@@ -355,7 +449,7 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
     };
 
     auto& chains = cs.chains;
-    const uint32_t eff_max_occ = (qlen >= 1000000u) ? 16u : 256u;
+    const uint32_t eff_max_occ = static_cast<uint32_t>(std::clamp<double>(256.0 / (1.0 + static_cast<double>(qlen) / 100000.0), 16.0, 256.0));
     collect_chains(false, eff_max_occ, chains);
 
     // Adaptive zero-knob sensitivity: if best 19-mer chain covers < 40% of read (or < 2 chains when checking paralogs on noisy reads),
@@ -398,15 +492,15 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
         if (ovl >= static_cast<int64_t>(0.30 * min_w)) {
             // Early exit when primary is already near-exact (<=1 edit) and remaining chains are weak (<55% of top chain score)
             if (aligned_pri >= 1 && !primary_cands.empty() && primary_cands[0].nm <= 1 &&
-                ch.score * 100 < top_ch.score * 55 && ch.anchors.size() < 3) {
+                static_cast<int64_t>(ch.score) * 100 < static_cast<int64_t>(top_ch.score) * 55 && ch.anchors.size() < 3) {
                 break;
             }
             bool strong_competitor = (aligned_pri == 0) ||
-                                     (ch.score * 100 >= top_ch.score * 45) ||
-                                     (ch.anchors.size() >= 3 && ch.score * 100 >= top_ch.score * 30);
+                                     (static_cast<int64_t>(ch.score) * 100 >= static_cast<int64_t>(top_ch.score) * 45) ||
+                                     (ch.anchors.size() >= 3 && static_cast<int64_t>(ch.score) * 100 >= static_cast<int64_t>(top_ch.score) * 30);
             if (aligned_pri < 6 && strong_competitor) {
                 CandAlign ca;
-                if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, false, ca)) {
+                if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, false, ca, inner_threads)) {
                     // Deduplicate overlapping alignments at same genomic locus
                     bool dup = false;
                     for (auto& ex : primary_cands) {
@@ -433,15 +527,18 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
     });
     if (primary_cands.empty()) return;
 
-    // Extract disjoint query-interval supplementary split-SV alignments (both chimeric PE >=90bp and long reads!)
+    // Extract disjoint query-interval supplementary split-SV alignments with smooth monotone thresholds
+    // and per-supplementary competing paralog scoring (zero hardcoded 4-supp cap, zero fabricated MAPQ!)
     if (qlen >= 90) {
-        const uint32_t min_cspan = (qlen <= 300) ? 34u : 200u;
-        const uint32_t min_saln  = (qlen <= 300) ? 45u : 200u;
+        const uint32_t min_cspan = std::clamp<uint32_t>(qlen / 6u, 34u, 200u);
+        const uint32_t min_saln  = std::clamp<uint32_t>(qlen / 5u, 45u, 200u);
+        const size_t max_supps   = std::max<size_t>(16u, static_cast<size_t>(qlen / 50000u));
         std::vector<std::pair<uint32_t, uint32_t>> covered;
         covered.emplace_back(primary_cands[0].q_cov_beg, primary_cands[0].q_cov_end);
 
-        for (const auto& ch : chains) {
-            if (supp_cands.size() >= 4) break;
+        for (size_t ci = 0; ci < chains.size(); ++ci) {
+            if (supp_cands.size() >= max_supps) break;
+            const auto& ch = chains[ci];
             uint32_t cqf = (ch.strand == 0) ? ch.q_first : (qlen - 1 - ch.q_last);
             uint32_t cql = (ch.strand == 0) ? ch.q_last  : (qlen - 1 - ch.q_first);
             uint32_t cspan = cql - cqf + 19;
@@ -455,7 +552,7 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
             if (overlaps_cov) continue;
 
             CandAlign sa;
-            if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, true, sa)) {
+            if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, ch, true, sa, inner_threads)) {
                 uint32_t saln = sa.q_cov_end - sa.q_cov_beg;
                 if (saln >= min_saln && passes_mapping_filter(sa, idx.total_bases, saln)) {
                     bool ov2 = false;
@@ -464,8 +561,44 @@ inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_as
                         if (ov > static_cast<int64_t>(0.25 * saln)) { ov2 = true; break; }
                     }
                     if (!ov2) {
+                        // Score competing paralog chains covering THIS supplementary segment's query interval [sa.q_cov_beg, sa.q_cov_end)
+                        std::vector<CandAlign> scomp_alns;
+                        scomp_alns.push_back(sa);
+                        size_t s_eval = 0;
+                        for (size_t cj = 0; cj < chains.size() && s_eval < 5; ++cj) {
+                            if (cj == ci) continue;
+                            const auto& c2 = chains[cj];
+                            if (static_cast<int64_t>(c2.score) * 100 < static_cast<int64_t>(ch.score) * 45) continue;
+                            uint32_t qf2 = (c2.strand == 0) ? c2.q_first : (qlen - 1 - c2.q_last);
+                            uint32_t ql2 = (c2.strand == 0) ? c2.q_last  : (qlen - 1 - c2.q_first);
+                            int64_t ovc = static_cast<int64_t>(std::min(sa.q_cov_end, ql2 + 1u)) - static_cast<int64_t>(std::max(sa.q_cov_beg, qf2));
+                            uint32_t mnw = std::max(1u, std::min(saln, ql2 - qf2 + 1u));
+                            if (ovc < static_cast<int64_t>(0.30 * mnw)) continue;
+                            CandAlign alt;
+                            if (align_chain_candidate(idx, q_fwd.data(), q_rc.data(), qlen, c2, true, alt, 1)) {
+                                bool same_loc = false;
+                                for (const auto& ex : scomp_alns) {
+                                    if (ex.cid == alt.cid && ex.strand == alt.strand) {
+                                        int64_t rov = static_cast<int64_t>(std::min(ex.r_end, alt.r_end)) - static_cast<int64_t>(std::max(ex.r_start, alt.r_start));
+                                        if (rov >= static_cast<int64_t>(0.5 * std::min(ex.r_end - ex.r_start, alt.r_end - alt.r_start))) {
+                                            same_loc = true; break;
+                                        }
+                                    }
+                                }
+                                if (!same_loc) {
+                                    scomp_alns.push_back(std::move(alt));
+                                }
+                                ++s_eval;
+                            }
+                        }
+                        // Sort canonically so best locus wins and store all competing scores for exact Bayesian MAPQ!
+                        std::sort(scomp_alns.begin(), scomp_alns.end(), [&](const CandAlign& a, const CandAlign& b) {
+                            return cand_better_canonical(idx, a, b);
+                        });
+                        sa = std::move(scomp_alns[0]);
+                        sa.comp_scores.clear();
+                        for (size_t k = 1; k < scomp_alns.size(); ++k) sa.comp_scores.push_back(scomp_alns[k].score);
                         sa.is_supp = true;
-                        sa.mapq = std::min<uint8_t>(60u, primary_cands[0].mapq > 0 ? primary_cands[0].mapq : 30u);
                         covered.emplace_back(sa.q_cov_beg, sa.q_cov_end);
                         supp_cands.push_back(std::move(sa));
                     }
@@ -587,6 +720,24 @@ inline uint8_t compute_bayesian_mapq(const std::vector<CandAlign>& cands,
     return static_cast<uint8_t>(std::clamp(mq, 0, 60));
 }
 
+
+inline uint8_t compute_supp_bayesian_mapq(const CandAlign& sa, uint64_t total_ref_bases, double beta) noexcept {
+    if (!sa.comp_scores.empty() && sa.score <= sa.comp_scores[0]) return 0;
+    uint32_t saln = (sa.q_cov_end > sa.q_cov_beg) ? (sa.q_cov_end - sa.q_cov_beg) : 1u;
+    const double s1 = sa.eff_score;
+    const double s0 = null_expected_score(total_ref_bases, saln) + 32.0;
+    double sum_other = std::exp(std::clamp(beta * (s0 - s1), -60.0, 20.0));
+    for (int64_t csc : sa.comp_scores) {
+        double ds = static_cast<double>(csc - sa.score);
+        sum_other += std::exp(std::clamp(beta * ds, -60.0, 0.0));
+    }
+    double p_wrong = sum_other / (1.0 + sum_other);
+    if (p_wrong >= 0.99) return 0;
+    if (p_wrong <= 1e-6) return 60;
+    int mq = static_cast<int>(std::llround(-10.0 * std::log10(p_wrong)));
+    return static_cast<uint8_t>(std::clamp(mq, 0, 60));
+}
+
 inline std::string format_sa_entry(const StadiaIndex& idx, const CandAlign& c) {
     char buf[64];
     int n = std::snprintf(buf, sizeof(buf), ",%u,%c,", c.r_start + 1u, c.strand ? '-' : '+');
@@ -600,7 +751,7 @@ inline std::string format_sa_entry(const StadiaIndex& idx, const CandAlign& c) {
 
 inline OutRecord build_sam_record(const StadiaIndex& idx, const ReadRecord& rd,
                                   const CandAlign* ca, uint16_t extra_flag,
-                                  int32_t sub_sc) {
+                                  int64_t sub_sc) {
     OutRecord rec;
     rec.qname = rd.name;
     if (!ca) {
@@ -620,8 +771,8 @@ inline OutRecord build_sam_record(const StadiaIndex& idx, const ReadRecord& rd,
     rec.mapq = ca->mapq;
     rec.cigar = ca->cigar;
     rec.nm = static_cast<int32_t>(ca->nm);
-    rec.as_score = ca->score;
-    rec.xs_score = sub_sc;
+    rec.as_score = static_cast<int32_t>(std::clamp<int64_t>(ca->score, INT32_MIN, INT32_MAX));
+    rec.xs_score = static_cast<int32_t>(std::clamp<int64_t>(sub_sc, INT32_MIN, INT32_MAX));
 
     if (ca->strand == 0) {
         rec.seq = rd.seq;
@@ -640,19 +791,19 @@ inline OutRecord build_sam_record(const StadiaIndex& idx, const ReadRecord& rd,
 }
 
 inline void align_single_end(const StadiaIndex& idx, const CalibModel& cal,
-                             const ReadRecord& rd, std::vector<OutRecord>& out_recs) {
+                             const ReadRecord& rd, std::vector<OutRecord>& out_recs, int inner_threads = 1) {
     std::vector<CandAlign> pri, supp;
-    find_read_candidates(idx, rd.seq, pri, supp);
+    find_read_candidates(idx, rd.seq, pri, supp, inner_threads);
     if (pri.empty()) {
         out_recs.push_back(build_sam_record(idx, rd, nullptr, 0, 0));
         return;
     }
     uint32_t qlen = static_cast<uint32_t>(rd.seq.size());
     pri[0].mapq = compute_bayesian_mapq(pri, idx.total_bases, qlen, cal.beta_mapq);
-    int32_t sub_sc = (pri.size() >= 2) ? pri[1].score : 0;
+    int64_t sub_sc = (pri.size() >= 2) ? pri[1].score : 0;
 
     for (auto& s : supp) {
-        s.mapq = std::min<uint8_t>(pri[0].mapq > 0 ? pri[0].mapq : 30u, 60u);
+        s.mapq = compute_supp_bayesian_mapq(s, idx.total_bases, cal.beta_mapq);
     }
 
     // Build reciprocal SA:Z tags if supplementaries exist
@@ -738,7 +889,7 @@ inline void rescue_mate_from_anchors(const StadiaIndex& idx, const CalibModel& c
         const uint8_t* v = (target_strand == 0) ? q_fwd.data() : q_rc.data();
         std::vector<std::pair<uint32_t, uint32_t>> empty_pins;
         AlignResult ar;
-        align_window_canonical(u_win.data(), static_cast<uint32_t>(u_win.size()), v, qlen, empty_pins, false, ar);
+        align_window_canonical(u_win.data(), static_cast<uint32_t>(u_win.size()), v, qlen, empty_pins, true, ar);
         if (ar.cigar.empty() || ar.u_end <= ar.u_start) continue;
 
         CandAlign ca;
@@ -746,8 +897,7 @@ inline void rescue_mate_from_anchors(const StadiaIndex& idx, const CalibModel& c
         ca.strand = target_strand;
         ca.r_start = ws + ar.u_start;
         ca.r_end   = ws + ar.u_end;
-        ca.q_cov_beg = 0;
-        ca.q_cov_end = qlen;
+        compute_query_cov(ar.cigar, qlen, target_strand, ca.q_cov_beg, ca.q_cov_end);
         ca.score = ar.score;
         ca.nm = ar.nm;
         ca.matches = ar.matches;
@@ -781,8 +931,8 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
             skip_rescue = true;
         }
     }
+    std::vector<CandAlign> orig_h1 = h1, orig_h2 = h2;
     if (!skip_rescue) {
-        std::vector<CandAlign> orig_h1 = h1, orig_h2 = h2;
         rescue_mate_from_anchors(idx, cal, orig_h1, r2.seq, h2);
         rescue_mate_from_anchors(idx, cal, orig_h2, r1.seq, h1);
     }
@@ -798,11 +948,10 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
         return;
     }
 
-    // Score all concordant inward FR pairs symmetrically!
     struct PairCand {
         size_t i1;
         size_t i2;
-        int32_t pair_score;
+        int64_t pair_score;
         double eff_pair_score;
         uint32_t cid;
         uint32_t frag_start;
@@ -823,29 +972,80 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
             if (flen > static_cast<uint32_t>(max_proper_ins)) continue;
 
             double diff = static_cast<double>(flen) - cal.pe_mu;
-            int32_t ins_pen = static_cast<int32_t>(std::min<long long>(40LL, std::llround(2.0 * (diff * diff) / var2)));
-            int32_t psc = h1[i].score + h2[j].score - ins_pen;
+            int64_t ins_pen = static_cast<int64_t>(std::min<long long>(40LL, std::llround(2.0 * (diff * diff) / var2)));
+            int64_t psc = h1[i].score + h2[j].score - ins_pen;
             double epsc = h1[i].eff_score + h2[j].eff_score - static_cast<double>(ins_pen);
             pairs.push_back(PairCand{i, j, psc, epsc, h1[i].cid, hp.r_start, hm.r_end, true});
         }
     }
 
+    auto set_sam_tlen = [](OutRecord& a, OutRecord& b) {
+        if (a.cid >= 0 && b.cid >= 0 && a.cid == b.cid) {
+            int32_t left = std::min(a.pos, b.pos);
+            int32_t right = std::max(a.end_pos, b.end_pos);
+            int32_t span = std::max(0, right - left);
+            bool a_left = (a.pos < b.pos) || (a.pos == b.pos && !(a.flag & 0x10u));
+            a.tlen = a_left ? span : -span;
+            b.tlen = -a.tlen;
+        }
+    };
 
-    auto emit_mate_with_supps = [&](const ReadRecord& rd, OutRecord& prim, const std::vector<CandAlign>& supps, uint16_t mate_base_flg) {
-        if (prim.cid < 0 || (prim.flag & 0x4u) || supps.empty()) {
+    auto emit_mate_with_supps = [&](const ReadRecord& rd, OutRecord& prim,
+                                    const CandAlign* prim_ca,
+                                    const std::vector<CandAlign>& supps,
+                                    const std::vector<CandAlign>& orig_pri,
+                                    uint16_t mate_base_flg) {
+        if (prim.cid < 0 || (prim.flag & 0x4u)) {
             out_recs.push_back(std::move(prim));
             return;
         }
+        uint32_t ql = static_cast<uint32_t>(rd.seq.size());
+        uint32_t p_qb = 0, p_qe = ql;
+        if (prim_ca) { p_qb = prim_ca->q_cov_beg; p_qe = prim_ca->q_cov_end; }
+        else compute_query_cov(prim.cigar, ql, (prim.flag & 0x10u) ? 1u : 0u, p_qb, p_qe);
+
+        // Combine explicit supps + any disjoint original hit (e.g. inter-chromosomal split rescued by mate!)
+        std::vector<CandAlign> cand_supps = supps;
+        const uint32_t min_saln = std::clamp<uint32_t>(ql / 5u, 45u, 200u);
+        if (!orig_pri.empty()) {
+            const auto& op = orig_pri[0];
+            uint32_t opl = (op.q_cov_end > op.q_cov_beg) ? (op.q_cov_end - op.q_cov_beg) : 0u;
+            int64_t qov = static_cast<int64_t>(std::min(p_qe, op.q_cov_end)) - static_cast<int64_t>(std::max(p_qb, op.q_cov_beg));
+            if (opl >= min_saln && qov <= static_cast<int64_t>(0.25 * opl)) {
+                CandAlign promoted = op;
+                promoted.comp_scores.clear();
+                for (size_t k = 1; k < orig_pri.size(); ++k) promoted.comp_scores.push_back(orig_pri[k].score);
+                promoted.is_supp = true;
+                cand_supps.push_back(std::move(promoted));
+            }
+        }
+        if (cand_supps.empty()) {
+            out_recs.push_back(std::move(prim));
+            return;
+        }
+
+        // Never carry 0x2 (PROPER_PAIR) onto 0x800 supplementary splits!
+        uint16_t supp_base_flg = static_cast<uint16_t>(mate_base_flg & ~(0x2u | 0x10u));
+        std::vector<std::pair<uint32_t, uint32_t>> covered = {{p_qb, p_qe}};
         std::vector<OutRecord> segs;
-        segs.reserve(1 + supps.size());
+        segs.reserve(1 + cand_supps.size());
         segs.push_back(std::move(prim));
-        for (auto sc : supps) {
-            // Skip any supp overlapping the chosen primary locus
+
+        for (auto sc : cand_supps) {
             if (static_cast<int32_t>(sc.cid) == segs[0].cid &&
                 static_cast<int32_t>(sc.r_end) > segs[0].pos && static_cast<int32_t>(sc.r_start) < segs[0].end_pos) continue;
+            uint32_t saln = (sc.q_cov_end > sc.q_cov_beg) ? (sc.q_cov_end - sc.q_cov_beg) : 0u;
+            if (saln < min_saln) continue;
+            bool q_dup = false;
+            for (const auto& [cb, ce] : covered) {
+                int64_t ov = static_cast<int64_t>(std::min(ce, sc.q_cov_end)) - static_cast<int64_t>(std::max(cb, sc.q_cov_beg));
+                if (ov > static_cast<int64_t>(0.25 * saln)) { q_dup = true; break; }
+            }
+            if (q_dup) continue;
             sc.is_supp = true;
-            sc.mapq = std::min<uint8_t>(segs[0].mapq > 0 ? segs[0].mapq : 30u, 60u);
-            OutRecord sr = build_sam_record(idx, rd, &sc, mate_base_flg, 0);
+            sc.mapq = compute_supp_bayesian_mapq(sc, idx.total_bases, cal.beta_mapq);
+            covered.emplace_back(sc.q_cov_beg, sc.q_cov_end);
+            OutRecord sr = build_sam_record(idx, rd, &sc, supp_base_flg, 0);
             sr.next_cid = segs[0].next_cid;
             sr.next_pos = segs[0].next_pos;
             sr.tlen = 0;
@@ -886,7 +1086,6 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
             return a.frag_start < b.frag_start;
         });
 
-        // Compute calibrated joint pair MAPQ!
         uint8_t pair_mq = 0;
         if (!(pairs.size() >= 2 && pairs[0].pair_score <= pairs[1].pair_score)) {
             double s1_eff = pairs[0].eff_pair_score;
@@ -908,24 +1107,22 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
 
         uint16_t f1 = 0x1u | 0x2u | 0x40u | (c2.strand ? 0x20u : 0u);
         uint16_t f2 = 0x1u | 0x2u | 0x80u | (c1.strand ? 0x20u : 0u);
-        int32_t sub_p = (pairs.size() >= 2) ? pairs[1].pair_score : 0;
+        int64_t sub_p = (pairs.size() >= 2) ? pairs[1].pair_score : 0;
 
         OutRecord o1 = build_sam_record(idx, r1, &c1, f1, sub_p);
         OutRecord o2 = build_sam_record(idx, r2, &c2, f2, sub_p);
         o1.next_cid = o2.cid; o1.next_pos = o2.pos;
         o2.next_cid = o1.cid; o2.next_pos = o1.pos;
-        int32_t flen = static_cast<int32_t>(pairs[0].frag_end - pairs[0].frag_start);
-        o1.tlen = (c1.strand == 0) ? flen : -flen;
-        o2.tlen = -o1.tlen;
+        set_sam_tlen(o1, o2);
         o1.mc_tag = cigar_to_string(o2.cigar); o1.mq_mate = o2.mapq;
         o2.mc_tag = cigar_to_string(o1.cigar); o2.mq_mate = o1.mapq;
 
-        emit_mate_with_supps(r1, o1, s1, static_cast<uint16_t>(f1 & ~0x10u));
-        emit_mate_with_supps(r2, o2, s2, static_cast<uint16_t>(f2 & ~0x10u));
+        emit_mate_with_supps(r1, o1, &c1, s1, orig_h1, f1);
+        emit_mate_with_supps(r2, o2, &c2, s2, orig_h2, f2);
         return;
     }
 
-    // Discordant / single-mate mapped fallback
+    // Discordant / single-mate mapped fallback (WITH exact SAMv1 §1.4.9 TLEN on same-contig pairs!)
     const CandAlign* p1 = h1.empty() ? nullptr : &h1[0];
     const CandAlign* p2 = h2.empty() ? nullptr : &h2[0];
     CandAlign c1_tmp, c2_tmp;
@@ -939,18 +1136,18 @@ inline void align_paired_end(const StadiaIndex& idx, const CalibModel& cal,
     if (p1 && p2) {
         o1.next_cid = o2.cid; o1.next_pos = o2.pos;
         o2.next_cid = o1.cid; o2.next_pos = o1.pos;
+        set_sam_tlen(o1, o2);
         o1.mc_tag = cigar_to_string(o2.cigar); o1.mq_mate = o2.mapq;
         o2.mc_tag = cigar_to_string(o1.cigar); o2.mq_mate = o1.mapq;
     } else if (p1 && !p2) {
-        o2.cid = o1.cid; o2.pos = o1.pos; // standard BAM convention for unmapped mate sorting next to mapped mate? Keep -1 for clean parse_sam!
         o2.cid = -1; o2.pos = -1;
         o1.next_cid = -1; o1.next_pos = -1;
         o2.next_cid = o1.cid; o2.next_pos = o1.pos;
     } else if (!p1 && p2) {
         o1.next_cid = o2.cid; o1.next_pos = o2.pos;
     }
-    emit_mate_with_supps(r1, o1, s1, static_cast<uint16_t>(f1 & ~0x10u));
-    emit_mate_with_supps(r2, o2, s2, static_cast<uint16_t>(f2 & ~0x10u));
+    emit_mate_with_supps(r1, o1, p1, s1, orig_h1, f1);
+    emit_mate_with_supps(r2, o2, p2, s2, orig_h2, f2);
 }
 
 // Self-Calibration from K=4096 Sequence-Canonical Min-Hash Sketch

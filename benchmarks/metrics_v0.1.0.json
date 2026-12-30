@@ -244,7 +244,7 @@
   "p0_workflow_certification": {
     "all_pass": true,
     "clang_asan_ubsan_float_cast_overflow": {
-      "compiler": "/work/mamba_env/bin/x86_64-conda-linux-gnu-clang++",
+      "compiler": "clang++",
       "flags": "-fsanitize=address,undefined,float-cast-overflow",
       "ok": true
     },

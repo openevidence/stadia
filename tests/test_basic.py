@@ -1,17 +1,275 @@
+"""Self-contained clean-room regression suite for STADIA v0.1.0 (zero external paths)."""
+from __future__ import annotations
+
+import gzip
+import os
 import pathlib
-import tempfile
+import random
+import re
+import subprocess
+import zlib
 import stadia
 
+COMP = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+CIG_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 
-def test_python_api_sam_bam_paf():
-    fx = pathlib.Path("/data/skein-root/reports/chaperones/stadia/foundry/fixtures")
-    ref = fx / "ref.fa"
-    if not ref.exists():
-        return
-    with tempfile.TemporaryDirectory() as td:
-        tdp = pathlib.Path(td)
-        for ext in ("sam", "paf", "bam"):
-            out = tdp / f"out.{ext}"
-            stadia.align(ref, fx / "illumina_r1.fq", fx / "illumina_r2.fq", output=out, threads=2)
-            assert out.exists() and out.stat().st_size > 100
-        assert (tdp / "out.bam.bai").exists()
+
+def revcomp(s: str) -> str:
+    return s.translate(COMP)[::-1]
+
+
+def rev_cigar(c: str) -> str:
+    return "".join(f"{n}{op}" for n, op in reversed(CIG_RE.findall(c)))
+
+
+def rand_dna(rng: random.Random, n: int) -> str:
+    return "".join(rng.choice("ACGT") for _ in range(n))
+
+
+def mutate(rng: random.Random, s: str, sub_rate: float = 0.01, indel_rate: float = 0.005) -> str:
+    out = []
+    i = 0
+    while i < len(s):
+        r = rng.random()
+        if r < indel_rate * 0.5:
+            out.append(rng.choice("ACGT"))
+        elif r < indel_rate:
+            i += 1
+            continue
+        elif r < indel_rate + sub_rate:
+            out.append(rng.choice([b for b in "ACGT" if b != s[i]]))
+            i += 1
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def parse_sam_records(sam_path: pathlib.Path):
+    recs = []
+    hdr = []
+    for ln in sam_path.read_text(encoding="utf-8").splitlines():
+        if ln.startswith("@"):
+            hdr.append(ln)
+            continue
+        p = ln.split("\t")
+        tags = {}
+        for tok in p[11:]:
+            k, t, v = tok.split(":", 2)
+            tags[k] = (t, v)
+        recs.append({
+            "qname": p[0], "flag": int(p[1]), "rname": p[2], "pos": int(p[3]),
+            "mapq": int(p[4]), "cigar": p[5], "rnext": p[6], "pnext": int(p[7]),
+            "tlen": int(p[8]), "seq": p[9], "tags": tags,
+        })
+    return hdr, recs
+
+
+def test_se_pe_sti_sam_bam_paf_and_rg(tmp_path: pathlib.Path):
+    rng = random.Random(101)
+    c1 = rand_dna(rng, 25000)
+    c2 = rand_dna(rng, 25000)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n", encoding="utf-8")
+
+    r1_fq = tmp_path / "r1.fq"
+    r2_fq = tmp_path / "r2.fq"
+    with r1_fq.open("w") as f1, r2_fq.open("w") as f2:
+        for i in range(40):
+            s = 1000 + i * 400
+            frag = c1[s : s + 350]
+            f1.write(f"@p{i}/1\n{frag[:150]}\n+\n{'I'*150}\n")
+            f2.write(f"@p{i}/2\n{revcomp(frag[-150:])}\n+\n{'I'*150}\n")
+
+    sti = stadia.index(ref, output=tmp_path / "ref.sti", threads=2)
+    assert sti.exists()
+
+    # Check -R with substring "KID:1" before real "\tID:rg_real" (R1-B7!)
+    rg = "@RG\\tDS:KID:1\\tID:rg_real\\tSM:S1\\tPL:ILLUMINA"
+    out_sam = tmp_path / "pe.sam"
+    out_bam = tmp_path / "pe.bam"
+    out_paf = tmp_path / "pe.paf"
+    stadia.align(sti, r1_fq, r2_fq, output=out_sam, threads=2, read_group=rg)
+    stadia.align(sti, r1_fq, r2_fq, output=out_bam, threads=2, read_group=rg)
+    stadia.align(sti, r1_fq, output=out_paf, threads=2)
+
+    assert out_bam.exists() and (tmp_path / "pe.bam.bai").exists()
+    assert out_paf.exists() and out_paf.stat().st_size > 100
+    hdr, recs = parse_sam_records(out_sam)
+    assert any(h.startswith("@RG\t") and "\tID:rg_real" in h for h in hdr)
+    assert len(recs) == 80
+    for r in recs:
+        assert r["tags"]["RG"] == ("Z", "rg_real")
+        assert "MD" in r["tags"] and "MC" in r["tags"] and "MQ" in r["tags"]
+
+
+def test_r1_b2_exact_repeat_supplementary_mapq(tmp_path: pathlib.Path):
+    """Exact 2-copy repeat supplementaries must NEVER get fabricated MAPQ=30 or MAPQ=60."""
+    rng = random.Random(202)
+    dupA = rand_dna(rng, 2000)
+    dupB = rand_dna(rng, 2000)
+    uniq = rand_dna(rng, 2000)
+    c1 = rand_dna(rng, 3000) + dupA + rand_dna(rng, 3000) + uniq + rand_dna(rng, 3000)
+    c2 = rand_dna(rng, 3000) + dupA + rand_dna(rng, 3000) + dupB + rand_dna(rng, 3000)
+    c3 = rand_dna(rng, 3000) + dupB + rand_dna(rng, 3000)
+    ref = tmp_path / "rep_ref.fa"
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n>chr3\n{c3}\n", encoding="utf-8")
+
+    # Read 1: repeat pri (dupA) + repeat supp (dupB) -> BOTH must have MAPQ == 0!
+    # Read 2: unique pri (uniq) + exact-repeat supp (dupB) -> pri MAPQ == 60, supp MAPQ == 0!
+    q = tmp_path / "chim.fq"
+    r_rr = dupA[200:1400] + dupB[200:1400]
+    r_ur = uniq[200:1400] + dupB[200:1400]
+    q.write_text(
+        f"@rep_rep\n{r_rr}\n+\n{'I'*len(r_rr)}\n"
+        f"@uniq_rep\n{r_ur}\n+\n{'I'*len(r_ur)}\n",
+        encoding="utf-8",
+    )
+    osam = tmp_path / "chim.sam"
+    stadia.align(ref, q, output=osam, threads=2)
+    _, recs = parse_sam_records(osam)
+    by_q = {}
+    for r in recs:
+        by_q.setdefault(r["qname"], []).append(r)
+
+    assert len(by_q["rep_rep"]) >= 2
+    for r in by_q["rep_rep"]:
+        assert r["mapq"] == 0, f"Exact-repeat segment got fabricated MAPQ={r['mapq']}: {r}"
+
+    ur_prims = [r for r in by_q["uniq_rep"] if (r["flag"] & 0x800) == 0]
+    ur_supps = [r for r in by_q["uniq_rep"] if (r["flag"] & 0x800) != 0]
+    assert len(ur_prims) == 1 and ur_prims[0]["mapq"] == 60
+    assert len(ur_supps) >= 1 and ur_supps[0]["mapq"] == 0, f"Exact-repeat supp got MAPQ={ur_supps[0]['mapq']}"
+
+
+def test_r1_b4_78kb_rcref_symmetry_and_single_thread(tmp_path: pathlib.Path):
+    """Above 65,536 bp, RC(ref) CIGAR symmetry must hold bit-for-bit."""
+    rng = random.Random(303)
+    c1 = rand_dna(rng, 100000)
+    read = mutate(rng, c1[10000:88000], sub_rate=0.025, indel_rate=0.015)
+    ref_f = tmp_path / "ref_f.fa"
+    ref_r = tmp_path / "ref_r.fa"
+    q = tmp_path / "ul.fq"
+    ref_f.write_text(f">chr1\n{c1}\n", encoding="utf-8")
+    ref_r.write_text(f">chr1\n{revcomp(c1)}\n", encoding="utf-8")
+    q.write_text(f"@ul78k\n{read}\n+\n{'I'*len(read)}\n", encoding="utf-8")
+
+    sf, sr = tmp_path / "f.sam", tmp_path / "r.sam"
+    stadia.align(ref_f, q, output=sf, threads=1)
+    stadia.align(ref_r, q, output=sr, threads=1)
+    _, rf = parse_sam_records(sf)
+    _, rr = parse_sam_records(sr)
+    p0 = [x for x in rf if (x["flag"] & 0x900) == 0][0]
+    p1 = [x for x in rr if (x["flag"] & 0x900) == 0][0]
+    assert p1["cigar"] == rev_cigar(p0["cigar"]), "78kb RC(ref) CIGAR asymmetry!"
+    assert p1["mapq"] == p0["mapq"]
+
+
+def test_r1_b5_continuous_300_vs_301_split(tmp_path: pathlib.Path):
+    """Zero 1-bp cliff at qlen=300 vs 301 for chimeric split reads."""
+    rng = random.Random(404)
+    c1, c2 = rand_dna(rng, 15000), rand_dna(rng, 15000)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n", encoding="utf-8")
+    q300 = c1[2000:2160] + c2[4000:4140]
+    q301 = c1[2000:2161] + c2[4000:4140]
+    q = tmp_path / "q.fq"
+    q.write_text(f"@len300\n{q300}\n+\n{'I'*300}\n@len301\n{q301}\n+\n{'I'*301}\n", encoding="utf-8")
+    osam = tmp_path / "out.sam"
+    stadia.align(ref, q, output=osam, threads=2)
+    _, recs = parse_sam_records(osam)
+    for qn in ("len300", "len301"):
+        supps = [r for r in recs if r["qname"] == qn and (r["flag"] & 0x800)]
+        assert len(supps) >= 1, f"{qn} dropped supplementary due to cliff!"
+
+
+def test_r1_b6_discordant_tlen_and_interchr_pe_split(tmp_path: pathlib.Path):
+    """Discordant same-contig PE pair must emit signed TLEN; inter-chr split mate must emit 0x800 + SA without 0x2."""
+    rng = random.Random(505)
+    c1, c2 = rand_dna(rng, 25000), rand_dna(rng, 25000)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(f">chr1\n{c1}\n>chr2\n{c2}\n", encoding="utf-8")
+    r1 = tmp_path / "r1.fq"
+    r2 = tmp_path / "r2.fq"
+    with r1.open("w") as f1, r2.open("w") as f2:
+        # 20 normal ~350bp pairs to calibrate insert size
+        for i in range(20):
+            s = 10000 + i * 400
+            frag = c1[s : s + 350]
+            f1.write(f"@n{i}/1\n{frag[:150]}\n+\n{'I'*150}\n")
+            f2.write(f"@n{i}/2\n{revcomp(frag[-150:])}\n+\n{'I'*150}\n")
+        # Discordant 5-kb deletion pair: R1 chr1:2000..2150 (+), R2 chr1:7150..7300 (-) -> TLEN = +-5300!
+        f1.write(f"@disc5k/1\n{c1[2000:2150]}\n+\n{'I'*150}\n")
+        f2.write(f"@disc5k/2\n{revcomp(c1[7150:7300])}\n+\n{'I'*150}\n")
+        # Inter-chromosomal split R1 (75bp chr1 + 75bp chr2) with R2 on chr1!
+        split_r1 = c1[4000:4075] + c2[6000:6075]
+        f1.write(f"@split_ic/1\n{split_r1}\n+\n{'I'*150}\n")
+        f2.write(f"@split_ic/2\n{revcomp(c1[4200:4350])}\n+\n{'I'*150}\n")
+
+    osam = tmp_path / "pe.sam"
+    stadia.align(ref, r1, r2, output=osam, threads=2)
+    _, recs = parse_sam_records(osam)
+
+    d5 = [r for r in recs if r["qname"] == "disc5k" and (r["flag"] & 0x900) == 0]
+    assert len(d5) == 2
+    assert sorted(abs(r["tlen"]) for r in d5) == [5300, 5300], f"Wrong discordant TLEN: {d5}"
+    assert d5[0]["tlen"] == -d5[1]["tlen"]
+
+    sp_r1 = [r for r in recs if r["qname"] == "split_ic" and (r["flag"] & 0x40)]
+    sp_prim = [r for r in sp_r1 if (r["flag"] & 0x800) == 0]
+    sp_supp = [r for r in sp_r1 if (r["flag"] & 0x800) != 0]
+    assert len(sp_prim) == 1 and "SA" in sp_prim[0]["tags"]
+    assert len(sp_supp) >= 1 and "SA" in sp_supp[0]["tags"]
+    assert (sp_supp[0]["flag"] & 0x2) == 0, "Inter-chr 0x800 supp falsely set 0x2 PROPER_PAIR!"
+
+
+def test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo(tmp_path: pathlib.Path):
+    """Above BATCH_MAX_ITEMS=16384, shuffling 18,000 PE pairs must produce 0 diffs; gzipped FIFO must succeed."""
+    rng = random.Random(606)
+    c1 = rand_dna(rng, 40000)
+    ref = tmp_path / "ref.fa"
+    ref.write_text(f">chr1\n{c1}\n", encoding="utf-8")
+
+    # 18,000 pairs (>16,384 batch boundary!): first 15k tight 300bp clean, last 3k wider 500bp noisy
+    pairs = []
+    for i in range(18000):
+        if i < 15000:
+            s = 500 + (i * 17) % 35000
+            frag = c1[s : s + 300]
+            s1, s2 = frag[:100], revcomp(frag[-100:])
+        else:
+            s = 500 + (i * 23) % 35000
+            frag = c1[s : s + 520]
+            s1, s2 = mutate(rng, frag[:100], 0.03, 0.0), mutate(rng, revcomp(frag[-100:]), 0.03, 0.0)
+        pairs.append((f"p{i}", s1, s2))
+
+    def write_pe(prefix, plist):
+        p1, p2 = tmp_path / f"{prefix}_1.fq", tmp_path / f"{prefix}_2.fq"
+        with p1.open("w") as f1, p2.open("w") as f2:
+            for qn, a, b in plist:
+                f1.write(f"@{qn}/1\n{a}\n+\n{'I'*len(a)}\n")
+                f2.write(f"@{qn}/2\n{b}\n+\n{'I'*len(b)}\n")
+        return p1, p2
+
+    a1, a2 = write_pe("orig", pairs)
+    b1, b2 = write_pe("rev", list(reversed(pairs)))
+    sa, sb = tmp_path / "orig.sam", tmp_path / "rev.sam"
+    stadia.align(ref, a1, a2, output=sa, threads=2)
+    stadia.align(ref, b1, b2, output=sb, threads=2)
+
+    def sigs(p):
+        _, rs = parse_sam_records(p)
+        return {(r["qname"], 1 if (r["flag"] & 0x40) else 2): (r["flag"], r["rname"], r["pos"], r["mapq"], r["cigar"])
+                for r in rs if (r["flag"] & 0x900) == 0}
+
+    assert sigs(sa) == sigs(sb), "Read-order permutation changed outputs above 16,384 reads!"
+
+    # Gzipped process-substitution FIFO test (<(gzip -c ...))
+    q_small = tmp_path / "small.fq"
+    q_small.write_text(f"@r0\n{c1[1000:1200]}\n+\n{'I'*200}\n", encoding="utf-8")
+    bin_p = str(stadia.binary_path())
+    pr = subprocess.run(
+        ["bash", "-c", f'"{bin_p}" align "{ref}" <(gzip -c "{q_small}") -o - -t 1'],
+        capture_output=True, text=True, check=True,
+    )
+    assert "\tr0\t" in "\n" + pr.stdout or "\nr0\t" in pr.stdout

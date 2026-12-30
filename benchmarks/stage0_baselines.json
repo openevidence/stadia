@@ -271,7 +271,6 @@
           "chiasm_maxrss_gib": 2.0716,
           "chiasm_rc": 0,
           "chiasm_wall_s": 41.96,
-          "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
           "happy_rc": 1
         }
       },
@@ -299,7 +298,6 @@
             "chiasm_maxrss_gib": 2.12,
             "chiasm_rc": 0,
             "chiasm_wall_s": 48.24,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -335,7 +333,6 @@
             "chiasm_maxrss_gib": 2.1246,
             "chiasm_rc": 0,
             "chiasm_wall_s": 38.02,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -371,7 +368,6 @@
             "chiasm_maxrss_gib": 2.0971,
             "chiasm_rc": 0,
             "chiasm_wall_s": 46.23,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "index": {
@@ -464,7 +460,6 @@
             "chiasm_maxrss_gib": 2.1308,
             "chiasm_rc": 0,
             "chiasm_wall_s": 41.34,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -557,7 +552,7 @@
               "rc": 0,
               "wall_s": 3126.1728861980005
             },
-            "err": "bwa-mem2 index failed (likely >64 GiB cgroup cap): Looking to launch executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\", simd = .avx512bw\nLaunching executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\"\n[bwa_index] Pack FASTA... 9.37 sec\n* Entering FMI_search\ninit ticks = 156695078488\nref seq len = 6215153042\nbinary seq ticks = 108372305652\nbuild suffix-array ticks = 1808765129366\n",
+            "err": "bwa-mem2 index failed (likely >64 GiB cgroup cap): Looking to launch executable \"<spot_bin>\", simd = .avx512bw\nLaunching executable \"<spot_bin>\"\n[bwa_index] Pack FASTA... 9.37 sec\n* Entering FMI_search\ninit ticks = 156695078488\nref seq len = 6215153042\nbinary seq ticks = 108372305652\nbuild suffix-array ticks = 1808765129366\n",
             "index": {
               "maxrss_gib": 63.7685,
               "rc": -9,
@@ -580,7 +575,7 @@
               "wall_s": 1.017812185999901
             },
             "aligner": "bwa_mem2",
-            "err": ", simd = .avx512bw\nLaunching executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\"\n-----------------------------\nExecuting in AVX512 mode!!\n-----------------------------\n* SA compression enabled with xfactor: 8\n* Ref file: /work/local_stage0/GRCh38.d1.vd1.fa\n* Entering FMI_search\n* Index file found. Loading index from /work/local_stage0/GRCh38.d1.vd1.fa.bwt.2bit.64\n[fread] Unexpected end of file\n[W::hts_set_opt] Cannot change block size for this format\nsamtools sort: failed to read header from \"-\"\n"
+            "err": ", simd = .avx512bw\nLaunching executable \"<spot_bin>\"\n-----------------------------\nExecuting in AVX512 mode!!\n-----------------------------\n* SA compression enabled with xfactor: 8\n* Ref file: <spot_bin>\n* Entering FMI_search\n* Index file found. Loading index from <spot_bin>\n[fread] Unexpected end of file\n[W::hts_set_opt] Cannot change block size for this format\nsamtools sort: failed to read header from \"-\"\n"
           }
         },
         "minimap2_sr": {
@@ -770,7 +765,6 @@
           "chiasm_maxrss_gib": 2.5004,
           "chiasm_rc": 0,
           "chiasm_wall_s": 62.2,
-          "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
           "happy_rc": 1
         }
       },
@@ -798,7 +792,6 @@
             "chiasm_maxrss_gib": 2.3511,
             "chiasm_rc": 0,
             "chiasm_wall_s": 62.89,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -834,7 +827,6 @@
             "chiasm_maxrss_gib": 2.4976,
             "chiasm_rc": 0,
             "chiasm_wall_s": 59.53,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -870,7 +862,6 @@
             "chiasm_maxrss_gib": 2.4672,
             "chiasm_rc": 0,
             "chiasm_wall_s": 96.65,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "index": {
@@ -1164,7 +1155,6 @@
           "chiasm_maxrss_gib": 2.5985,
           "chiasm_rc": 0,
           "chiasm_wall_s": 63.87,
-          "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
           "happy_rc": 1
         }
       },
@@ -1192,7 +1182,6 @@
             "chiasm_maxrss_gib": 2.4823,
             "chiasm_rc": 0,
             "chiasm_wall_s": 66.27,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -1228,7 +1217,6 @@
             "chiasm_maxrss_gib": 2.4386,
             "chiasm_rc": 0,
             "chiasm_wall_s": 64.93,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "index": {
@@ -1312,7 +1300,6 @@
           "chiasm_maxrss_gib": 2.9867,
           "chiasm_rc": 0,
           "chiasm_wall_s": 91.7,
-          "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
           "happy_rc": 1
         }
       },
@@ -1340,7 +1327,6 @@
             "chiasm_maxrss_gib": 2.6665,
             "chiasm_rc": 0,
             "chiasm_wall_s": 143.67,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -1376,7 +1362,6 @@
             "chiasm_maxrss_gib": 2.6889,
             "chiasm_rc": 0,
             "chiasm_wall_s": 198.06,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "index": {
@@ -1626,7 +1611,6 @@
           "chiasm_maxrss_gib": 1.9424,
           "chiasm_rc": 0,
           "chiasm_wall_s": 52.33,
-          "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
           "happy_rc": 1
         }
       },
@@ -1664,10 +1648,9 @@
             "chiasm_maxrss_gib": 2.0325,
             "chiasm_rc": 0,
             "chiasm_wall_s": 45.83,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
-          "err": "bwa-mem2 index failed (likely >64 GiB cgroup cap): Looking to launch executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\", simd = .avx512bw\nLaunching executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\"\n[bwa_index] Pack FASTA... 10.80 sec\n* Entering FMI_search\ninit ticks = 159644767906\nref seq len = 6215153042\nbinary seq ticks = 110100819374\nbuild suffix-array ticks = 1785598573876\n",
+          "err": "bwa-mem2 index failed (likely >64 GiB cgroup cap): Looking to launch executable \"<spot_bin>\", simd = .avx512bw\nLaunching executable \"<spot_bin>\"\n[bwa_index] Pack FASTA... 10.80 sec\n* Entering FMI_search\ninit ticks = 159644767906\nref seq len = 6215153042\nbinary seq ticks = 110100819374\nbuild suffix-array ticks = 1785598573876\n",
           "index": {
             "maxrss_gib": 63.8022,
             "rc": -9,
@@ -1706,7 +1689,6 @@
             "chiasm_maxrss_gib": 2.1444,
             "chiasm_rc": 0,
             "chiasm_wall_s": 63.05,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -1742,7 +1724,6 @@
             "chiasm_maxrss_gib": 2.2004,
             "chiasm_rc": 0,
             "chiasm_wall_s": 77.95,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -1822,7 +1803,6 @@
           "chiasm_maxrss_gib": 2.681,
           "chiasm_rc": 0,
           "chiasm_wall_s": 99.83,
-          "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
           "happy_rc": 1
         }
       },
@@ -1860,10 +1840,9 @@
             "chiasm_maxrss_gib": 2.5858,
             "chiasm_rc": 0,
             "chiasm_wall_s": 152.5,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
-          "err": "bwa-mem2 index failed (likely >64 GiB cgroup cap): Looking to launch executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\", simd = .avx512bw\nLaunching executable \"/work/mamba_env/bin/bwa-mem2.avx512bw\"\n[bwa_index] Pack FASTA... 9.38 sec\n* Entering FMI_search\ninit ticks = 161977323846\nref seq len = 6215153042\nbinary seq ticks = 115406599360\nbuild suffix-array ticks = 1972539501790\n",
+          "err": "bwa-mem2 index failed (likely >64 GiB cgroup cap): Looking to launch executable \"<spot_bin>\", simd = .avx512bw\nLaunching executable \"<spot_bin>\"\n[bwa_index] Pack FASTA... 9.38 sec\n* Entering FMI_search\ninit ticks = 161977323846\nref seq len = 6215153042\nbinary seq ticks = 115406599360\nbuild suffix-array ticks = 1972539501790\n",
           "index": {
             "maxrss_gib": 63.7817,
             "rc": -9,
@@ -1902,7 +1881,6 @@
             "chiasm_maxrss_gib": 2.7233,
             "chiasm_rc": 0,
             "chiasm_wall_s": 172.64,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {
@@ -1938,7 +1916,6 @@
             "chiasm_maxrss_gib": 2.8261,
             "chiasm_rc": 0,
             "chiasm_wall_s": 224.73,
-            "happy_err": "Traceback (most recent call last):\n  File \"<string>\", line 5, in <module>\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 548, in run\n    with Popen(*popenargs, **kwargs) as process:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1026, in __init__\n    self._execute_child(args, executable, preexec_fn, close_fds,\n  File \"/usr/local/lib/python3.12/subprocess.py\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: '/work/env_happy/bin/hap.py'\n",
             "happy_rc": 1
           },
           "vs_orig_bam": {

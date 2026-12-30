@@ -23,7 +23,7 @@ struct Anchor {
 struct Chain {
     uint32_t cid = 0;
     uint8_t strand = 0; // 0: '+', 1: '-'
-    int32_t score = 0;
+    int64_t score = 0;
     uint32_t r_first = 0;
     uint32_t r_last = 0;
     uint32_t q_first = 0;
@@ -667,7 +667,7 @@ inline bool wfa_2piece_global(const uint8_t* u, uint32_t nu,
 
     // Initialize p = 0 at k = 0
     clear_wf(0, 0, 0);
-    ws.k_lo[0] = 0; ws.k_hi[0] = 0; ws.active[0] = 1;
+    ws.k_lo[0] = 0; ws.k_hi[0] = 0; ws.active[0] = 2;
     ws.M0[idx(0, 0)] = 0;
     uint32_t lcp0 = fast_lcp04(u, v, std::min(nu, nv));
     ws.M[idx(0, 0)] = static_cast<int32_t>(lcp0);
@@ -705,10 +705,9 @@ inline bool wfa_2piece_global(const uint8_t* u, uint32_t nu,
         int32_t real_lo = hi + 1, real_hi = lo - 1;
 
         for (int32_t k = lo; k <= hi; ++k) {
-            // Remaining distance check: |k - k_end| remaining gap penalty + p <= P_MAX
+            // Admissible remaining diagonal lower bound: inside an open Gap2 (I2/D2), reaching k_end costs >= 3 * |k - k_end|
             int32_t rem_k = std::abs(k - k_end);
-            int32_t rem_pen = (rem_k == 0) ? 0 : std::min(8 + 6 * rem_k, 48 + 3 * rem_k);
-            if (p + rem_pen > P_MAX && rem_k > 2) continue;
+            if (p + 3 * rem_k > P_MAX) continue;
 
             const size_t zk = idx(p, k);
             int32_t i_ins1 = -2, i_del1 = -2, i_ins2 = -2, i_del2 = -2, i_sub = -2;
@@ -966,7 +965,7 @@ inline void align_window_forward(const uint8_t* u, uint32_t nu,
         if (d_min == d_max && d_min >= 0 && d_min + nv <= nu) {
             uint32_t u0 = static_cast<uint32_t>(d_min);
             int32_t mm = fast_hamming_mismatches(u + u0, v, nv);
-            if (mm <= 2 || (mm == 3 && nv >= 80 && u[u0] == v[0] && u[u0 + nv - 1] == v[nv - 1])) {
+            if (mm == 0) {
                 out.u_start = u0;
                 out.u_end = u0 + nv;
                 push_cigar(out.cigar, nv, CIG_M);
@@ -1000,7 +999,7 @@ inline void align_window_forward(const uint8_t* u, uint32_t nu,
         if (fast_hamming_mismatches(u + au - 5, v + av - 5, 11) != 0) continue;
         if (!pins.empty()) {
             if (au <= pins.back().first + 12 || av <= pins.back().second + 12) continue;
-            uint32_t min_pin_sp = (nv <= 300) ? 24u : 192u;
+            uint32_t min_pin_sp = std::clamp<uint32_t>(nv / 6u, 24u, 192u);
             if (au - pins.back().first < min_pin_sp && av - pins.back().second < min_pin_sp) continue;
         }
         pins.emplace_back(au, av);
@@ -1102,6 +1101,7 @@ inline int32_t chain_gap_penalty(int32_t dr, int32_t dq) noexcept {
 
 inline void chain_dp_core(const Anchor* anc, size_t n, int32_t max_gap, int32_t max_desert,
                           bool use_simd, std::vector<int32_t>& dp, std::vector<int32_t>& pred) {
+    (void)use_simd;
     dp.resize(n);
     pred.assign(n, -1);
     if (n == 0) return;

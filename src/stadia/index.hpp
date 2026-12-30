@@ -455,12 +455,18 @@ public:
         std::string cur_name;
         uint64_t cur_start = 0;
 
+        bool bounds_err = false;
         auto finish_contig = [&]() {
             if (!cur_name.empty()) {
+                uint64_t clen = gpos - cur_start;
+                if (clen >= (1ULL << 31) || gpos >= (1ULL << 34)) {
+                    bounds_err = true;
+                    return;
+                }
                 ContigInfo ci;
                 ci.name = cur_name;
                 ci.global_offset = cur_start;
-                ci.length = static_cast<uint32_t>(gpos - cur_start);
+                ci.length = static_cast<uint32_t>(clen);
                 contigs.push_back(std::move(ci));
             }
         };
@@ -512,6 +518,10 @@ public:
         if ((gpos & 3ULL) != 0ULL) owned_pac.push_back(cur_byte);
         finish_contig();
         gzclose(gz);
+        if (bounds_err || gpos >= (1ULL << 34)) {
+            std::fprintf(stderr, "Error: reference exceeds STADIA limits (max 17.18 Gb total, max 2.14 Gb per contig)\n");
+            return false;
+        }
 
         if (contigs.empty() || gpos == 0) return false;
         total_bases = gpos;
@@ -858,7 +868,7 @@ public:
         if (!read_bytes(&magic, 8) || magic != MAGIC ||
             !read_bytes(&total_bases, 8) ||
             !read_bytes(&num_seeds, 8) ||
-            !read_bytes(&bucket_bits, 4) ||
+            !read_bytes(&bucket_bits, 4) || (bucket_bits != 17u && bucket_bits != 25u) ||
             !read_bytes(&n_ctg, 4) ||
             !read_bytes(&n_amb, 4) ||
             !read_bytes(&pac_sz, 8)) return false;

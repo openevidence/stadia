@@ -1,12 +1,12 @@
 # STADIA
 
-Universal, zero-tuning genomic DNA read aligner for PacBio HiFi, Oxford Nanopore, Illumina paired-end and single-end reads, and whole-genome assembly liftover — built as a pure C++20 and OpenMP core with zero chemistry presets.
+Universal, zero-tuning genomic DNA read aligner for PacBio HiFi, Oxford Nanopore, Illumina paired-end and single-end reads, and whole-genome assembly liftover — built as a pure C++20, POSIX-threads, and AVX2/AVX-512 SIMD engine with zero chemistry presets.
 
 ![STADIA architecture overview](figures/stadia_architecture.svg)
 
 ## Why STADIA
 
-Existing genomic aligners force users to maintain separate tools and platform flags for short reads, long reads, and assemblies while consuming tens of gigabytes of memory on a human genome. STADIA replaces that stack with one self-calibrating mathematical core that infers read length, error spectrum, paired-end insert distribution, and repeat-density weights directly from the reference and input reads.
+Genomic pipelines typically juggle separate aligners and platform flags for short reads, long reads, and assemblies while spending tens of gigabytes of memory on a human genome. STADIA unifies all four DNA regimes inside one self-calibrating mathematical core that fits a full human genome index into a 2.10 GiB memory-mapped `.sti` file, aligns sequencing reads in 4–5 GiB peak memory, and writes coordinate-sorted BGZF BAM + BAI files natively.
 
 ## Install
 
@@ -17,25 +17,29 @@ pip install stadia
 ## Quick start
 
 ```bash
-# Single-end long reads (PacBio HiFi, ONT) or assembly FASTA -> sorted indexed BAM
-stadia align GRCh38.fa reads.fastq.gz -o aligned.bam -t 16
+# Optional persistent index (2.10 GiB on GRCh38, zero-rebuild mmap across cohorts)
+stadia index GRCh38.fa -o GRCh38.sti -t 16
 
-# Paired-end short reads -> sorted indexed BAM, SAM, or PAF
-stadia align GRCh38.fa reads_R1.fastq.gz reads_R2.fastq.gz -o aligned.bam -t 16
+# Long reads (FASTQ/FASTA or PacBio/Dorado uBAM preserving MM/ML tags) or assemblies
+stadia align GRCh38.sti reads.ubam -o aligned.bam -t 16
+
+# Paired-end short reads with @RG header -> sorted indexed BAM, SAM, or PAF
+stadia align GRCh38.sti R1.fq.gz R2.fq.gz -R '@RG\tID:s1\tSM:HG002\tPL:ILLUMINA' -o aligned.bam -t 16
 ```
 
 ```python
 import stadia
 
-stadia.align("GRCh38.fa", "reads_R1.fq.gz", "reads_R2.fq.gz", output="aligned.bam", threads=16)
+stadia.index("GRCh38.fa", output="GRCh38.sti", threads=16)
+stadia.align("GRCh38.sti", "R1.fq.gz", "R2.fq.gz", output="aligned.bam", threads=16)
 ```
 
 ## Core design
 
-1. **Collision-free strand-symmetric indexing.** Odd-length canonical 17-mer minimizers use an invertible 34-bit mixer and symmetric sliding-window tie emission so forward and reverse-complement strands map identically inside a compact 5 GiB human genome index.
-2. **Order-invariant self-calibration.** A deterministic canonical-hash sample infers read length, edit rate, query seeding density, and paired-end insert geometry without depending on read order, mate order, contig order, or thread count.
-3. **Canonical two-piece affine alignment.** Repeat-weighted sparse chaining and canonicalized two-piece convex affine dynamic programming resolve micro-indels, large insertions and deletions, inversions, and segmental duplications with exact reverse-complement symmetry.
-4. **Calibrated mapping quality.** Continuous Karlin-Altschul Bayesian posterior scoring accounts for genome size, competing paralogs, and sequence complexity, eliminating false high-confidence calls on negative controls.
+1. **Compact open-syncmer index.** Nested `(k=19, k_core=15, s=7)` centered canonical open-syncmers hashed via a bijective 30-bit Feistel mixer (`mix30`) suppress tandem repeats (`period <= 6`) and pack a full human genome into a 2.10 GiB `.sti` memory-mapped file (6 bytes/posting + 2-bit packed genome).
+2. **Global sequence-canonical self-calibration.** A commutative sequence-canonical min-hash sketch infers base error rate, MAPQ temperature, and paired-end insert distribution invariantly with respect to read order, mate swap, reverse complement, contig order, and thread count.
+3. **Canonical wavefront & SIMD two-piece affine alignment.** Penalty-dual two-piece convex affine wavefront (`O(N + P^2)`) paired with anti-diagonal AVX-512/AVX2 banded DP resolves micro-indels, structural variants, and inversions with exact reverse-complement symmetry at every read length.
+4. **Full downstream BAM compatibility.** Emits `=`/`X` CIGAR, `MD:Z:`, `NM:i:`, `AS:i:`, `XS:i:`, `MC:Z:`, `MQ:i:`, reciprocal `SA:Z:`, `@RG`/`RG:Z:`, SAMv1 `CG:B:I` (>65,535-op CIGARs), and verbatim `uBAM` `MM`/`ML` methylation tags via a bounded-memory multi-pass parallel BGZF BAM + O(1) BAI writer.
 
 ## License
 

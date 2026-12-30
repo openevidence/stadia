@@ -25,7 +25,9 @@ class build_py(_build_py):
         bin_dir = ROOT / "python" / "stadia" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         out_bin = bin_dir / "stadia-bin"
-        arch_flags = ["-mavx2", "-mbmi2"] if platform.machine().lower() in ("x86_64", "amd64") else []
+        is_x86 = platform.machine().lower() in ("x86_64", "amd64")
+        portable = os.environ.get("STADIA_PORTABLE", "0") == "1"
+        arch_flags = ["-mavx2", "-mbmi2"] if (is_x86 and not portable) else []
         cmd = [
             cxx, "-O3", "-std=c++20", "-pthread", "-Wall", "-Wextra",
             *arch_flags,
