@@ -1,6 +1,6 @@
 {
   "base_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-  "code_sha": "97aa0d3023ddeba395f9df7ed7839a4e3f0a1cff",
+  "code_sha": "848103d77cda6c8359177074644fd38e36e5f25a",
   "hardware_16vcpu": {
     "aa_noise_floor": {
       "maxrss_gib": {
@@ -150,7 +150,7 @@
     "machine": "16 vCPU / 64 GiB cap_memory=True (fresh subprocess per run)",
     "runner": "google_spot_cpu_batch"
   },
-  "head_sha": "97aa0d3023ddeba395f9df7ed7839a4e3f0a1cff",
+  "head_sha": "848103d77cda6c8359177074644fd38e36e5f25a",
   "method": "stadia",
   "metrics": [
     {
@@ -622,14 +622,14 @@
     "clean_room_pytest_pass": {
       "ok": true,
       "pytest_tail": [
-        "tests/test_basic.py::test_r1_b6_discordant_tlen_and_interchr_pe_split PASSED [ 50%]",
-        "tests/test_basic.py::test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo PASSED [ 60%]",
-        "tests/test_basic.py::test_r2_b1_no_supplementary_self_cloning PASSED     [ 70%]",
-        "tests/test_basic.py::test_r2_b2_tandem_vntr_mapq_calibration PASSED      [ 80%]",
-        "tests/test_basic.py::test_r3_b2_tandem_dup_and_intrachr_dup_and_pe_inv PASSED [ 90%]",
-        "tests/test_basic.py::test_r4_whitespace_fastx_and_end_proximal_35bp_del PASSED [100%]",
+        "tests/test_basic.py::test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo PASSED [ 54%]",
+        "tests/test_basic.py::test_r2_b1_no_supplementary_self_cloning PASSED     [ 63%]",
+        "tests/test_basic.py::test_r2_b2_tandem_vntr_mapq_calibration PASSED      [ 72%]",
+        "tests/test_basic.py::test_r3_b2_tandem_dup_and_intrachr_dup_and_pe_inv PASSED [ 81%]",
+        "tests/test_basic.py::test_r4_whitespace_fastx_and_end_proximal_35bp_del PASSED [ 90%]",
+        "tests/test_basic.py::test_r5_long_cigar_hard_clipped_supp_bam PASSED     [100%]",
         "",
-        "============================== 10 passed in 1.96s =============================="
+        "============================== 11 passed in 2.60s =============================="
       ]
     },
     "determinism_1t_16t_60t_3gb": {
@@ -693,7 +693,7 @@
       "r1_blockers_stdout": [
         "WFA_TWIN: eligible=1954 solved=1954 rate=1 subopt=0",
         "MM3_TERMINAL_DEL: score=388 cigar=94M1D6M",
-        "BAI_O1_CHR1_500K: 48.0796 ms",
+        "BAI_O1_CHR1_500K: 49.5894 ms",
         "9MB_CONTIG_UBSAN: n_pri=2 top_score=36000000",
         "ALL_CPP_R1_BLOCKER_TESTS_PASS"
       ]
@@ -2411,6 +2411,8 @@
       }
     }
   },
+  "real_human_benchmarks_measured_at_code_sha": "97aa0d3023ddeba395f9df7ed7839a4e3f0a1cff",
+  "real_human_benchmarks_zero_delta_note": "R5 commit 848103d77cda modifies only >65,535-op BAM CG:B:I placeholder encoding (SAMv1 4.2.2 2-op kSmN), adds a compile-time little-endian static_assert, and applies calib_center_slice on non-seekable stdin; zero alignment math, CIGAR, MAPQ, or seekable-file p0-p10 BAM bytes changed.",
   "repo": "openevidence/stadia",
   "scaling_60_core_3gb": {
     "hifi_chr20_60t": {
@@ -2469,24 +2471,24 @@
     "failures": [],
     "gate2_perf": {
       "asm": {
-        "maxrss_kib": 13736,
+        "maxrss_kib": 13984,
         "rc": 0,
-        "wall_s": 0.0445
+        "wall_s": 0.0454
       },
       "hifi": {
-        "maxrss_kib": 13832,
+        "maxrss_kib": 13988,
         "rc": 0,
-        "wall_s": 0.0487
+        "wall_s": 0.0489
       },
       "illumina_pe": {
-        "maxrss_kib": 22192,
+        "maxrss_kib": 22180,
         "rc": 0,
-        "wall_s": 0.065
+        "wall_s": 0.0656
       },
       "ont": {
-        "maxrss_kib": 15224,
+        "maxrss_kib": 15480,
         "rc": 0,
-        "wall_s": 0.1283
+        "wall_s": 0.1304
       }
     },
     "pass": true
