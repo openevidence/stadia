@@ -6,7 +6,7 @@ Universal, zero-tuning genomic DNA read aligner for PacBio HiFi, Oxford Nanopore
 
 ## Why STADIA
 
-Genomic pipelines typically juggle separate aligners and platform flags for short reads, long reads, and assemblies while spending tens of gigabytes of memory on a human genome. STADIA unifies all four DNA regimes inside one self-calibrating mathematical core that fits a full human genome index into a 2.10 GiB memory-mapped `.sti` file, aligns sequencing reads in 4–6 GiB peak memory (7–8 GiB on whole-chromosome assemblies), and writes coordinate-sorted BGZF BAM + BAI files natively.
+Genomic pipelines typically juggle separate aligners and platform flags for short reads, long reads, and assemblies while spending tens of gigabytes of memory on a human genome. STADIA unifies all four DNA regimes inside one self-calibrating mathematical core that fits a full human genome index into a 2.10 GiB memory-mapped `.sti` file, aligns sequencing reads in 4–5 GiB peak memory (7.2 GiB on whole-chromosome assemblies), and writes coordinate-sorted BGZF BAM + BAI files natively.
 
 ## Install
 
@@ -40,6 +40,10 @@ stadia.align("GRCh38.sti", "R1.fq.gz", "R2.fq.gz", output="aligned.bam", threads
 2. **Global sequence-canonical self-calibration.** A commutative sequence-canonical min-hash sketch infers base error rate, MAPQ temperature, and paired-end insert distribution invariantly with respect to read order, mate swap, reverse complement, contig order, and thread count.
 3. **Canonical wavefront & SIMD two-piece affine alignment.** Penalty-dual two-piece convex affine wavefront (`O(N + P^2)`) paired with anti-diagonal AVX-512/AVX2 banded DP resolves micro-indels, structural variants, and inversions with exact reverse-complement symmetry at every read length.
 4. **Full downstream BAM compatibility.** Emits `=`/`X` CIGAR, `MD:Z:`, `NM:i:`, `AS:i:`, `XS:i:`, `MC:Z:`, `MQ:i:`, reciprocal `SA:Z:`, `@RG`/`RG:Z:`, SAMv1 `CG:B:I` (>65,535-op CIGARs), and verbatim `uBAM` `MM`/`ML` methylation tags via a bounded-memory multi-pass parallel BGZF BAM + O(1) BAI writer.
+
+## Benchmarks
+
+![STADIA v0.1.0 benchmarks](figures/stadia_v010_benchmarks.png)
 
 ## Reproduce
 

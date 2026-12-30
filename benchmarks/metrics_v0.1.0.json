@@ -1,5 +1,6 @@
 {
   "base_sha": "99ce205b19d7b1bb829840ede706006ff32ac1c9",
+  "code_sha": "fb2d352ac263a01e41506cc608af5ad7f1a4bc06",
   "hardware_16vcpu": {
     "aa_noise_floor": {
       "maxrss_gib": {
@@ -149,7 +150,7 @@
     "machine": "16 vCPU / 64 GiB cgroup cap_memory=True, fresh subprocess per aligner run",
     "runner": "google_spot_cpu_batch"
   },
-  "head_sha": "20833cd9730cf8602e6d109fe9be4c8a698fdeb0",
+  "head_sha": "fb2d352ac263a01e41506cc608af5ad7f1a4bc06",
   "method": "stadia",
   "metrics": [
     {
@@ -244,260 +245,260 @@
       "spread": 0.0
     },
     {
-      "base": 28.411,
-      "head": 28.411,
+      "base": 27.231,
+      "head": 27.231,
       "higher_is_better": false,
       "name": "hifi_cmrg_wall_s",
       "spread": 0.0
     },
     {
-      "base": 42.615,
-      "head": 42.615,
+      "base": 42.562,
+      "head": 42.562,
       "higher_is_better": false,
       "name": "hifi_cmrg_fasta_wall_s",
       "spread": 0.0
     },
     {
-      "base": 4.0559,
-      "head": 4.0559,
+      "base": 4.049,
+      "head": 4.049,
       "higher_is_better": false,
       "name": "hifi_cmrg_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.9983049999999999,
-      "head": 0.9983049999999999,
+      "base": 0.998612,
+      "head": 0.998612,
       "higher_is_better": true,
       "name": "hifi_chr20_snp_f1",
       "spread": 0.0
     },
     {
-      "base": 0.990916,
-      "head": 0.990916,
+      "base": 0.9914950000000001,
+      "head": 0.9914950000000001,
       "higher_is_better": true,
       "name": "hifi_chr20_indel_f1",
       "spread": 0.0
     },
     {
-      "base": 153.434,
-      "head": 153.434,
+      "base": 144.218,
+      "head": 144.218,
       "higher_is_better": false,
       "name": "hifi_chr20_wall_s",
       "spread": 0.0
     },
     {
-      "base": 3.9881,
-      "head": 3.9881,
+      "base": 3.9778,
+      "head": 3.9778,
       "higher_is_better": false,
       "name": "hifi_chr20_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.9306409130816506,
-      "head": 0.9306409130816506,
+      "base": 0.9333333333333335,
+      "head": 0.9333333333333335,
       "higher_is_better": true,
       "name": "hifi_chr21_sv_f1",
       "spread": 0.0
     },
     {
-      "base": 126.247,
-      "head": 126.247,
+      "base": 125.369,
+      "head": 125.369,
       "higher_is_better": false,
       "name": "hifi_chr21_sv_wall_s",
       "spread": 0.0
     },
     {
-      "base": 4.2014,
-      "head": 4.2014,
+      "base": 4.1364,
+      "head": 4.1364,
       "higher_is_better": false,
       "name": "hifi_chr21_sv_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.992142,
-      "head": 0.992142,
+      "base": 0.9921700000000001,
+      "head": 0.9921700000000001,
       "higher_is_better": true,
       "name": "ont_cmrg_snp_f1",
       "spread": 0.0
     },
     {
-      "base": 0.861484,
-      "head": 0.861484,
+      "base": 0.86118,
+      "head": 0.86118,
       "higher_is_better": true,
       "name": "ont_cmrg_indel_f1",
       "spread": 0.0
     },
     {
-      "base": 87.477,
-      "head": 87.477,
+      "base": 78.165,
+      "head": 78.165,
       "higher_is_better": false,
       "name": "ont_cmrg_wall_s",
       "spread": 0.0
     },
     {
-      "base": 4.3974,
-      "head": 4.3974,
+      "base": 4.361,
+      "head": 4.361,
       "higher_is_better": false,
       "name": "ont_cmrg_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.9982620000000001,
-      "head": 0.9982620000000001,
+      "base": 0.9982690000000001,
+      "head": 0.9982690000000001,
       "higher_is_better": true,
       "name": "ont_chr20_snp_f1",
       "spread": 0.0
     },
     {
-      "base": 0.8913409999999999,
-      "head": 0.8913409999999999,
+      "base": 0.892287,
+      "head": 0.892287,
       "higher_is_better": true,
       "name": "ont_chr20_indel_f1",
       "spread": 0.0
     },
     {
-      "base": 218.888,
-      "head": 218.888,
+      "base": 164.666,
+      "head": 164.666,
       "higher_is_better": false,
       "name": "ont_chr20_wall_s",
       "spread": 0.0
     },
     {
-      "base": 4.0793,
-      "head": 4.0793,
+      "base": 4.0694,
+      "head": 4.0694,
       "higher_is_better": false,
       "name": "ont_chr20_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.9401709401709402,
-      "head": 0.9401709401709402,
+      "base": 0.9418803418803419,
+      "head": 0.9418803418803419,
       "higher_is_better": true,
       "name": "ont_chr21_sv_f1",
       "spread": 0.0
     },
     {
-      "base": 299.378,
-      "head": 299.378,
+      "base": 226.698,
+      "head": 226.698,
       "higher_is_better": false,
       "name": "ont_chr21_sv_wall_s",
       "spread": 0.0
     },
     {
-      "base": 5.7174,
-      "head": 5.7174,
+      "base": 4.6945,
+      "head": 4.6945,
       "higher_is_better": false,
       "name": "ont_chr21_sv_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.9689709999999999,
-      "head": 0.9689709999999999,
+      "base": 0.969095,
+      "head": 0.969095,
       "higher_is_better": true,
       "name": "ill_cmrg_snp_f1",
       "spread": 0.0
     },
     {
-      "base": 0.9501059999999999,
-      "head": 0.9501059999999999,
+      "base": 0.950578,
+      "head": 0.950578,
       "higher_is_better": true,
       "name": "ill_cmrg_indel_f1",
       "spread": 0.0
     },
     {
-      "base": 66.096,
-      "head": 66.096,
+      "base": 64.051,
+      "head": 64.051,
       "higher_is_better": false,
       "name": "ill_cmrg_wall_s",
       "spread": 0.0
     },
     {
-      "base": 4.2565,
-      "head": 4.2565,
+      "base": 4.2535,
+      "head": 4.2535,
       "higher_is_better": false,
       "name": "ill_cmrg_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.99671,
-      "head": 0.99671,
+      "base": 0.996654,
+      "head": 0.996654,
       "higher_is_better": true,
       "name": "ill_chr20_snp_f1",
       "spread": 0.0
     },
     {
-      "base": 0.9932629999999999,
-      "head": 0.9932629999999999,
+      "base": 0.9934870000000001,
+      "head": 0.9934870000000001,
       "higher_is_better": true,
       "name": "ill_chr20_indel_f1",
       "spread": 0.0
     },
     {
-      "base": 310.461,
-      "head": 310.461,
+      "base": 311.831,
+      "head": 311.831,
       "higher_is_better": false,
       "name": "ill_chr20_wall_s",
       "spread": 0.0
     },
     {
-      "base": 4.2697,
-      "head": 4.2697,
+      "base": 4.266,
+      "head": 4.266,
       "higher_is_better": false,
       "name": "ill_chr20_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 62.509,
-      "head": 62.509,
+      "base": 61.764,
+      "head": 61.764,
       "higher_is_better": true,
       "name": "asm_chr20_mat_liftover_mb",
       "spread": 0.0
     },
     {
-      "base": 62.018,
-      "head": 62.018,
+      "base": 61.685,
+      "head": 61.685,
       "higher_is_better": true,
       "name": "asm_chr20_mat_reciprocal_mb",
       "spread": 0.0
     },
     {
-      "base": 171.827,
-      "head": 171.827,
+      "base": 160.281,
+      "head": 160.281,
       "higher_is_better": false,
       "name": "asm_chr20_mat_wall_s",
       "spread": 0.0
     },
     {
-      "base": 7.5946,
-      "head": 7.5946,
+      "base": 7.1585,
+      "head": 7.1585,
       "higher_is_better": false,
       "name": "asm_chr20_mat_peak_rss_gib",
       "spread": 0.0
     },
     {
-      "base": 0.97722,
-      "head": 0.97722,
+      "base": 0.97727,
+      "head": 0.97727,
       "higher_is_better": true,
       "name": "colo829_normal_within_50bp_rate",
       "spread": 0.0
     },
     {
-      "base": 0.9778,
-      "head": 0.9778,
+      "base": 0.97784,
+      "head": 0.97784,
       "higher_is_better": true,
       "name": "colo829_tumor_within_50bp_rate",
       "spread": 0.0
     },
     {
-      "base": 16.182,
-      "head": 16.182,
+      "base": 16.038,
+      "head": 16.038,
       "higher_is_better": false,
       "name": "index_3gb_16t_wall_s",
       "spread": 0.0
     },
     {
-      "base": 9.878,
-      "head": 9.878,
+      "base": 9.663,
+      "head": 9.663,
       "higher_is_better": false,
       "name": "index_3gb_60t_wall_s",
       "spread": 0.0
@@ -510,8 +511,8 @@
       "spread": 0.0
     },
     {
-      "base": 15.179,
-      "head": 15.179,
+      "base": 15.016,
+      "head": 15.016,
       "higher_is_better": false,
       "name": "hifi_cmrg_60t_wall_s",
       "spread": 0.0
@@ -539,7 +540,7 @@
         "r1_blockers_stdout": [
           "WFA_TWIN: eligible=1954 solved=1954 rate=1 subopt=0",
           "MM3_TERMINAL_DEL: score=388 cigar=94M1D6M",
-          "BAI_O1_CHR1_500K: 47.6084 ms",
+          "BAI_O1_CHR1_500K: 48.9163 ms",
           "9MB_CONTIG_UBSAN: n_pri=2 top_score=36000000",
           "ALL_CPP_R1_BLOCKER_TESTS_PASS"
         ]
@@ -547,14 +548,14 @@
       "packaging_and_cleanroom_pytest": {
         "ok": true,
         "pytest_tail": [
-          "tests/test_basic.py::test_se_pe_sti_sam_bam_paf_and_rg PASSED            [ 16%]",
-          "tests/test_basic.py::test_r1_b2_exact_repeat_supplementary_mapq PASSED   [ 33%]",
-          "tests/test_basic.py::test_r1_b4_78kb_rcref_symmetry_and_single_thread PASSED [ 50%]",
-          "tests/test_basic.py::test_r1_b5_continuous_300_vs_301_split PASSED       [ 66%]",
-          "tests/test_basic.py::test_r1_b6_discordant_tlen_and_interchr_pe_split PASSED [ 83%]",
-          "tests/test_basic.py::test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo PASSED [100%]",
+          "tests/test_basic.py::test_r1_b4_78kb_rcref_symmetry_and_single_thread PASSED [ 37%]",
+          "tests/test_basic.py::test_r1_b5_continuous_300_vs_301_split PASSED       [ 50%]",
+          "tests/test_basic.py::test_r1_b6_discordant_tlen_and_interchr_pe_split PASSED [ 62%]",
+          "tests/test_basic.py::test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo PASSED [ 75%]",
+          "tests/test_basic.py::test_r2_b1_no_supplementary_self_cloning PASSED     [ 87%]",
+          "tests/test_basic.py::test_r2_b2_tandem_vntr_mapq_calibration PASSED      [100%]",
           "",
-          "============================== 6 passed in 1.73s ==============================="
+          "============================== 8 passed in 1.83s ==============================="
         ]
       },
       "picard_validate_sam_file_and_pysam": {
@@ -618,9 +619,9 @@
       "methods": {
         "minimap2_hifi": {
           "align": {
-            "maxrss_gib": 18.1442,
+            "maxrss_gib": 17.7831,
             "rc": 0,
-            "wall_s": 63.906
+            "wall_s": 61.826
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -672,9 +673,9 @@
         },
         "pbmm2": {
           "align": {
-            "maxrss_gib": 13.4131,
+            "maxrss_gib": 13.2574,
             "rc": 0,
-            "wall_s": 65.961
+            "wall_s": 59.289
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -712,14 +713,14 @@
         },
         "stadia_v010": {
           "align_fasta": {
-            "maxrss_gib": 4.7493,
+            "maxrss_gib": 4.743,
             "rc": 0,
-            "wall_s": 42.615
+            "wall_s": 42.562
           },
           "align_sti": {
-            "maxrss_gib": 4.0559,
+            "maxrss_gib": 4.049,
             "rc": 0,
-            "wall_s": 28.411
+            "wall_s": 27.231
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -729,7 +730,7 @@
             "mapq60_rate": 0.99656,
             "on_target_rate": null,
             "secondary": 0,
-            "supplementary": 1416,
+            "supplementary": 1294,
             "total_primary": 43258,
             "unmapped": 0
           },
@@ -760,9 +761,9 @@
         },
         "winnowmap_hifi": {
           "align": {
-            "maxrss_gib": 9.816,
+            "maxrss_gib": 9.7955,
             "rc": 0,
-            "wall_s": 120.589
+            "wall_s": 122.288
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -789,9 +790,9 @@
             "snp_recall": 0.9928239999999999
           },
           "index": {
-            "maxrss_gib": 3.1623,
+            "maxrss_gib": 3.1628,
             "rc": 0,
-            "wall_s": 131.202
+            "wall_s": 126.626
           },
           "vs_orig_bam": {
             "both_mapped": 43258,
@@ -806,10 +807,10 @@
       },
       "regime": "hifi",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2104,
+        "maxrss_gib": 2.2096,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.182
+        "wall_s": 16.038
       }
     },
     "p10_ill_colo829": {
@@ -819,9 +820,9 @@
         "minimap2_sr": {
           "normal": {
             "align": {
-              "maxrss_gib": 12.6644,
+              "maxrss_gib": 12.5589,
               "rc": 0,
-              "wall_s": 132.457
+              "wall_s": 130.768
             },
             "bam_stats": {
               "mapped_primary": 16919426,
@@ -847,9 +848,9 @@
           },
           "tumor": {
             "align": {
-              "maxrss_gib": 12.6732,
+              "maxrss_gib": 12.6791,
               "rc": 0,
-              "wall_s": 186.651
+              "wall_s": 187.357
             },
             "bam_stats": {
               "mapped_primary": 27823593,
@@ -879,65 +880,65 @@
             "align": {
               "maxrss_gib": 4.2659,
               "rc": 0,
-              "wall_s": 303.49
+              "wall_s": 305.688
             },
             "bam_stats": {
-              "mapped_primary": 16992787,
-              "mapped_rate": 0.98768,
-              "mapq0_rate": 0.00742,
-              "mapq20_rate": 0.99048,
-              "mapq60_rate": 0.98269,
-              "on_target_rate": 0.97507,
+              "mapped_primary": 16991410,
+              "mapped_rate": 0.9876,
+              "mapq0_rate": 0.00746,
+              "mapq20_rate": 0.99046,
+              "mapq60_rate": 0.98267,
+              "on_target_rate": 0.97511,
               "secondary": 0,
-              "supplementary": 482,
+              "supplementary": 485,
               "total_primary": 17204824,
-              "unmapped": 212037
+              "unmapped": 213414
             },
             "vs_orig_bam": {
-              "both_mapped": 16790506,
-              "newly_unmapped": 121938,
-              "orig_mapq20_discrepant_or_lost": 84545,
+              "both_mapped": 16789330,
+              "newly_unmapped": 123114,
+              "orig_mapq20_discrepant_or_lost": 84904,
               "orig_records": 17204824,
-              "same_chr_strand_rate": 0.98198,
-              "within_500bp_rate": 0.97971,
-              "within_50bp_rate": 0.97722
+              "same_chr_strand_rate": 0.98203,
+              "within_500bp_rate": 0.97977,
+              "within_50bp_rate": 0.97727
             }
           },
           "tumor": {
             "align": {
-              "maxrss_gib": 4.2679,
+              "maxrss_gib": 4.27,
               "rc": 0,
-              "wall_s": 487.375
+              "wall_s": 514.371
             },
             "bam_stats": {
-              "mapped_primary": 27970796,
-              "mapped_rate": 0.9877,
-              "mapq0_rate": 0.00697,
-              "mapq20_rate": 0.991,
-              "mapq60_rate": 0.98342,
-              "on_target_rate": 0.97634,
+              "mapped_primary": 27968709,
+              "mapped_rate": 0.98762,
+              "mapq0_rate": 0.007,
+              "mapq20_rate": 0.99098,
+              "mapq60_rate": 0.98341,
+              "on_target_rate": 0.97638,
               "secondary": 0,
-              "supplementary": 886,
+              "supplementary": 887,
               "total_primary": 28319222,
-              "unmapped": 348426
+              "unmapped": 350513
             },
             "vs_orig_bam": {
-              "both_mapped": 27621215,
-              "newly_unmapped": 195174,
-              "orig_mapq20_discrepant_or_lost": 138903,
+              "both_mapped": 27619482,
+              "newly_unmapped": 196907,
+              "orig_mapq20_discrepant_or_lost": 139361,
               "orig_records": 28319222,
-              "same_chr_strand_rate": 0.98249,
-              "within_500bp_rate": 0.98028,
-              "within_50bp_rate": 0.9778
+              "same_chr_strand_rate": 0.98254,
+              "within_500bp_rate": 0.98033,
+              "within_50bp_rate": 0.97784
             }
           }
         },
         "strobealign": {
           "normal": {
             "align": {
-              "maxrss_gib": 13.551,
+              "maxrss_gib": 14.9499,
               "rc": 0,
-              "wall_s": 79.767
+              "wall_s": 72.473
             },
             "bam_stats": {
               "mapped_primary": 17154440,
@@ -963,9 +964,9 @@
           },
           "tumor": {
             "align": {
-              "maxrss_gib": 13.6076,
+              "maxrss_gib": 13.5782,
               "rc": 0,
-              "wall_s": 108.643
+              "wall_s": 114.138
             },
             "bam_stats": {
               "mapped_primary": 28228738,
@@ -993,10 +994,10 @@
       },
       "regime": "illumina_pe",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2117,
+        "maxrss_gib": 2.2108,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.74
+        "wall_s": 15.191
       }
     },
     "p1_hifi_chr20": {
@@ -1005,9 +1006,9 @@
       "methods": {
         "minimap2_hifi": {
           "align": {
-            "maxrss_gib": 20.1769,
+            "maxrss_gib": 20.3018,
             "rc": 0,
-            "wall_s": 165.416
+            "wall_s": 163.253
           },
           "bam_stats": {
             "mapped_primary": 140138,
@@ -1059,9 +1060,9 @@
         },
         "pbmm2": {
           "align": {
-            "maxrss_gib": 15.7943,
+            "maxrss_gib": 15.7953,
             "rc": 0,
-            "wall_s": 243.359
+            "wall_s": 234.462
           },
           "bam_stats": {
             "mapped_primary": 140172,
@@ -1099,51 +1100,51 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 3.9881,
+            "maxrss_gib": 3.9778,
             "rc": 0,
-            "wall_s": 153.434
+            "wall_s": 144.218
           },
           "bam_stats": {
             "mapped_primary": 139780,
             "mapped_rate": 0.99711,
-            "mapq0_rate": 0.00045,
-            "mapq20_rate": 0.99924,
-            "mapq60_rate": 0.99754,
-            "on_target_rate": 0.99235,
+            "mapq0_rate": 0.00044,
+            "mapq20_rate": 0.99915,
+            "mapq60_rate": 0.99742,
+            "on_target_rate": 0.99226,
             "secondary": 0,
-            "supplementary": 19099,
+            "supplementary": 13519,
             "total_primary": 140185,
             "unmapped": 405
           },
           "downstream": {
-            "indel_f1": 0.990916,
-            "indel_fn": 115,
-            "indel_fp": 88,
-            "indel_prec": 0.992289,
-            "indel_recall": 0.9895450000000001,
-            "snp_f1": 0.9983049999999999,
-            "snp_fn": 126,
-            "snp_fp": 117,
-            "snp_prec": 0.9983690000000001,
-            "snp_recall": 0.998242
+            "indel_f1": 0.9914950000000001,
+            "indel_fn": 109,
+            "indel_fp": 81,
+            "indel_prec": 0.9929020000000001,
+            "indel_recall": 0.9900909999999999,
+            "snp_f1": 0.998612,
+            "snp_fn": 124,
+            "snp_fp": 75,
+            "snp_prec": 0.9989540000000001,
+            "snp_recall": 0.9982700000000001
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "vs_orig_bam": {
             "both_mapped": 139780,
             "newly_unmapped": 405,
-            "orig_mapq20_discrepant_or_lost": 305,
+            "orig_mapq20_discrepant_or_lost": 306,
             "orig_records": 140185,
-            "same_chr_strand_rate": 0.99119,
-            "within_500bp_rate": 0.94481,
-            "within_50bp_rate": 0.93417
+            "same_chr_strand_rate": 0.99109,
+            "within_500bp_rate": 0.94177,
+            "within_50bp_rate": 0.93123
           }
         },
         "winnowmap_hifi": {
           "align": {
-            "maxrss_gib": 16.2967,
+            "maxrss_gib": 16.7063,
             "rc": 0,
-            "wall_s": 502.509
+            "wall_s": 513.212
           },
           "bam_stats": {
             "mapped_primary": 140185,
@@ -1170,9 +1171,9 @@
             "snp_recall": 0.9992190000000001
           },
           "index": {
-            "maxrss_gib": 3.1632,
+            "maxrss_gib": 3.1633,
             "rc": 0,
-            "wall_s": 126.718
+            "wall_s": 128.048
           },
           "vs_orig_bam": {
             "both_mapped": 140185,
@@ -1187,10 +1188,10 @@
       },
       "regime": "hifi",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2083,
+        "maxrss_gib": 2.2129,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.606
+        "wall_s": 16.271
       }
     },
     "p2_hifi_chr21_sv": {
@@ -1199,9 +1200,9 @@
       "methods": {
         "minimap2_hifi": {
           "align": {
-            "maxrss_gib": 19.5031,
+            "maxrss_gib": 19.7157,
             "rc": 0,
-            "wall_s": 139.057
+            "wall_s": 141.472
           },
           "bam_stats": {
             "mapped_primary": 127865,
@@ -1245,9 +1246,9 @@
         },
         "pbmm2": {
           "align": {
-            "maxrss_gib": 15.4588,
+            "maxrss_gib": 15.5275,
             "rc": 0,
-            "wall_s": 161.607
+            "wall_s": 150.735
           },
           "bam_stats": {
             "mapped_primary": 127900,
@@ -1281,29 +1282,29 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.2014,
+            "maxrss_gib": 4.1364,
             "rc": 0,
-            "wall_s": 126.247
+            "wall_s": 125.369
           },
           "bam_stats": {
             "mapped_primary": 127890,
             "mapped_rate": 0.99942,
             "mapq0_rate": 0.01478,
             "mapq20_rate": 0.9803,
-            "mapq60_rate": 0.96978,
-            "on_target_rate": 0.98237,
+            "mapq60_rate": 0.96977,
+            "on_target_rate": 0.98235,
             "secondary": 0,
-            "supplementary": 5867,
+            "supplementary": 6058,
             "total_primary": 127964,
             "unmapped": 74
           },
           "downstream": {
-            "sv_f1": 0.9306409130816506,
-            "sv_fn": 55,
-            "sv_fp": 24,
-            "sv_gt_conc": 0.9792452830188679,
-            "sv_prec": 0.9566787003610109,
-            "sv_recall": 0.905982905982906
+            "sv_f1": 0.9333333333333335,
+            "sv_fn": 53,
+            "sv_fp": 23,
+            "sv_gt_conc": 0.9830827067669173,
+            "sv_prec": 0.9585585585585585,
+            "sv_recall": 0.9094017094017094
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
@@ -1312,16 +1313,16 @@
             "newly_unmapped": 74,
             "orig_mapq20_discrepant_or_lost": 776,
             "orig_records": 127964,
-            "same_chr_strand_rate": 0.97621,
-            "within_500bp_rate": 0.95798,
-            "within_50bp_rate": 0.94911
+            "same_chr_strand_rate": 0.9762,
+            "within_500bp_rate": 0.95742,
+            "within_50bp_rate": 0.94859
           }
         },
         "winnowmap_hifi": {
           "align": {
-            "maxrss_gib": 13.6409,
+            "maxrss_gib": 13.5999,
             "rc": 0,
-            "wall_s": 283.035
+            "wall_s": 292.957
           },
           "bam_stats": {
             "mapped_primary": 127964,
@@ -1344,9 +1345,9 @@
             "sv_recall": 0.8717948717948718
           },
           "index": {
-            "maxrss_gib": 3.1631,
+            "maxrss_gib": 3.1623,
             "rc": 0,
-            "wall_s": 125.262
+            "wall_s": 126.133
           },
           "vs_orig_bam": {
             "both_mapped": 127964,
@@ -1361,10 +1362,10 @@
       },
       "regime": "hifi",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2187,
+        "maxrss_gib": 2.2168,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.433
+        "wall_s": 15.268
       }
     },
     "p3_ont_cmrg": {
@@ -1373,9 +1374,9 @@
       "methods": {
         "minimap2_ont": {
           "align": {
-            "maxrss_gib": 14.3735,
+            "maxrss_gib": 14.2861,
             "rc": 0,
-            "wall_s": 107.583
+            "wall_s": 106.239
           },
           "bam_stats": {
             "mapped_primary": 46839,
@@ -1427,38 +1428,38 @@
         },
         "stadia_v010": {
           "align_fasta": {
-            "maxrss_gib": 5.0014,
+            "maxrss_gib": 4.9739,
             "rc": 0,
-            "wall_s": 101.61
+            "wall_s": 95.298
           },
           "align_sti": {
-            "maxrss_gib": 4.3974,
+            "maxrss_gib": 4.361,
             "rc": 0,
-            "wall_s": 87.477
+            "wall_s": 78.165
           },
           "bam_stats": {
             "mapped_primary": 46761,
             "mapped_rate": 0.99827,
             "mapq0_rate": 0.00229,
-            "mapq20_rate": 0.99675,
+            "mapq20_rate": 0.99671,
             "mapq60_rate": 0.99358,
             "on_target_rate": null,
             "secondary": 0,
-            "supplementary": 4245,
+            "supplementary": 4122,
             "total_primary": 46842,
             "unmapped": 81
           },
           "downstream": {
-            "indel_f1": 0.861484,
-            "indel_fn": 614,
-            "indel_fp": 359,
-            "indel_prec": 0.8958209999999999,
-            "indel_recall": 0.829681,
-            "snp_f1": 0.992142,
-            "snp_fn": 142,
-            "snp_fp": 134,
-            "snp_prec": 0.9923709999999999,
-            "snp_recall": 0.9919129999999999
+            "indel_f1": 0.86118,
+            "indel_fn": 621,
+            "indel_fp": 352,
+            "indel_prec": 0.897436,
+            "indel_recall": 0.8277389999999999,
+            "snp_f1": 0.9921700000000001,
+            "snp_fn": 143,
+            "snp_fp": 132,
+            "snp_prec": 0.992484,
+            "snp_recall": 0.991856
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
@@ -1469,22 +1470,22 @@
             "orig_mapq20_discrepant_or_lost": 202,
             "orig_records": 46842,
             "same_chr_strand_rate": 0.99504,
-            "within_500bp_rate": 0.97355,
-            "within_50bp_rate": 0.96127
+            "within_500bp_rate": 0.97338,
+            "within_50bp_rate": 0.96125
           }
         },
         "winnowmap_ont": {
           "align": {
-            "maxrss_gib": 15.6864,
+            "maxrss_gib": 16.0566,
             "rc": 0,
-            "wall_s": 166.181
+            "wall_s": 141.927
           },
           "bam_stats": {
             "mapped_primary": 46750,
             "mapped_rate": 0.99804,
             "mapq0_rate": 0.00237,
             "mapq20_rate": 0.98845,
-            "mapq60_rate": 0.98009,
+            "mapq60_rate": 0.98013,
             "on_target_rate": null,
             "secondary": 5555,
             "supplementary": 5999,
@@ -1504,9 +1505,9 @@
             "snp_recall": 0.993223
           },
           "index": {
-            "maxrss_gib": 3.1632,
+            "maxrss_gib": 3.1627,
             "rc": 0,
-            "wall_s": 125.392
+            "wall_s": 129.193
           },
           "vs_orig_bam": {
             "both_mapped": 46750,
@@ -1521,10 +1522,10 @@
       },
       "regime": "ont",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2156,
+        "maxrss_gib": 2.2151,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.531
+        "wall_s": 16.21
       }
     },
     "p4_ont_chr20": {
@@ -1533,9 +1534,9 @@
       "methods": {
         "minimap2_ont": {
           "align": {
-            "maxrss_gib": 16.5964,
+            "maxrss_gib": 17.6337,
             "rc": 0,
-            "wall_s": 603.901
+            "wall_s": 560.13
           },
           "bam_stats": {
             "mapped_primary": 117057,
@@ -1587,33 +1588,33 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.0793,
+            "maxrss_gib": 4.0694,
             "rc": 0,
-            "wall_s": 218.888
+            "wall_s": 164.666
           },
           "bam_stats": {
             "mapped_primary": 115748,
             "mapped_rate": 0.98845,
-            "mapq0_rate": 0.00197,
-            "mapq20_rate": 0.99625,
-            "mapq60_rate": 0.99141,
-            "on_target_rate": 0.97195,
+            "mapq0_rate": 0.002,
+            "mapq20_rate": 0.99614,
+            "mapq60_rate": 0.99107,
+            "on_target_rate": 0.9719,
             "secondary": 0,
-            "supplementary": 34034,
+            "supplementary": 27657,
             "total_primary": 117100,
             "unmapped": 1352
           },
           "downstream": {
-            "indel_f1": 0.8913409999999999,
-            "indel_fn": 1575,
-            "indel_fp": 743,
-            "indel_prec": 0.9287629999999999,
-            "indel_recall": 0.8568180000000001,
-            "snp_f1": 0.9982620000000001,
-            "snp_fn": 184,
-            "snp_fp": 65,
-            "snp_prec": 0.999092,
-            "snp_recall": 0.997432
+            "indel_f1": 0.892287,
+            "indel_fn": 1556,
+            "indel_fp": 744,
+            "indel_prec": 0.92879,
+            "indel_recall": 0.8585450000000001,
+            "snp_f1": 0.9982690000000001,
+            "snp_fn": 182,
+            "snp_fp": 66,
+            "snp_prec": 0.999078,
+            "snp_recall": 0.99746
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
@@ -1622,23 +1623,23 @@
             "newly_unmapped": 1352,
             "orig_mapq20_discrepant_or_lost": 737,
             "orig_records": 117100,
-            "same_chr_strand_rate": 0.96863,
-            "within_500bp_rate": 0.9208,
-            "within_50bp_rate": 0.9114
+            "same_chr_strand_rate": 0.96857,
+            "within_500bp_rate": 0.92,
+            "within_50bp_rate": 0.91069
           }
         },
         "winnowmap_ont": {
           "align": {
-            "maxrss_gib": 19.7201,
+            "maxrss_gib": 20.7069,
             "rc": 0,
-            "wall_s": 676.977
+            "wall_s": 682.556
           },
           "bam_stats": {
             "mapped_primary": 115696,
             "mapped_rate": 0.98801,
             "mapq0_rate": 0.00387,
             "mapq20_rate": 0.9454,
-            "mapq60_rate": 0.91996,
+            "mapq60_rate": 0.91995,
             "on_target_rate": 0.96846,
             "secondary": 37036,
             "supplementary": 18108,
@@ -1646,11 +1647,11 @@
             "unmapped": 1404
           },
           "downstream": {
-            "indel_f1": 0.893307,
-            "indel_fn": 1556,
+            "indel_f1": 0.8934139999999999,
+            "indel_fn": 1554,
             "indel_fp": 720,
-            "indel_prec": 0.931001,
-            "indel_recall": 0.8585450000000001,
+            "indel_prec": 0.9310209999999999,
+            "indel_recall": 0.858727,
             "snp_f1": 0.999324,
             "snp_fn": 49,
             "snp_fp": 48,
@@ -1658,9 +1659,9 @@
             "snp_recall": 0.999316
           },
           "index": {
-            "maxrss_gib": 3.1634,
+            "maxrss_gib": 3.1626,
             "rc": 0,
-            "wall_s": 121.261
+            "wall_s": 123.72
           },
           "vs_orig_bam": {
             "both_mapped": 115696,
@@ -1675,10 +1676,10 @@
       },
       "regime": "ont",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2013,
+        "maxrss_gib": 2.2156,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.823
+        "wall_s": 15.455
       }
     },
     "p5_ont_chr21_sv": {
@@ -1687,9 +1688,9 @@
       "methods": {
         "minimap2_ont": {
           "align": {
-            "maxrss_gib": 17.3657,
+            "maxrss_gib": 17.3924,
             "rc": 0,
-            "wall_s": 411.782
+            "wall_s": 390.12
           },
           "bam_stats": {
             "mapped_primary": 129647,
@@ -1733,47 +1734,47 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 5.7174,
+            "maxrss_gib": 4.6945,
             "rc": 0,
-            "wall_s": 299.378
+            "wall_s": 226.698
           },
           "bam_stats": {
             "mapped_primary": 128947,
             "mapped_rate": 0.99451,
-            "mapq0_rate": 0.03033,
-            "mapq20_rate": 0.95717,
-            "mapq60_rate": 0.94416,
-            "on_target_rate": 0.91358,
+            "mapq0_rate": 0.03035,
+            "mapq20_rate": 0.95704,
+            "mapq60_rate": 0.9439,
+            "on_target_rate": 0.91346,
             "secondary": 0,
-            "supplementary": 50698,
+            "supplementary": 47239,
             "total_primary": 129659,
             "unmapped": 712
           },
           "downstream": {
-            "sv_f1": 0.9401709401709402,
-            "sv_fn": 35,
-            "sv_fp": 35,
-            "sv_gt_conc": 0.9654545454545455,
-            "sv_prec": 0.9401709401709402,
-            "sv_recall": 0.9401709401709402
+            "sv_f1": 0.9418803418803419,
+            "sv_fn": 34,
+            "sv_fp": 34,
+            "sv_gt_conc": 0.9655172413793104,
+            "sv_prec": 0.9418803418803419,
+            "sv_recall": 0.9418803418803419
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "vs_orig_bam": {
             "both_mapped": 128947,
             "newly_unmapped": 712,
-            "orig_mapq20_discrepant_or_lost": 3413,
+            "orig_mapq20_discrepant_or_lost": 3416,
             "orig_records": 129659,
-            "same_chr_strand_rate": 0.90913,
-            "within_500bp_rate": 0.87492,
-            "within_50bp_rate": 0.86214
+            "same_chr_strand_rate": 0.90902,
+            "within_500bp_rate": 0.87472,
+            "within_50bp_rate": 0.86197
           }
         },
         "winnowmap_ont": {
           "align": {
-            "maxrss_gib": 19.7068,
+            "maxrss_gib": 19.1009,
             "rc": 0,
-            "wall_s": 492.737
+            "wall_s": 483.526
           },
           "bam_stats": {
             "mapped_primary": 129398,
@@ -1796,9 +1797,9 @@
             "sv_recall": 0.9230769230769231
           },
           "index": {
-            "maxrss_gib": 3.1625,
+            "maxrss_gib": 3.1629,
             "rc": 0,
-            "wall_s": 120.717
+            "wall_s": 179.97
           },
           "vs_orig_bam": {
             "both_mapped": 129398,
@@ -1813,10 +1814,10 @@
       },
       "regime": "ont",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2088,
+        "maxrss_gib": 2.2156,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.498
+        "wall_s": 15.739
       }
     },
     "p6_ill_cmrg": {
@@ -1825,9 +1826,9 @@
       "methods": {
         "bwa": {
           "align": {
-            "maxrss_gib": 6.5954,
+            "maxrss_gib": 6.5919,
             "rc": 0,
-            "wall_s": 78.708
+            "wall_s": 78.507
           },
           "bam_stats": {
             "mapped_primary": 3941473,
@@ -1854,9 +1855,9 @@
             "snp_recall": 0.960248
           },
           "index": {
-            "maxrss_gib": 4.339,
+            "maxrss_gib": 4.338,
             "rc": 0,
-            "wall_s": 3169.411
+            "wall_s": 3281.587
           },
           "vs_orig_bam": {
             "both_mapped": 3941219,
@@ -1878,9 +1879,9 @@
         },
         "minimap2_sr": {
           "align": {
-            "maxrss_gib": 12.3933,
+            "maxrss_gib": 12.4032,
             "rc": 0,
-            "wall_s": 65.608
+            "wall_s": 61.465
           },
           "bam_stats": {
             "mapped_primary": 3916398,
@@ -1932,57 +1933,57 @@
         },
         "stadia_v010": {
           "align_fasta": {
-            "maxrss_gib": 4.3593,
+            "maxrss_gib": 4.3631,
             "rc": 0,
-            "wall_s": 87.281
+            "wall_s": 78.877
           },
           "align_sti": {
-            "maxrss_gib": 4.2565,
+            "maxrss_gib": 4.2535,
             "rc": 0,
-            "wall_s": 66.096
+            "wall_s": 64.051
           },
           "bam_stats": {
-            "mapped_primary": 3896540,
-            "mapped_rate": 0.98643,
-            "mapq0_rate": 0.0246,
-            "mapq20_rate": 0.96969,
-            "mapq60_rate": 0.94049,
+            "mapped_primary": 3896236,
+            "mapped_rate": 0.98635,
+            "mapq0_rate": 0.02475,
+            "mapq20_rate": 0.96955,
+            "mapq60_rate": 0.9404,
             "on_target_rate": null,
             "secondary": 0,
             "supplementary": 236,
             "total_primary": 3950144,
-            "unmapped": 53604
+            "unmapped": 53908
           },
           "downstream": {
-            "indel_f1": 0.9501059999999999,
-            "indel_fn": 217,
-            "indel_fp": 144,
-            "indel_prec": 0.960634,
-            "indel_recall": 0.9398059999999999,
-            "snp_f1": 0.9689709999999999,
-            "snp_fn": 734,
-            "snp_fp": 344,
-            "snp_prec": 0.9799899999999999,
-            "snp_recall": 0.958198
+            "indel_f1": 0.950578,
+            "indel_fn": 219,
+            "indel_fp": 138,
+            "indel_prec": 0.962181,
+            "indel_recall": 0.9392510000000001,
+            "snp_f1": 0.969095,
+            "snp_fn": 743,
+            "snp_fp": 330,
+            "snp_prec": 0.9807790000000001,
+            "snp_recall": 0.957686
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "sti_vs_fasta_bam_byte_exact": true,
           "vs_orig_bam": {
-            "both_mapped": 3895460,
-            "newly_unmapped": 119154,
-            "orig_mapq20_discrepant_or_lost": 97025,
+            "both_mapped": 3895160,
+            "newly_unmapped": 119454,
+            "orig_mapq20_discrepant_or_lost": 97244,
             "orig_records": 4023520,
             "same_chr_strand_rate": 0.98648,
-            "within_500bp_rate": 0.97865,
-            "within_50bp_rate": 0.97341
+            "within_500bp_rate": 0.97869,
+            "within_50bp_rate": 0.97332
           }
         },
         "strobealign": {
           "align": {
-            "maxrss_gib": 12.3509,
+            "maxrss_gib": 12.3483,
             "rc": 0,
-            "wall_s": 31.564
+            "wall_s": 32.292
           },
           "bam_stats": {
             "mapped_primary": 3947028,
@@ -2021,10 +2022,10 @@
       },
       "regime": "illumina_pe",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2096,
+        "maxrss_gib": 2.2169,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.662
+        "wall_s": 16.612
       }
     },
     "p7_ill_chr20": {
@@ -2033,9 +2034,9 @@
       "methods": {
         "bwa": {
           "align": {
-            "maxrss_gib": 7.97,
+            "maxrss_gib": 7.9854,
             "rc": 0,
-            "wall_s": 569.939
+            "wall_s": 585.075
           },
           "bam_stats": {
             "mapped_primary": 18661892,
@@ -2062,9 +2063,9 @@
             "snp_recall": 0.99566
           },
           "index": {
-            "maxrss_gib": 4.3439,
+            "maxrss_gib": 4.3445,
             "rc": 0,
-            "wall_s": 3162.091
+            "wall_s": 3287.898
           },
           "vs_orig_bam": {
             "both_mapped": 18660748,
@@ -2078,9 +2079,9 @@
         },
         "minimap2_sr": {
           "align": {
-            "maxrss_gib": 12.7615,
+            "maxrss_gib": 12.7873,
             "rc": 0,
-            "wall_s": 175.448
+            "wall_s": 223.29
           },
           "bam_stats": {
             "mapped_primary": 18572796,
@@ -2132,51 +2133,51 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.2697,
+            "maxrss_gib": 4.266,
             "rc": 0,
-            "wall_s": 310.461
+            "wall_s": 311.831
           },
           "bam_stats": {
-            "mapped_primary": 18051051,
-            "mapped_rate": 0.96559,
-            "mapq0_rate": 0.01187,
-            "mapq20_rate": 0.985,
-            "mapq60_rate": 0.96875,
-            "on_target_rate": 0.98009,
+            "mapped_primary": 18049402,
+            "mapped_rate": 0.96551,
+            "mapq0_rate": 0.01191,
+            "mapq20_rate": 0.98496,
+            "mapq60_rate": 0.96869,
+            "on_target_rate": 0.98014,
             "secondary": 0,
-            "supplementary": 893,
+            "supplementary": 900,
             "total_primary": 18694236,
-            "unmapped": 643185
+            "unmapped": 644834
           },
           "downstream": {
-            "indel_f1": 0.9932629999999999,
-            "indel_fn": 96,
-            "indel_fp": 54,
-            "indel_prec": 0.9952610000000001,
-            "indel_recall": 0.991273,
-            "snp_f1": 0.99671,
-            "snp_fn": 345,
-            "snp_fp": 126,
-            "snp_prec": 0.998239,
-            "snp_recall": 0.995186
+            "indel_f1": 0.9934870000000001,
+            "indel_fn": 93,
+            "indel_fp": 52,
+            "indel_prec": 0.9954370000000001,
+            "indel_recall": 0.9915450000000001,
+            "snp_f1": 0.996654,
+            "snp_fn": 349,
+            "snp_fp": 130,
+            "snp_prec": 0.998183,
+            "snp_recall": 0.99513
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "vs_orig_bam": {
-            "both_mapped": 18046528,
-            "newly_unmapped": 941902,
-            "orig_mapq20_discrepant_or_lost": 383254,
+            "both_mapped": 18044903,
+            "newly_unmapped": 943527,
+            "orig_mapq20_discrepant_or_lost": 383722,
             "orig_records": 19021824,
-            "same_chr_strand_rate": 0.97818,
-            "within_500bp_rate": 0.96222,
-            "within_50bp_rate": 0.96025
+            "same_chr_strand_rate": 0.97824,
+            "within_500bp_rate": 0.9623,
+            "within_50bp_rate": 0.96033
           }
         },
         "strobealign": {
           "align": {
-            "maxrss_gib": 13.299,
+            "maxrss_gib": 13.1665,
             "rc": 0,
-            "wall_s": 93.526
+            "wall_s": 92.785
           },
           "bam_stats": {
             "mapped_primary": 18683673,
@@ -2215,10 +2216,10 @@
       },
       "regime": "illumina_pe",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2109,
+        "maxrss_gib": 2.2133,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.31
+        "wall_s": 15.437
       }
     },
     "p8_asm_chr20": {
@@ -2227,9 +2228,9 @@
       "methods": {
         "minimap2_asm5_mat": {
           "align": {
-            "maxrss_gib": 13.0867,
+            "maxrss_gib": 13.3818,
             "rc": 0,
-            "wall_s": 100.74
+            "wall_s": 103.646
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2249,9 +2250,9 @@
         },
         "minimap2_asm5_pat": {
           "align": {
-            "maxrss_gib": 13.1425,
+            "maxrss_gib": 13.1217,
             "rc": 0,
-            "wall_s": 110.103
+            "wall_s": 111.796
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2271,9 +2272,9 @@
         },
         "stadia_mat": {
           "align": {
-            "maxrss_gib": 7.5946,
+            "maxrss_gib": 7.1585,
             "rc": 0,
-            "wall_s": 171.827
+            "wall_s": 160.281
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2283,19 +2284,19 @@
             "mapq60_rate": 1.0,
             "on_target_rate": 1.0,
             "secondary": 0,
-            "supplementary": 865,
+            "supplementary": 370,
             "total_primary": 1,
             "unmapped": 0
           },
-          "chr20_liftover_bp": 62509207,
+          "chr20_liftover_bp": 61764030,
           "quickcheck_rc": 0,
-          "reciprocal_bp": 62017982
+          "reciprocal_bp": 61684732
         },
         "stadia_pat": {
           "align": {
-            "maxrss_gib": 7.2297,
+            "maxrss_gib": 7.2435,
             "rc": 0,
-            "wall_s": 170.089
+            "wall_s": 165.173
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2305,21 +2306,21 @@
             "mapq60_rate": 1.0,
             "on_target_rate": 1.0,
             "secondary": 0,
-            "supplementary": 737,
+            "supplementary": 373,
             "total_primary": 1,
             "unmapped": 0
           },
-          "chr20_liftover_bp": 62760747,
+          "chr20_liftover_bp": 61789159,
           "quickcheck_rc": 0,
-          "reciprocal_bp": 62281862
+          "reciprocal_bp": 61687349
         }
       },
       "regime": "asm",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2131,
+        "maxrss_gib": 2.2087,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.059
+        "wall_s": 16.307
       }
     }
   },
@@ -2328,84 +2329,84 @@
     "determinism_1t_16t_60t_3gb": {
       "bai_bit_exact_all": true,
       "bai_sha256": {
-        "1": "89a30dcf709d04932d7b9a3bfec9028d7b39239ecfb4e77b5cf674c0b2116980",
-        "16": "89a30dcf709d04932d7b9a3bfec9028d7b39239ecfb4e77b5cf674c0b2116980",
-        "60": "89a30dcf709d04932d7b9a3bfec9028d7b39239ecfb4e77b5cf674c0b2116980"
+        "1": "200e34fe3134e9a01197c537f1210954bda9a9ef309cdf119a89f855bc70fe47",
+        "16": "200e34fe3134e9a01197c537f1210954bda9a9ef309cdf119a89f855bc70fe47",
+        "60": "200e34fe3134e9a01197c537f1210954bda9a9ef309cdf119a89f855bc70fe47"
       },
       "bam_bit_exact_all": true,
       "bam_sha256": {
-        "1": "c060fd6562583edf50f5f7f1bb1b3674046f6647b687be0340e7c633e05efbc5",
-        "16": "c060fd6562583edf50f5f7f1bb1b3674046f6647b687be0340e7c633e05efbc5",
-        "60": "c060fd6562583edf50f5f7f1bb1b3674046f6647b687be0340e7c633e05efbc5"
+        "1": "ae6ac5161dd98d9780c36f71cd77a3222c68197f6ecc15f8f409866a006018d3",
+        "16": "ae6ac5161dd98d9780c36f71cd77a3222c68197f6ecc15f8f409866a006018d3",
+        "60": "ae6ac5161dd98d9780c36f71cd77a3222c68197f6ecc15f8f409866a006018d3"
       }
     },
     "hifi_chr20_16_eq_60_bam_exact": true,
     "hifi_chr20_16t": {
-      "cpu_s": 1126.45,
-      "eff_cores": 8.43,
-      "maxrss_gib": 3.9825,
+      "cpu_s": 1085.77,
+      "eff_cores": 8.63,
+      "maxrss_gib": 3.9718,
       "rc": 0,
-      "wall_s": 133.672
+      "wall_s": 125.743
     },
     "hifi_chr20_60t": {
-      "cpu_s": 1679.42,
-      "eff_cores": 17.53,
-      "maxrss_gib": 4.115,
+      "cpu_s": 1631.1,
+      "eff_cores": 18.3,
+      "maxrss_gib": 4.0546,
       "rc": 0,
-      "wall_s": 95.779
+      "wall_s": 89.111
     },
     "hifi_cmrg_16_eq_60_bam_exact": true,
     "hifi_cmrg_16t": {
-      "cpu_s": 313.5,
-      "eff_cores": 12.0,
-      "maxrss_gib": 4.0532,
+      "cpu_s": 312.3,
+      "eff_cores": 12.05,
+      "maxrss_gib": 4.0449,
       "rc": 0,
-      "wall_s": 26.125
+      "wall_s": 25.91
     },
     "hifi_cmrg_60t": {
-      "cpu_s": 470.88,
-      "eff_cores": 31.02,
-      "maxrss_gib": 4.2786,
+      "cpu_s": 467.77,
+      "eff_cores": 31.15,
+      "maxrss_gib": 4.2779,
       "rc": 0,
-      "wall_s": 15.179
+      "wall_s": 15.016
     },
     "ill_cmrg_16_eq_60_bam_exact": true,
     "ill_cmrg_16t": {
-      "cpu_s": 680.12,
-      "eff_cores": 10.0,
-      "maxrss_gib": 4.2608,
+      "cpu_s": 579.33,
+      "eff_cores": 9.42,
+      "maxrss_gib": 4.2584,
       "rc": 0,
-      "wall_s": 68.012
+      "wall_s": 61.478
     },
     "ill_cmrg_60t": {
-      "cpu_s": 1016.52,
-      "eff_cores": 22.63,
-      "maxrss_gib": 4.2724,
+      "cpu_s": 859.72,
+      "eff_cores": 20.6,
+      "maxrss_gib": 4.2779,
       "rc": 0,
-      "wall_s": 44.913
+      "wall_s": 41.738
     },
     "index_60c": {
-      "cpu_s": 151.11,
-      "eff_cores": 15.3,
-      "maxrss_gib": 2.3791,
+      "cpu_s": 148.18,
+      "eff_cores": 15.33,
+      "maxrss_gib": 2.3775,
       "rc": 0,
-      "wall_s": 9.878
+      "wall_s": 9.663
     },
     "machine": "60 vCPU / 120 GiB cgroup cap_memory=True",
     "ont_chr20_16_eq_60_bam_exact": true,
     "ont_chr20_16t": {
-      "cpu_s": 1518.4,
-      "eff_cores": 7.52,
-      "maxrss_gib": 4.0849,
+      "cpu_s": 1293.04,
+      "eff_cores": 8.1,
+      "maxrss_gib": 4.0751,
       "rc": 0,
-      "wall_s": 201.982
+      "wall_s": 159.595
     },
     "ont_chr20_60t": {
-      "cpu_s": 2213.96,
-      "eff_cores": 14.59,
-      "maxrss_gib": 4.8615,
+      "cpu_s": 1913.6,
+      "eff_cores": 16.4,
+      "maxrss_gib": 4.4975,
       "rc": 0,
-      "wall_s": 151.741
+      "wall_s": 116.666
     },
     "picard_hifi_cmrg_3gb": {
       "rc": 0,
@@ -2417,10 +2418,10 @@
     }
   },
   "stadia_3gb_index_summary": {
-    "index_16t_maxrss_gib": 2.2104,
-    "index_16t_wall_s": 16.182,
-    "index_60t_maxrss_gib": 2.3791,
-    "index_60t_wall_s": 9.878,
+    "index_16t_maxrss_gib": 2.2096,
+    "index_16t_wall_s": 16.038,
+    "index_60t_maxrss_gib": 2.3775,
+    "index_60t_wall_s": 9.663,
     "sti_file_gib": 2.1018,
     "sti_vs_fasta_bam_byte_exact": true
   },
