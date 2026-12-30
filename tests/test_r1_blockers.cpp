@@ -65,9 +65,11 @@ static void test_wfa_twin_2400_and_mm3() {
             // Compute exact dual penalty P_true upper bound: gap <= 18 & 0-2 snps
             std::vector<uint32_t> wfa_cig, dp_cig;
             uint32_t dp_us = 0, dp_ue = 0;
-            int32_t dp_sc = dp_2piece_banded_scalar(u.data(), static_cast<uint32_t>(u.size()),
-                                                    v.data(), static_cast<uint32_t>(v.size()),
-                                                    false, false, 64, dp_us, dp_ue, dp_cig);
+            dp_2piece_banded_scalar(u.data(), static_cast<uint32_t>(u.size()),
+                                    v.data(), static_cast<uint32_t>(v.size()),
+                                    false, false, 64, dp_us, dp_ue, dp_cig);
+            int64_t dp_sc = score_cigar_04(u.data(), static_cast<uint32_t>(u.size()),
+                                           v.data(), static_cast<uint32_t>(v.size()), dp_us, dp_cig);
             int64_t dp_p = 2LL * (static_cast<int64_t>(u.size()) + static_cast<int64_t>(v.size())) - dp_sc;
             if (dp_p <= 108) {
                 tested++;

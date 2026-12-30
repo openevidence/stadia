@@ -380,7 +380,8 @@ inline bool align_chain_candidate(const StadiaIndex& idx, const uint8_t* q_fwd04
 // Find all chains & aligned candidates for a single read Q
 inline void find_read_candidates(const StadiaIndex& idx, std::string_view seq_ascii,
                                  std::vector<CandAlign>& primary_cands,
-                                 std::vector<CandAlign>& supp_cands) {
+                                 std::vector<CandAlign>& supp_cands,
+                                 int inner_threads = 1) {
     primary_cands.clear();
     supp_cands.clear();
     const uint32_t qlen = static_cast<uint32_t>(seq_ascii.size());
