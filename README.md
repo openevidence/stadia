@@ -41,6 +41,22 @@ stadia.align("GRCh38.sti", "R1.fq.gz", "R2.fq.gz", output="aligned.bam", threads
 3. **Canonical wavefront & SIMD two-piece affine alignment.** Penalty-dual two-piece convex affine wavefront (`O(N + P^2)`) paired with anti-diagonal AVX-512/AVX2 banded DP resolves micro-indels, structural variants, and inversions with exact reverse-complement symmetry at every read length.
 4. **Full downstream BAM compatibility.** Emits `=`/`X` CIGAR, `MD:Z:`, `NM:i:`, `AS:i:`, `XS:i:`, `MC:Z:`, `MQ:i:`, reciprocal `SA:Z:`, `@RG`/`RG:Z:`, SAMv1 `CG:B:I` (>65,535-op CIGARs), and verbatim `uBAM` `MM`/`ML` methylation tags via a bounded-memory multi-pass parallel BGZF BAM + O(1) BAI writer.
 
+## Reproduce
+
+Run `python3 benchmarks/reproduce.py --quick` for a self-contained <60 s check across all four read regimes and all five null classes, or `python3 benchmarks/reproduce.py --all --data-dir ./data` to download public GRCh38 and NIST GIAB datasets and run side-by-side incumbent benchmarks.
+
+## Citation
+
+```bibtex
+@software{stadia2026,
+  title  = {STADIA: Universal Zero-Tuning Genomic DNA Read Aligner},
+  author = {Tarashansky, Alexander and {OpenEvidence}},
+  year   = {2026},
+  url    = {https://github.com/openevidence/stadia},
+  note   = {Corresponding author: OpenEvidence}
+}
+```
+
 ## License
 
 MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence.

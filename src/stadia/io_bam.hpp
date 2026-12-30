@@ -723,7 +723,9 @@ inline void append_sam_record(const StadiaIndex& idx, const OutRecord& r, std::s
 // Format PAF line into text buffer
 inline void append_paf_record(const StadiaIndex& idx, const OutRecord& r, std::string& buf) {
     if (r.cid < 0 || (r.flag & 0x4u)) return;
-    uint32_t qlen = static_cast<uint32_t>(r.seq.size());
+    uint32_t lead_h = (!r.cigar.empty() && cigar_op(r.cigar.front()) == CIG_H) ? cigar_len(r.cigar.front()) : 0u;
+    uint32_t trail_h = (r.cigar.size() > 1 && cigar_op(r.cigar.back()) == CIG_H) ? cigar_len(r.cigar.back()) : 0u;
+    uint32_t qlen = static_cast<uint32_t>(r.seq.size()) + lead_h + trail_h;
     uint8_t strand = (r.flag & 0x10u) ? 1u : 0u;
     uint32_t qbeg = 0, qend = qlen;
     compute_query_cov(r.cigar, qlen, strand, qbeg, qend);

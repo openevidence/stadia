@@ -75,8 +75,9 @@ inline bool cand_better_canonical(const StadiaIndex& idx, const CandAlign& a, co
 // Compute aligned forward-read coverage interval [q_cov_beg, q_cov_end) from CIGAR & strand
 inline void compute_query_cov(const std::vector<uint32_t>& cigar, uint32_t qlen, uint8_t strand,
                               uint32_t& q_beg, uint32_t& q_end) noexcept {
-    uint32_t lead_s = (!cigar.empty() && cigar_op(cigar.front()) == CIG_S) ? cigar_len(cigar.front()) : 0;
-    uint32_t trail_s = (cigar.size() >= 1 && cigar_op(cigar.back()) == CIG_S &&
+    auto is_clip = [](uint32_t op) noexcept { return op == CIG_S || op == CIG_H; };
+    uint32_t lead_s = (!cigar.empty() && is_clip(cigar_op(cigar.front()))) ? cigar_len(cigar.front()) : 0;
+    uint32_t trail_s = (cigar.size() >= 1 && is_clip(cigar_op(cigar.back())) &&
                         !(cigar.size() == 1 && lead_s > 0)) ? cigar_len(cigar.back()) : 0;
     uint32_t o_beg = lead_s;
     uint32_t o_end = (qlen >= trail_s) ? (qlen - trail_s) : qlen;
@@ -775,19 +776,46 @@ inline OutRecord build_sam_record(const StadiaIndex& idx, const ReadRecord& rd,
     rec.as_score = static_cast<int32_t>(std::clamp<int64_t>(ca->score, INT32_MIN, INT32_MAX));
     rec.xs_score = static_cast<int32_t>(std::clamp<int64_t>(sub_sc, INT32_MIN, INT32_MAX));
 
+    uint32_t qlen_full = static_cast<uint32_t>(rd.seq.size());
+    uint32_t lead_clip = 0, trail_clip = 0;
+    if (ca->is_supp && !rec.cigar.empty()) {
+        // SAMv1 standard hard-clipping on 0x800 supplementaries (prevents O(N_supp * |Q|) RAM blowup on 64-Mb assemblies!)
+        if (cigar_op(rec.cigar.front()) == CIG_S) {
+            lead_clip = cigar_len(rec.cigar.front());
+            rec.cigar.front() = make_cigar_op(lead_clip, CIG_H);
+        }
+        if (rec.cigar.size() > 1 && cigar_op(rec.cigar.back()) == CIG_S) {
+            trail_clip = cigar_len(rec.cigar.back());
+            rec.cigar.back() = make_cigar_op(trail_clip, CIG_H);
+        }
+    }
+    uint32_t sub_beg = std::min(lead_clip, qlen_full);
+    uint32_t sub_end = (qlen_full >= trail_clip) ? std::max(sub_beg, qlen_full - trail_clip) : sub_beg;
+    uint32_t sub_len = sub_end - sub_beg;
+
     if (ca->strand == 0) {
-        rec.seq = rd.seq;
-        rec.qual = rd.qual.empty() ? std::string(rd.seq.size(), 'I') : rd.qual;
+        rec.seq.assign(rd.seq.data() + sub_beg, sub_len);
+        if (rd.qual.empty()) rec.qual.assign(sub_len, 'I');
+        else rec.qual.assign(rd.qual.data() + sub_beg, sub_len);
     } else {
-        rec.seq = revcomp_ascii(rd.seq);
+        // Oriented RC slice [sub_beg, sub_end) corresponds to forward read [qlen_full - sub_end, qlen_full - sub_beg) reversed+complemented!
+        uint32_t f_beg = qlen_full - sub_end;
+        rec.seq.resize(sub_len);
+        for (uint32_t i = 0; i < sub_len; ++i) {
+            uint8_t b = BASE_LUT[static_cast<uint8_t>(rd.seq[f_beg + sub_len - 1u - i])];
+            rec.seq[i] = (b < 4) ? BASE_CHAR[3u - b] : 'N';
+        }
         if (rd.qual.empty()) {
-            rec.qual.assign(rd.seq.size(), 'I');
+            rec.qual.assign(sub_len, 'I');
         } else {
-            rec.qual.assign(rd.qual.rbegin(), rd.qual.rend());
+            rec.qual.resize(sub_len);
+            for (uint32_t i = 0; i < sub_len; ++i) {
+                rec.qual[i] = rd.qual[f_beg + sub_len - 1u - i];
+            }
         }
     }
     rec.md_tag = compute_md_and_eqx(idx, ca->cid, ca->r_start, ca->r_end, rec.cigar, rec.seq);
-    rec.raw_bam_aux = rd.raw_bam_aux;
+    if (!ca->is_supp) rec.raw_bam_aux = rd.raw_bam_aux;
     return rec;
 }
 
