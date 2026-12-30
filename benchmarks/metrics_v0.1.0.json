@@ -1,6 +1,6 @@
 {
-  "base_sha": "99ce205b19d7b1bb829840ede706006ff32ac1c9",
-  "code_sha": "fb2d352ac263a01e41506cc608af5ad7f1a4bc06",
+  "base_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+  "code_sha": "97aa0d3023ddeba395f9df7ed7839a4e3f0a1cff",
   "hardware_16vcpu": {
     "aa_noise_floor": {
       "maxrss_gib": {
@@ -147,377 +147,468 @@
     },
     "cpu_model": "AMD EPYC 9B14",
     "env_fingerprint_sha256": "2b35c9d2021d4331633fa56ec0941f3535e83622ecb797c4cf0b22a27a97b58c",
-    "machine": "16 vCPU / 64 GiB cgroup cap_memory=True, fresh subprocess per aligner run",
+    "machine": "16 vCPU / 64 GiB cap_memory=True (fresh subprocess per run)",
     "runner": "google_spot_cpu_batch"
   },
-  "head_sha": "fb2d352ac263a01e41506cc608af5ad7f1a4bc06",
+  "head_sha": "97aa0d3023ddeba395f9df7ed7839a4e3f0a1cff",
   "method": "stadia",
   "metrics": [
     {
-      "base": 0,
-      "head": 0,
+      "base": 0.9922719999999999,
+      "head": 0.9922719999999999,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9913860000000001,
+      "name": "p0_hifi_cmrg_snp_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.9757,
+      "head": 0.9757,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9773120000000001,
+      "name": "p0_hifi_cmrg_indel_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 27.566,
+      "head": 27.566,
       "higher_is_better": false,
-      "name": "null_class1_tier1_false_calls",
-      "null_class": "depth",
-      "spread": 0.0
+      "incumbent_ref": 68.114,
+      "name": "p0_hifi_cmrg_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.0465,
+      "head": 4.0465,
+      "higher_is_better": false,
+      "incumbent_ref": 17.8911,
+      "name": "p0_hifi_cmrg_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.998612,
+      "head": 0.998612,
+      "higher_is_better": true,
+      "incumbent_ref": 0.999031,
+      "name": "p1_hifi_chr20_snp_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.9914950000000001,
+      "head": 0.9914950000000001,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9907950000000001,
+      "name": "p1_hifi_chr20_indel_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 139.21,
+      "head": 139.21,
+      "higher_is_better": false,
+      "incumbent_ref": 169.88,
+      "name": "p1_hifi_chr20_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 3.9617,
+      "head": 3.9617,
+      "higher_is_better": false,
+      "incumbent_ref": 20.1685,
+      "name": "p1_hifi_chr20_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.9306409130816506,
+      "head": 0.9306409130816506,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9396325459317586,
+      "name": "p2_hifi_chr21_sv_sv_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.9792452830188679,
+      "head": 0.9792452830188679,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9776536312849162,
+      "name": "p2_hifi_chr21_sv_sv_gt_conc",
+      "unit": "f1"
+    },
+    {
+      "base": 126.928,
+      "head": 126.928,
+      "higher_is_better": false,
+      "incumbent_ref": 155.682,
+      "name": "p2_hifi_chr21_sv_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.1205,
+      "head": 4.1205,
+      "higher_is_better": false,
+      "incumbent_ref": 15.3358,
+      "name": "p2_hifi_chr21_sv_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.9921409999999999,
+      "head": 0.9921409999999999,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9939790000000001,
+      "name": "p3_ont_cmrg_snp_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.862675,
+      "head": 0.862675,
+      "higher_is_better": true,
+      "incumbent_ref": 0.865476,
+      "name": "p3_ont_cmrg_indel_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 77.363,
+      "head": 77.363,
+      "higher_is_better": false,
+      "incumbent_ref": 105.919,
+      "name": "p3_ont_cmrg_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.2184,
+      "head": 4.2184,
+      "higher_is_better": false,
+      "incumbent_ref": 14.3484,
+      "name": "p3_ont_cmrg_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.998276,
+      "head": 0.998276,
+      "higher_is_better": true,
+      "incumbent_ref": 0.999289,
+      "name": "p4_ont_chr20_snp_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.8918020000000001,
+      "head": 0.8918020000000001,
+      "higher_is_better": true,
+      "incumbent_ref": 0.8926379999999999,
+      "name": "p4_ont_chr20_indel_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 169.771,
+      "head": 169.771,
+      "higher_is_better": false,
+      "incumbent_ref": 603.935,
+      "name": "p4_ont_chr20_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.0382,
+      "head": 4.0382,
+      "higher_is_better": false,
+      "incumbent_ref": 17.2752,
+      "name": "p4_ont_chr20_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.9418803418803419,
+      "head": 0.9418803418803419,
+      "higher_is_better": true,
+      "incumbent_ref": 0.945829750644884,
+      "name": "p5_ont_chr21_sv_sv_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.9655172413793104,
+      "head": 0.9655172413793104,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9636363636363636,
+      "name": "p5_ont_chr21_sv_sv_gt_conc",
+      "unit": "f1"
+    },
+    {
+      "base": 224.638,
+      "head": 224.638,
+      "higher_is_better": false,
+      "incumbent_ref": 387.02,
+      "name": "p5_ont_chr21_sv_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.5966,
+      "head": 4.5966,
+      "higher_is_better": false,
+      "incumbent_ref": 17.1031,
+      "name": "p5_ont_chr21_sv_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.9686469999999999,
+      "head": 0.9686469999999999,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9703120000000001,
+      "name": "p6_ill_cmrg_snp_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.9499219999999999,
+      "head": 0.9499219999999999,
+      "higher_is_better": true,
+      "incumbent_ref": 0.9543370000000001,
+      "name": "p6_ill_cmrg_indel_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 72.429,
+      "head": 72.429,
+      "higher_is_better": false,
+      "incumbent_ref": 62.858,
+      "name": "p6_ill_cmrg_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.2566,
+      "head": 4.2566,
+      "higher_is_better": false,
+      "incumbent_ref": 12.4518,
+      "name": "p6_ill_cmrg_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.9966959999999999,
+      "head": 0.9966959999999999,
+      "higher_is_better": true,
+      "incumbent_ref": 0.996994,
+      "name": "p7_ill_chr20_snp_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 0.9935350000000001,
+      "head": 0.9935350000000001,
+      "higher_is_better": true,
+      "incumbent_ref": 0.995093,
+      "name": "p7_ill_chr20_indel_f1",
+      "unit": "f1"
+    },
+    {
+      "base": 324.91,
+      "head": 324.91,
+      "higher_is_better": false,
+      "incumbent_ref": 169.292,
+      "name": "p7_ill_chr20_wall_s",
+      "unit": "seconds"
+    },
+    {
+      "base": 4.2657,
+      "head": 4.2657,
+      "higher_is_better": false,
+      "incumbent_ref": 12.763,
+      "name": "p7_ill_chr20_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 4.1863,
+      "head": 4.1863,
+      "higher_is_better": false,
+      "incumbent_ref": 13.0809,
+      "name": "p8_asm_chr20_mat_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 61806600,
+      "head": 61806600,
+      "higher_is_better": true,
+      "incumbent_ref": 66309483,
+      "name": "p8_asm_chr20_mat_reciprocal_bp",
+      "unit": "bp"
+    },
+    {
+      "base": 4.0707,
+      "head": 4.0707,
+      "higher_is_better": false,
+      "incumbent_ref": 13.1479,
+      "name": "p8_asm_chr20_pat_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 61792448,
+      "head": 61792448,
+      "higher_is_better": true,
+      "incumbent_ref": 66386546,
+      "name": "p8_asm_chr20_pat_reciprocal_bp",
+      "unit": "bp"
+    },
+    {
+      "base": 0.97728,
+      "head": 0.97728,
+      "higher_is_better": true,
+      "incumbent_ref": 0.98412,
+      "name": "p10_colo829_normal_within_50bp",
+      "unit": "rate"
+    },
+    {
+      "base": 4.2646,
+      "head": 4.2646,
+      "higher_is_better": false,
+      "incumbent_ref": 12.5541,
+      "name": "p10_colo829_normal_peak_ram_gib",
+      "unit": "GiB"
+    },
+    {
+      "base": 0.97785,
+      "head": 0.97785,
+      "higher_is_better": true,
+      "incumbent_ref": 0.98479,
+      "name": "p10_colo829_tumor_within_50bp",
+      "unit": "rate"
+    },
+    {
+      "base": 4.2676,
+      "head": 4.2676,
+      "higher_is_better": false,
+      "incumbent_ref": 12.6745,
+      "name": "p10_colo829_tumor_peak_ram_gib",
+      "unit": "GiB"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
-      "name": "null_class1_grch38_3gb_false_calls",
+      "name": "null_class1_tier1_false_mapq20",
       "null_class": "depth",
-      "spread": 0.0
+      "unit": "count"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
-      "name": "null_class2_shuffle_and_symmetry_diffs",
+      "name": "null_class1_grch38_3gb_false_mapq20",
+      "null_class": "depth",
+      "unit": "count"
+    },
+    {
+      "base": 0,
+      "head": 0,
+      "higher_is_better": false,
+      "name": "null_class2_symmetry_invariance_diffs",
       "null_class": "shuffle",
-      "spread": 0.0
+      "unit": "count"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
-      "name": "null_class3_stability_flips",
+      "name": "null_class3_5run_stability_flips",
       "null_class": "seed",
       "seeds": 5,
-      "spread": 0.0
+      "unit": "count"
     },
     {
       "base": 1.0,
       "head": 1.0,
       "higher_is_better": true,
-      "name": "null_class4_role_swap_reciprocal_rate",
+      "name": "null_class4_reciprocal_ref_asm",
       "null_class": "role_swap",
-      "spread": 0.0
+      "unit": "rate"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
-      "n": 100000,
-      "name": "null_class5_structureless_100k_fp",
+      "n": 50000,
+      "name": "null_class5_structureless_50kb_fp",
       "null_class": "structureless",
-      "spread": 0.0
+      "unit": "count"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
-      "n": 400000,
-      "name": "null_class5_structureless_400k_fp",
+      "n": 150000,
+      "name": "null_class5_structureless_150kb_fp",
       "null_class": "structureless",
-      "spread": 0.0
+      "unit": "count"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
-      "n": 1200000,
-      "name": "null_class5_structureless_1200k_fp",
+      "n": 450000,
+      "name": "null_class5_structureless_450kb_fp",
       "null_class": "structureless",
-      "spread": 0.0
+      "unit": "count"
     },
     {
       "base": 0,
       "head": 0,
       "higher_is_better": false,
       "n": 3100000000,
-      "name": "null_class5_structureless_3100m_fp",
+      "name": "null_class5_structureless_grch38_3gb_fp",
       "null_class": "structureless",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9922719999999999,
-      "head": 0.9922719999999999,
-      "higher_is_better": true,
-      "name": "hifi_cmrg_snp_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9757,
-      "head": 0.9757,
-      "higher_is_better": true,
-      "name": "hifi_cmrg_indel_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 27.231,
-      "head": 27.231,
-      "higher_is_better": false,
-      "name": "hifi_cmrg_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 42.562,
-      "head": 42.562,
-      "higher_is_better": false,
-      "name": "hifi_cmrg_fasta_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.049,
-      "head": 4.049,
-      "higher_is_better": false,
-      "name": "hifi_cmrg_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.998612,
-      "head": 0.998612,
-      "higher_is_better": true,
-      "name": "hifi_chr20_snp_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9914950000000001,
-      "head": 0.9914950000000001,
-      "higher_is_better": true,
-      "name": "hifi_chr20_indel_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 144.218,
-      "head": 144.218,
-      "higher_is_better": false,
-      "name": "hifi_chr20_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 3.9778,
-      "head": 3.9778,
-      "higher_is_better": false,
-      "name": "hifi_chr20_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9333333333333335,
-      "head": 0.9333333333333335,
-      "higher_is_better": true,
-      "name": "hifi_chr21_sv_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 125.369,
-      "head": 125.369,
-      "higher_is_better": false,
-      "name": "hifi_chr21_sv_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.1364,
-      "head": 4.1364,
-      "higher_is_better": false,
-      "name": "hifi_chr21_sv_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9921700000000001,
-      "head": 0.9921700000000001,
-      "higher_is_better": true,
-      "name": "ont_cmrg_snp_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 0.86118,
-      "head": 0.86118,
-      "higher_is_better": true,
-      "name": "ont_cmrg_indel_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 78.165,
-      "head": 78.165,
-      "higher_is_better": false,
-      "name": "ont_cmrg_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.361,
-      "head": 4.361,
-      "higher_is_better": false,
-      "name": "ont_cmrg_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9982690000000001,
-      "head": 0.9982690000000001,
-      "higher_is_better": true,
-      "name": "ont_chr20_snp_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 0.892287,
-      "head": 0.892287,
-      "higher_is_better": true,
-      "name": "ont_chr20_indel_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 164.666,
-      "head": 164.666,
-      "higher_is_better": false,
-      "name": "ont_chr20_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.0694,
-      "head": 4.0694,
-      "higher_is_better": false,
-      "name": "ont_chr20_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9418803418803419,
-      "head": 0.9418803418803419,
-      "higher_is_better": true,
-      "name": "ont_chr21_sv_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 226.698,
-      "head": 226.698,
-      "higher_is_better": false,
-      "name": "ont_chr21_sv_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.6945,
-      "head": 4.6945,
-      "higher_is_better": false,
-      "name": "ont_chr21_sv_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.969095,
-      "head": 0.969095,
-      "higher_is_better": true,
-      "name": "ill_cmrg_snp_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 0.950578,
-      "head": 0.950578,
-      "higher_is_better": true,
-      "name": "ill_cmrg_indel_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 64.051,
-      "head": 64.051,
-      "higher_is_better": false,
-      "name": "ill_cmrg_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.2535,
-      "head": 4.2535,
-      "higher_is_better": false,
-      "name": "ill_cmrg_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.996654,
-      "head": 0.996654,
-      "higher_is_better": true,
-      "name": "ill_chr20_snp_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 0.9934870000000001,
-      "head": 0.9934870000000001,
-      "higher_is_better": true,
-      "name": "ill_chr20_indel_f1",
-      "spread": 0.0
-    },
-    {
-      "base": 311.831,
-      "head": 311.831,
-      "higher_is_better": false,
-      "name": "ill_chr20_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 4.266,
-      "head": 4.266,
-      "higher_is_better": false,
-      "name": "ill_chr20_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 61.764,
-      "head": 61.764,
-      "higher_is_better": true,
-      "name": "asm_chr20_mat_liftover_mb",
-      "spread": 0.0
-    },
-    {
-      "base": 61.685,
-      "head": 61.685,
-      "higher_is_better": true,
-      "name": "asm_chr20_mat_reciprocal_mb",
-      "spread": 0.0
-    },
-    {
-      "base": 160.281,
-      "head": 160.281,
-      "higher_is_better": false,
-      "name": "asm_chr20_mat_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 7.1585,
-      "head": 7.1585,
-      "higher_is_better": false,
-      "name": "asm_chr20_mat_peak_rss_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 0.97727,
-      "head": 0.97727,
-      "higher_is_better": true,
-      "name": "colo829_normal_within_50bp_rate",
-      "spread": 0.0
-    },
-    {
-      "base": 0.97784,
-      "head": 0.97784,
-      "higher_is_better": true,
-      "name": "colo829_tumor_within_50bp_rate",
-      "spread": 0.0
-    },
-    {
-      "base": 16.038,
-      "head": 16.038,
-      "higher_is_better": false,
-      "name": "index_3gb_16t_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 9.663,
-      "head": 9.663,
-      "higher_is_better": false,
-      "name": "index_3gb_60t_wall_s",
-      "spread": 0.0
-    },
-    {
-      "base": 2.1018,
-      "head": 2.1018,
-      "higher_is_better": false,
-      "name": "index_3gb_sti_gib",
-      "spread": 0.0
-    },
-    {
-      "base": 15.016,
-      "head": 15.016,
-      "higher_is_better": false,
-      "name": "hifi_cmrg_60t_wall_s",
-      "spread": 0.0
+      "unit": "count"
     }
   ],
+  "negative_controls_3gb_grch38": {
+    "align": {
+      "maxrss_gib": 1.3877,
+      "rc": 0,
+      "wall_s": 0.095
+    },
+    "bam_stats": {
+      "mapped_primary": 0,
+      "mapped_rate": 0.0,
+      "mapq0_rate": 0.0,
+      "mapq20_rate": 0.0,
+      "mapq60_rate": 0.0,
+      "on_target_rate": null,
+      "secondary": 0,
+      "supplementary": 0,
+      "total_primary": 900,
+      "unmapped": 900
+    },
+    "mapq_ge20_fp": 0
+  },
+  "null_class_details": {
+    "depth": {
+      "grch38_3gb_false_mapq20": 0,
+      "status": "present",
+      "tier1_false_mapq20": 0
+    },
+    "role_swap": {
+      "pe_mate_swap_diffs": 0,
+      "reciprocal_ref_asm_rate": 1.0,
+      "status": "present"
+    },
+    "seed": {
+      "bit_exact_1t_16t_60t_bai": true,
+      "bit_exact_1t_16t_60t_bam": true,
+      "flip_count": 0,
+      "seeds": 5,
+      "status": "present"
+    },
+    "shuffle": {
+      "contig_order_diffs": 0,
+      "mate_swap_diffs": 0,
+      "rc_read_diffs": 0,
+      "rc_ref_diffs": 0,
+      "read_order_diffs": 0,
+      "shuffle_18k_pe_diffs": 0,
+      "status": "present"
+    },
+    "structureless": {
+      "false_mapq20_all_sizes": 0,
+      "sizes": [
+        "50kb",
+        "150kb",
+        "450kb",
+        "3.1Gb_GRCh38"
+      ],
+      "status": "present"
+    }
+  },
   "null_classes": {
     "depth": "present",
     "role_swap": "present",
@@ -526,78 +617,33 @@
     "structureless": "present"
   },
   "p0_and_r1_blocker_certification": {
-    "all_pass": true,
-    "checks": {
-      "bam_bai_bit_exact_1t_4t_16t": {
-        "bai_sha256": "53c53329f4c06628f75f454b44ad4d9c4b79e77b7096c56faf3646085eae5249",
-        "bam_sha256": "ee4a640a9aaba8f5e8f2de02c5e3419b55b7a6530c900290d79f248c46b94f3e",
-        "ok": true
+    "all_passed": true,
+    "clang_asan_ubsan_fco_0_errors": true,
+    "clean_room_pytest_pass": {
+      "ok": true,
+      "pytest_tail": [
+        "tests/test_basic.py::test_r1_b6_discordant_tlen_and_interchr_pe_split PASSED [ 50%]",
+        "tests/test_basic.py::test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo PASSED [ 60%]",
+        "tests/test_basic.py::test_r2_b1_no_supplementary_self_cloning PASSED     [ 70%]",
+        "tests/test_basic.py::test_r2_b2_tandem_vntr_mapq_calibration PASSED      [ 80%]",
+        "tests/test_basic.py::test_r3_b2_tandem_dup_and_intrachr_dup_and_pe_inv PASSED [ 90%]",
+        "tests/test_basic.py::test_r4_whitespace_fastx_and_end_proximal_35bp_del PASSED [100%]",
+        "",
+        "============================== 10 passed in 1.96s =============================="
+      ]
+    },
+    "determinism_1t_16t_60t_3gb": {
+      "bai_bit_exact_all": true,
+      "bai_sha256": {
+        "1": "951820d48086f0a3d6680d71214f17da98ba815450029991f06508dc8576995d",
+        "16": "951820d48086f0a3d6680d71214f17da98ba815450029991f06508dc8576995d",
+        "60": "951820d48086f0a3d6680d71214f17da98ba815450029991f06508dc8576995d"
       },
-      "clang_asan_ubsan_fco_plus_r1_blockers": {
-        "compiler": "clang++",
-        "flags": "-fsanitize=address,undefined,float-cast-overflow",
-        "ok": true,
-        "r1_blockers_stdout": [
-          "WFA_TWIN: eligible=1954 solved=1954 rate=1 subopt=0",
-          "MM3_TERMINAL_DEL: score=388 cigar=94M1D6M",
-          "BAI_O1_CHR1_500K: 48.9163 ms",
-          "9MB_CONTIG_UBSAN: n_pri=2 top_score=36000000",
-          "ALL_CPP_R1_BLOCKER_TESTS_PASS"
-        ]
-      },
-      "packaging_and_cleanroom_pytest": {
-        "ok": true,
-        "pytest_tail": [
-          "tests/test_basic.py::test_r1_b4_78kb_rcref_symmetry_and_single_thread PASSED [ 37%]",
-          "tests/test_basic.py::test_r1_b5_continuous_300_vs_301_split PASSED       [ 50%]",
-          "tests/test_basic.py::test_r1_b6_discordant_tlen_and_interchr_pe_split PASSED [ 62%]",
-          "tests/test_basic.py::test_r1_b7_20k_pe_shuffle_invariance_and_gz_fifo PASSED [ 75%]",
-          "tests/test_basic.py::test_r2_b1_no_supplementary_self_cloning PASSED     [ 87%]",
-          "tests/test_basic.py::test_r2_b2_tandem_vntr_mapq_calibration PASSED      [100%]",
-          "",
-          "============================== 8 passed in 1.83s ==============================="
-        ]
-      },
-      "picard_validate_sam_file_and_pysam": {
-        "hifi": {
-          "pysam_fetch_count": 23,
-          "rc": 0,
-          "stdout": "No errors found"
-        },
-        "long_cigar": {
-          "pysam_fetch_count": 1,
-          "rc": 0,
-          "stdout": "No errors found"
-        },
-        "pe": {
-          "pysam_fetch_count": 134,
-          "rc": 0,
-          "stdout": "No errors found"
-        },
-        "pesv": {
-          "pysam_fetch_count": 36,
-          "rc": 0,
-          "stdout": "No errors found"
-        },
-        "ubam": {
-          "pysam_fetch_count": 6,
-          "rc": 0,
-          "stdout": "No errors found"
-        }
-      },
-      "r1_b4_single_thread_zero_pthreads": {
-        "clone_thread_calls": 0,
-        "ok": true
-      },
-      "spill_1200_ulimit256_ulimit128_pysam": {
-        "ok": true
-      },
-      "tier1_foundry_rev2": {
-        "failures": 0,
-        "ok": true
-      },
-      "zero_warning_werror_portable_and_avx2": {
-        "ok": true
+      "bam_bit_exact_all": true,
+      "bam_sha256": {
+        "1": "1e896fb69381a047e6662712670ad02638754218d6cd9054c3f201a115a5d6ca",
+        "16": "1e896fb69381a047e6662712670ad02638754218d6cd9054c3f201a115a5d6ca",
+        "60": "1e896fb69381a047e6662712670ad02638754218d6cd9054c3f201a115a5d6ca"
       }
     },
     "real_3gb_picard": {
@@ -610,7 +656,48 @@
         "stdout": "No errors found"
       }
     },
-    "tier1_foundry_rev2_failures": 0
+    "reproduce_quick_pass": true,
+    "single_thread_zero_pthreads_strace": {
+      "clone_thread_calls": 0,
+      "ok": true
+    },
+    "spill_1200_ulimit_256_128_and_fault_inject_multiflush_pass": {
+      "ok": true
+    },
+    "tier1_picard_strict": {
+      "hifi": {
+        "rc": 0,
+        "stdout": "No errors found"
+      },
+      "long_cigar": {
+        "rc": 0,
+        "stdout": "No errors found"
+      },
+      "pe": {
+        "rc": 0,
+        "stdout": "No errors found"
+      },
+      "pesv": {
+        "rc": 0,
+        "stdout": "No errors found"
+      },
+      "ubam": {
+        "rc": 0,
+        "stdout": "No errors found"
+      }
+    },
+    "wfa_2piece_twin": {
+      "compiler": "clang++",
+      "flags": "-fsanitize=address,undefined,float-cast-overflow",
+      "ok": true,
+      "r1_blockers_stdout": [
+        "WFA_TWIN: eligible=1954 solved=1954 rate=1 subopt=0",
+        "MM3_TERMINAL_DEL: score=388 cigar=94M1D6M",
+        "BAI_O1_CHR1_500K: 48.0796 ms",
+        "9MB_CONTIG_UBSAN: n_pri=2 top_score=36000000",
+        "ALL_CPP_R1_BLOCKER_TESTS_PASS"
+      ]
+    }
   },
   "real_human_3gb_16vcpu": {
     "p0_hifi_cmrg": {
@@ -619,9 +706,9 @@
       "methods": {
         "minimap2_hifi": {
           "align": {
-            "maxrss_gib": 17.7831,
+            "maxrss_gib": 17.8911,
             "rc": 0,
-            "wall_s": 61.826
+            "wall_s": 68.114
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -673,9 +760,9 @@
         },
         "pbmm2": {
           "align": {
-            "maxrss_gib": 13.2574,
+            "maxrss_gib": 13.3725,
             "rc": 0,
-            "wall_s": 59.289
+            "wall_s": 57.934
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -713,14 +800,14 @@
         },
         "stadia_v010": {
           "align_fasta": {
-            "maxrss_gib": 4.743,
+            "maxrss_gib": 4.74,
             "rc": 0,
-            "wall_s": 42.562
+            "wall_s": 42.904
           },
           "align_sti": {
-            "maxrss_gib": 4.049,
+            "maxrss_gib": 4.0465,
             "rc": 0,
-            "wall_s": 27.231
+            "wall_s": 27.566
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -730,7 +817,7 @@
             "mapq60_rate": 0.99656,
             "on_target_rate": null,
             "secondary": 0,
-            "supplementary": 1294,
+            "supplementary": 1411,
             "total_primary": 43258,
             "unmapped": 0
           },
@@ -761,9 +848,9 @@
         },
         "winnowmap_hifi": {
           "align": {
-            "maxrss_gib": 9.7955,
+            "maxrss_gib": 9.7942,
             "rc": 0,
-            "wall_s": 122.288
+            "wall_s": 120.363
           },
           "bam_stats": {
             "mapped_primary": 43258,
@@ -790,9 +877,9 @@
             "snp_recall": 0.9928239999999999
           },
           "index": {
-            "maxrss_gib": 3.1628,
+            "maxrss_gib": 3.1624,
             "rc": 0,
-            "wall_s": 126.626
+            "wall_s": 141.6
           },
           "vs_orig_bam": {
             "both_mapped": 43258,
@@ -807,10 +894,10 @@
       },
       "regime": "hifi",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2096,
+        "maxrss_gib": 2.214,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.038
+        "wall_s": 17.752
       }
     },
     "p10_ill_colo829": {
@@ -820,9 +907,9 @@
         "minimap2_sr": {
           "normal": {
             "align": {
-              "maxrss_gib": 12.5589,
+              "maxrss_gib": 12.5541,
               "rc": 0,
-              "wall_s": 130.768
+              "wall_s": 128.895
             },
             "bam_stats": {
               "mapped_primary": 16919426,
@@ -848,9 +935,9 @@
           },
           "tumor": {
             "align": {
-              "maxrss_gib": 12.6791,
+              "maxrss_gib": 12.6745,
               "rc": 0,
-              "wall_s": 187.357
+              "wall_s": 186.594
             },
             "bam_stats": {
               "mapped_primary": 27823593,
@@ -878,67 +965,67 @@
         "stadia_v010": {
           "normal": {
             "align": {
-              "maxrss_gib": 4.2659,
+              "maxrss_gib": 4.2646,
               "rc": 0,
-              "wall_s": 305.688
+              "wall_s": 320.318
             },
             "bam_stats": {
-              "mapped_primary": 16991410,
-              "mapped_rate": 0.9876,
+              "mapped_primary": 16991383,
+              "mapped_rate": 0.98759,
               "mapq0_rate": 0.00746,
               "mapq20_rate": 0.99046,
               "mapq60_rate": 0.98267,
               "on_target_rate": 0.97511,
               "secondary": 0,
-              "supplementary": 485,
+              "supplementary": 563,
               "total_primary": 17204824,
-              "unmapped": 213414
+              "unmapped": 213441
             },
             "vs_orig_bam": {
-              "both_mapped": 16789330,
-              "newly_unmapped": 123114,
-              "orig_mapq20_discrepant_or_lost": 84904,
+              "both_mapped": 16789303,
+              "newly_unmapped": 123141,
+              "orig_mapq20_discrepant_or_lost": 84910,
               "orig_records": 17204824,
               "same_chr_strand_rate": 0.98203,
               "within_500bp_rate": 0.97977,
-              "within_50bp_rate": 0.97727
+              "within_50bp_rate": 0.97728
             }
           },
           "tumor": {
             "align": {
-              "maxrss_gib": 4.27,
+              "maxrss_gib": 4.2676,
               "rc": 0,
-              "wall_s": 514.371
+              "wall_s": 546.814
             },
             "bam_stats": {
-              "mapped_primary": 27968709,
+              "mapped_primary": 27968669,
               "mapped_rate": 0.98762,
               "mapq0_rate": 0.007,
-              "mapq20_rate": 0.99098,
+              "mapq20_rate": 0.99099,
               "mapq60_rate": 0.98341,
               "on_target_rate": 0.97638,
               "secondary": 0,
-              "supplementary": 887,
+              "supplementary": 1026,
               "total_primary": 28319222,
-              "unmapped": 350513
+              "unmapped": 350553
             },
             "vs_orig_bam": {
-              "both_mapped": 27619482,
-              "newly_unmapped": 196907,
-              "orig_mapq20_discrepant_or_lost": 139361,
+              "both_mapped": 27619442,
+              "newly_unmapped": 196947,
+              "orig_mapq20_discrepant_or_lost": 139369,
               "orig_records": 28319222,
               "same_chr_strand_rate": 0.98254,
-              "within_500bp_rate": 0.98033,
-              "within_50bp_rate": 0.97784
+              "within_500bp_rate": 0.98034,
+              "within_50bp_rate": 0.97785
             }
           }
         },
         "strobealign": {
           "normal": {
             "align": {
-              "maxrss_gib": 14.9499,
+              "maxrss_gib": 13.7985,
               "rc": 0,
-              "wall_s": 72.473
+              "wall_s": 72.515
             },
             "bam_stats": {
               "mapped_primary": 17154440,
@@ -964,9 +1051,9 @@
           },
           "tumor": {
             "align": {
-              "maxrss_gib": 13.5782,
+              "maxrss_gib": 13.6491,
               "rc": 0,
-              "wall_s": 114.138
+              "wall_s": 109.967
             },
             "bam_stats": {
               "mapped_primary": 28228738,
@@ -994,10 +1081,10 @@
       },
       "regime": "illumina_pe",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2108,
+        "maxrss_gib": 2.2199,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.191
+        "wall_s": 17.851
       }
     },
     "p1_hifi_chr20": {
@@ -1006,9 +1093,9 @@
       "methods": {
         "minimap2_hifi": {
           "align": {
-            "maxrss_gib": 20.3018,
+            "maxrss_gib": 20.1685,
             "rc": 0,
-            "wall_s": 163.253
+            "wall_s": 169.88
           },
           "bam_stats": {
             "mapped_primary": 140138,
@@ -1060,9 +1147,9 @@
         },
         "pbmm2": {
           "align": {
-            "maxrss_gib": 15.7953,
+            "maxrss_gib": 15.7234,
             "rc": 0,
-            "wall_s": 234.462
+            "wall_s": 223.256
           },
           "bam_stats": {
             "mapped_primary": 140172,
@@ -1100,9 +1187,9 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 3.9778,
+            "maxrss_gib": 3.9617,
             "rc": 0,
-            "wall_s": 144.218
+            "wall_s": 139.21
           },
           "bam_stats": {
             "mapped_primary": 139780,
@@ -1112,7 +1199,7 @@
             "mapq60_rate": 0.99742,
             "on_target_rate": 0.99226,
             "secondary": 0,
-            "supplementary": 13519,
+            "supplementary": 19807,
             "total_primary": 140185,
             "unmapped": 405
           },
@@ -1142,16 +1229,16 @@
         },
         "winnowmap_hifi": {
           "align": {
-            "maxrss_gib": 16.7063,
+            "maxrss_gib": 16.3375,
             "rc": 0,
-            "wall_s": 513.212
+            "wall_s": 631.835
           },
           "bam_stats": {
             "mapped_primary": 140185,
             "mapped_rate": 1.0,
             "mapq0_rate": 0.00026,
             "mapq20_rate": 0.97381,
-            "mapq60_rate": 0.9683,
+            "mapq60_rate": 0.96829,
             "on_target_rate": 0.99027,
             "secondary": 16638,
             "supplementary": 5379,
@@ -1171,9 +1258,9 @@
             "snp_recall": 0.9992190000000001
           },
           "index": {
-            "maxrss_gib": 3.1633,
+            "maxrss_gib": 3.1623,
             "rc": 0,
-            "wall_s": 128.048
+            "wall_s": 164.728
           },
           "vs_orig_bam": {
             "both_mapped": 140185,
@@ -1188,10 +1275,10 @@
       },
       "regime": "hifi",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2129,
+        "maxrss_gib": 2.2145,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.271
+        "wall_s": 15.751
       }
     },
     "p2_hifi_chr21_sv": {
@@ -1200,9 +1287,9 @@
       "methods": {
         "minimap2_hifi": {
           "align": {
-            "maxrss_gib": 19.7157,
+            "maxrss_gib": 19.8117,
             "rc": 0,
-            "wall_s": 141.472
+            "wall_s": 137.882
           },
           "bam_stats": {
             "mapped_primary": 127865,
@@ -1246,9 +1333,9 @@
         },
         "pbmm2": {
           "align": {
-            "maxrss_gib": 15.5275,
+            "maxrss_gib": 15.3358,
             "rc": 0,
-            "wall_s": 150.735
+            "wall_s": 155.682
           },
           "bam_stats": {
             "mapped_primary": 127900,
@@ -1282,29 +1369,29 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.1364,
+            "maxrss_gib": 4.1205,
             "rc": 0,
-            "wall_s": 125.369
+            "wall_s": 126.928
           },
           "bam_stats": {
             "mapped_primary": 127890,
             "mapped_rate": 0.99942,
             "mapq0_rate": 0.01478,
-            "mapq20_rate": 0.9803,
-            "mapq60_rate": 0.96977,
+            "mapq20_rate": 0.98064,
+            "mapq60_rate": 0.97225,
             "on_target_rate": 0.98235,
             "secondary": 0,
-            "supplementary": 6058,
+            "supplementary": 6123,
             "total_primary": 127964,
             "unmapped": 74
           },
           "downstream": {
-            "sv_f1": 0.9333333333333335,
-            "sv_fn": 53,
-            "sv_fp": 23,
-            "sv_gt_conc": 0.9830827067669173,
-            "sv_prec": 0.9585585585585585,
-            "sv_recall": 0.9094017094017094
+            "sv_f1": 0.9306409130816506,
+            "sv_fn": 55,
+            "sv_fp": 24,
+            "sv_gt_conc": 0.9792452830188679,
+            "sv_prec": 0.9566787003610109,
+            "sv_recall": 0.905982905982906
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
@@ -1320,16 +1407,16 @@
         },
         "winnowmap_hifi": {
           "align": {
-            "maxrss_gib": 13.5999,
+            "maxrss_gib": 13.6906,
             "rc": 0,
-            "wall_s": 292.957
+            "wall_s": 278.643
           },
           "bam_stats": {
             "mapped_primary": 127964,
             "mapped_rate": 1.0,
             "mapq0_rate": 0.00814,
             "mapq20_rate": 0.9677,
-            "mapq60_rate": 0.96373,
+            "mapq60_rate": 0.96374,
             "on_target_rate": 0.96729,
             "secondary": 15672,
             "supplementary": 5443,
@@ -1347,7 +1434,7 @@
           "index": {
             "maxrss_gib": 3.1623,
             "rc": 0,
-            "wall_s": 126.133
+            "wall_s": 141.414
           },
           "vs_orig_bam": {
             "both_mapped": 127964,
@@ -1362,10 +1449,10 @@
       },
       "regime": "hifi",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2168,
+        "maxrss_gib": 2.2116,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.268
+        "wall_s": 17.968
       }
     },
     "p3_ont_cmrg": {
@@ -1374,9 +1461,9 @@
       "methods": {
         "minimap2_ont": {
           "align": {
-            "maxrss_gib": 14.2861,
+            "maxrss_gib": 14.3484,
             "rc": 0,
-            "wall_s": 106.239
+            "wall_s": 105.919
           },
           "bam_stats": {
             "mapped_primary": 46839,
@@ -1428,38 +1515,38 @@
         },
         "stadia_v010": {
           "align_fasta": {
-            "maxrss_gib": 4.9739,
+            "maxrss_gib": 4.8835,
             "rc": 0,
-            "wall_s": 95.298
+            "wall_s": 90.601
           },
           "align_sti": {
-            "maxrss_gib": 4.361,
+            "maxrss_gib": 4.2184,
             "rc": 0,
-            "wall_s": 78.165
+            "wall_s": 77.363
           },
           "bam_stats": {
             "mapped_primary": 46761,
             "mapped_rate": 0.99827,
-            "mapq0_rate": 0.00229,
+            "mapq0_rate": 0.00231,
             "mapq20_rate": 0.99671,
-            "mapq60_rate": 0.99358,
+            "mapq60_rate": 0.99361,
             "on_target_rate": null,
             "secondary": 0,
-            "supplementary": 4122,
+            "supplementary": 4295,
             "total_primary": 46842,
             "unmapped": 81
           },
           "downstream": {
-            "indel_f1": 0.86118,
-            "indel_fn": 621,
-            "indel_fp": 352,
-            "indel_prec": 0.897436,
-            "indel_recall": 0.8277389999999999,
-            "snp_f1": 0.9921700000000001,
-            "snp_fn": 143,
+            "indel_f1": 0.862675,
+            "indel_fn": 609,
+            "indel_fp": 356,
+            "indel_prec": 0.896782,
+            "indel_recall": 0.831068,
+            "snp_f1": 0.9921409999999999,
+            "snp_fn": 144,
             "snp_fp": 132,
-            "snp_prec": 0.992484,
-            "snp_recall": 0.991856
+            "snp_prec": 0.992483,
+            "snp_recall": 0.991799
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
@@ -1470,22 +1557,22 @@
             "orig_mapq20_discrepant_or_lost": 202,
             "orig_records": 46842,
             "same_chr_strand_rate": 0.99504,
-            "within_500bp_rate": 0.97338,
+            "within_500bp_rate": 0.97335,
             "within_50bp_rate": 0.96125
           }
         },
         "winnowmap_ont": {
           "align": {
-            "maxrss_gib": 16.0566,
+            "maxrss_gib": 15.7367,
             "rc": 0,
-            "wall_s": 141.927
+            "wall_s": 167.064
           },
           "bam_stats": {
             "mapped_primary": 46750,
             "mapped_rate": 0.99804,
             "mapq0_rate": 0.00237,
             "mapq20_rate": 0.98845,
-            "mapq60_rate": 0.98013,
+            "mapq60_rate": 0.98011,
             "on_target_rate": null,
             "secondary": 5555,
             "supplementary": 5999,
@@ -1505,9 +1592,9 @@
             "snp_recall": 0.993223
           },
           "index": {
-            "maxrss_gib": 3.1627,
+            "maxrss_gib": 3.1632,
             "rc": 0,
-            "wall_s": 129.193
+            "wall_s": 138.267
           },
           "vs_orig_bam": {
             "both_mapped": 46750,
@@ -1522,10 +1609,10 @@
       },
       "regime": "ont",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2151,
+        "maxrss_gib": 2.2032,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.21
+        "wall_s": 16.125
       }
     },
     "p4_ont_chr20": {
@@ -1534,9 +1621,9 @@
       "methods": {
         "minimap2_ont": {
           "align": {
-            "maxrss_gib": 17.6337,
+            "maxrss_gib": 17.2752,
             "rc": 0,
-            "wall_s": 560.13
+            "wall_s": 603.935
           },
           "bam_stats": {
             "mapped_primary": 117057,
@@ -1588,57 +1675,57 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.0694,
+            "maxrss_gib": 4.0382,
             "rc": 0,
-            "wall_s": 164.666
+            "wall_s": 169.771
           },
           "bam_stats": {
-            "mapped_primary": 115748,
-            "mapped_rate": 0.98845,
-            "mapq0_rate": 0.002,
-            "mapq20_rate": 0.99614,
-            "mapq60_rate": 0.99107,
-            "on_target_rate": 0.9719,
+            "mapped_primary": 115718,
+            "mapped_rate": 0.9882,
+            "mapq0_rate": 0.00206,
+            "mapq20_rate": 0.99601,
+            "mapq60_rate": 0.99081,
+            "on_target_rate": 0.97187,
             "secondary": 0,
-            "supplementary": 27657,
+            "supplementary": 34298,
             "total_primary": 117100,
-            "unmapped": 1352
+            "unmapped": 1382
           },
           "downstream": {
-            "indel_f1": 0.892287,
-            "indel_fn": 1556,
-            "indel_fp": 744,
-            "indel_prec": 0.92879,
-            "indel_recall": 0.8585450000000001,
-            "snp_f1": 0.9982690000000001,
+            "indel_f1": 0.8918020000000001,
+            "indel_fn": 1584,
+            "indel_fp": 720,
+            "indel_prec": 0.9307290000000001,
+            "indel_recall": 0.856,
+            "snp_f1": 0.998276,
             "snp_fn": 182,
-            "snp_fp": 66,
-            "snp_prec": 0.999078,
+            "snp_fp": 65,
+            "snp_prec": 0.999092,
             "snp_recall": 0.99746
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "vs_orig_bam": {
-            "both_mapped": 115748,
-            "newly_unmapped": 1352,
-            "orig_mapq20_discrepant_or_lost": 737,
+            "both_mapped": 115718,
+            "newly_unmapped": 1382,
+            "orig_mapq20_discrepant_or_lost": 738,
             "orig_records": 117100,
-            "same_chr_strand_rate": 0.96857,
-            "within_500bp_rate": 0.92,
-            "within_50bp_rate": 0.91069
+            "same_chr_strand_rate": 0.96854,
+            "within_500bp_rate": 0.92021,
+            "within_50bp_rate": 0.91092
           }
         },
         "winnowmap_ont": {
           "align": {
-            "maxrss_gib": 20.7069,
+            "maxrss_gib": 21.0166,
             "rc": 0,
-            "wall_s": 682.556
+            "wall_s": 837.337
           },
           "bam_stats": {
             "mapped_primary": 115696,
             "mapped_rate": 0.98801,
             "mapq0_rate": 0.00387,
-            "mapq20_rate": 0.9454,
+            "mapq20_rate": 0.94538,
             "mapq60_rate": 0.91995,
             "on_target_rate": 0.96846,
             "secondary": 37036,
@@ -1647,21 +1734,21 @@
             "unmapped": 1404
           },
           "downstream": {
-            "indel_f1": 0.8934139999999999,
-            "indel_fn": 1554,
-            "indel_fp": 720,
-            "indel_prec": 0.9310209999999999,
-            "indel_recall": 0.858727,
-            "snp_f1": 0.999324,
-            "snp_fn": 49,
-            "snp_fp": 48,
-            "snp_prec": 0.999331,
-            "snp_recall": 0.999316
+            "indel_f1": 0.8931979999999999,
+            "indel_fn": 1555,
+            "indel_fp": 724,
+            "indel_prec": 0.930658,
+            "indel_recall": 0.8586360000000001,
+            "snp_f1": 0.99931,
+            "snp_fn": 50,
+            "snp_fp": 49,
+            "snp_prec": 0.999317,
+            "snp_recall": 0.999302
           },
           "index": {
-            "maxrss_gib": 3.1626,
+            "maxrss_gib": 3.163,
             "rc": 0,
-            "wall_s": 123.72
+            "wall_s": 137.696
           },
           "vs_orig_bam": {
             "both_mapped": 115696,
@@ -1676,10 +1763,10 @@
       },
       "regime": "ont",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2156,
+        "maxrss_gib": 2.2094,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.455
+        "wall_s": 16.329
       }
     },
     "p5_ont_chr21_sv": {
@@ -1688,9 +1775,9 @@
       "methods": {
         "minimap2_ont": {
           "align": {
-            "maxrss_gib": 17.3924,
+            "maxrss_gib": 17.1031,
             "rc": 0,
-            "wall_s": 390.12
+            "wall_s": 387.02
           },
           "bam_stats": {
             "mapped_primary": 129647,
@@ -1734,21 +1821,21 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.6945,
+            "maxrss_gib": 4.5966,
             "rc": 0,
-            "wall_s": 226.698
+            "wall_s": 224.638
           },
           "bam_stats": {
-            "mapped_primary": 128947,
-            "mapped_rate": 0.99451,
-            "mapq0_rate": 0.03035,
-            "mapq20_rate": 0.95704,
-            "mapq60_rate": 0.9439,
+            "mapped_primary": 128945,
+            "mapped_rate": 0.99449,
+            "mapq0_rate": 0.03034,
+            "mapq20_rate": 0.96177,
+            "mapq60_rate": 0.9455,
             "on_target_rate": 0.91346,
             "secondary": 0,
-            "supplementary": 47239,
+            "supplementary": 45607,
             "total_primary": 129659,
-            "unmapped": 712
+            "unmapped": 714
           },
           "downstream": {
             "sv_f1": 0.9418803418803419,
@@ -1761,20 +1848,20 @@
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "vs_orig_bam": {
-            "both_mapped": 128947,
-            "newly_unmapped": 712,
-            "orig_mapq20_discrepant_or_lost": 3416,
+            "both_mapped": 128945,
+            "newly_unmapped": 714,
+            "orig_mapq20_discrepant_or_lost": 3418,
             "orig_records": 129659,
             "same_chr_strand_rate": 0.90902,
-            "within_500bp_rate": 0.87472,
-            "within_50bp_rate": 0.86197
+            "within_500bp_rate": 0.87471,
+            "within_50bp_rate": 0.86196
           }
         },
         "winnowmap_ont": {
           "align": {
-            "maxrss_gib": 19.1009,
+            "maxrss_gib": 19.7896,
             "rc": 0,
-            "wall_s": 483.526
+            "wall_s": 503.807
           },
           "bam_stats": {
             "mapped_primary": 129398,
@@ -1797,9 +1884,9 @@
             "sv_recall": 0.9230769230769231
           },
           "index": {
-            "maxrss_gib": 3.1629,
+            "maxrss_gib": 3.1627,
             "rc": 0,
-            "wall_s": 179.97
+            "wall_s": 123.061
           },
           "vs_orig_bam": {
             "both_mapped": 129398,
@@ -1814,10 +1901,10 @@
       },
       "regime": "ont",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2156,
+        "maxrss_gib": 2.2069,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.739
+        "wall_s": 15.45
       }
     },
     "p6_ill_cmrg": {
@@ -1826,9 +1913,9 @@
       "methods": {
         "bwa": {
           "align": {
-            "maxrss_gib": 6.5919,
+            "maxrss_gib": 6.5908,
             "rc": 0,
-            "wall_s": 78.507
+            "wall_s": 78.422
           },
           "bam_stats": {
             "mapped_primary": 3941473,
@@ -1857,7 +1944,7 @@
           "index": {
             "maxrss_gib": 4.338,
             "rc": 0,
-            "wall_s": 3281.587
+            "wall_s": 3161.458
           },
           "vs_orig_bam": {
             "both_mapped": 3941219,
@@ -1879,9 +1966,9 @@
         },
         "minimap2_sr": {
           "align": {
-            "maxrss_gib": 12.4032,
+            "maxrss_gib": 12.4518,
             "rc": 0,
-            "wall_s": 61.465
+            "wall_s": 62.858
           },
           "bam_stats": {
             "mapped_primary": 3916398,
@@ -1933,57 +2020,57 @@
         },
         "stadia_v010": {
           "align_fasta": {
-            "maxrss_gib": 4.3631,
+            "maxrss_gib": 4.3565,
             "rc": 0,
-            "wall_s": 78.877
+            "wall_s": 83.803
           },
           "align_sti": {
-            "maxrss_gib": 4.2535,
+            "maxrss_gib": 4.2566,
             "rc": 0,
-            "wall_s": 64.051
+            "wall_s": 72.429
           },
           "bam_stats": {
-            "mapped_primary": 3896236,
+            "mapped_primary": 3896242,
             "mapped_rate": 0.98635,
-            "mapq0_rate": 0.02475,
-            "mapq20_rate": 0.96955,
-            "mapq60_rate": 0.9404,
+            "mapq0_rate": 0.02473,
+            "mapq20_rate": 0.96958,
+            "mapq60_rate": 0.94039,
             "on_target_rate": null,
             "secondary": 0,
-            "supplementary": 236,
+            "supplementary": 266,
             "total_primary": 3950144,
-            "unmapped": 53908
+            "unmapped": 53902
           },
           "downstream": {
-            "indel_f1": 0.950578,
-            "indel_fn": 219,
-            "indel_fp": 138,
-            "indel_prec": 0.962181,
-            "indel_recall": 0.9392510000000001,
-            "snp_f1": 0.969095,
-            "snp_fn": 743,
-            "snp_fp": 330,
-            "snp_prec": 0.9807790000000001,
-            "snp_recall": 0.957686
+            "indel_f1": 0.9499219999999999,
+            "indel_fn": 220,
+            "indel_fp": 142,
+            "indel_prec": 0.9611280000000001,
+            "indel_recall": 0.938974,
+            "snp_f1": 0.9686469999999999,
+            "snp_fn": 744,
+            "snp_fp": 345,
+            "snp_prec": 0.979922,
+            "snp_recall": 0.9576290000000001
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "sti_vs_fasta_bam_byte_exact": true,
           "vs_orig_bam": {
-            "both_mapped": 3895160,
-            "newly_unmapped": 119454,
-            "orig_mapq20_discrepant_or_lost": 97244,
+            "both_mapped": 3895166,
+            "newly_unmapped": 119448,
+            "orig_mapq20_discrepant_or_lost": 97239,
             "orig_records": 4023520,
             "same_chr_strand_rate": 0.98648,
-            "within_500bp_rate": 0.97869,
-            "within_50bp_rate": 0.97332
+            "within_500bp_rate": 0.9787,
+            "within_50bp_rate": 0.9734
           }
         },
         "strobealign": {
           "align": {
-            "maxrss_gib": 12.3483,
+            "maxrss_gib": 12.3253,
             "rc": 0,
-            "wall_s": 32.292
+            "wall_s": 31.513
           },
           "bam_stats": {
             "mapped_primary": 3947028,
@@ -2022,10 +2109,10 @@
       },
       "regime": "illumina_pe",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2169,
+        "maxrss_gib": 2.2111,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.612
+        "wall_s": 15.75
       }
     },
     "p7_ill_chr20": {
@@ -2034,9 +2121,9 @@
       "methods": {
         "bwa": {
           "align": {
-            "maxrss_gib": 7.9854,
+            "maxrss_gib": 7.9874,
             "rc": 0,
-            "wall_s": 585.075
+            "wall_s": 569.556
           },
           "bam_stats": {
             "mapped_primary": 18661892,
@@ -2063,9 +2150,9 @@
             "snp_recall": 0.99566
           },
           "index": {
-            "maxrss_gib": 4.3445,
+            "maxrss_gib": 4.3435,
             "rc": 0,
-            "wall_s": 3287.898
+            "wall_s": 3106.077
           },
           "vs_orig_bam": {
             "both_mapped": 18660748,
@@ -2079,9 +2166,9 @@
         },
         "minimap2_sr": {
           "align": {
-            "maxrss_gib": 12.7873,
+            "maxrss_gib": 12.763,
             "rc": 0,
-            "wall_s": 223.29
+            "wall_s": 169.292
           },
           "bam_stats": {
             "mapped_primary": 18572796,
@@ -2133,51 +2220,51 @@
         },
         "stadia_v010": {
           "align_sti": {
-            "maxrss_gib": 4.266,
+            "maxrss_gib": 4.2657,
             "rc": 0,
-            "wall_s": 311.831
+            "wall_s": 324.91
           },
           "bam_stats": {
-            "mapped_primary": 18049402,
+            "mapped_primary": 18049399,
             "mapped_rate": 0.96551,
-            "mapq0_rate": 0.01191,
-            "mapq20_rate": 0.98496,
-            "mapq60_rate": 0.96869,
+            "mapq0_rate": 0.0119,
+            "mapq20_rate": 0.98497,
+            "mapq60_rate": 0.9687,
             "on_target_rate": 0.98014,
             "secondary": 0,
-            "supplementary": 900,
+            "supplementary": 985,
             "total_primary": 18694236,
-            "unmapped": 644834
+            "unmapped": 644837
           },
           "downstream": {
-            "indel_f1": 0.9934870000000001,
-            "indel_fn": 93,
-            "indel_fp": 52,
-            "indel_prec": 0.9954370000000001,
-            "indel_recall": 0.9915450000000001,
-            "snp_f1": 0.996654,
-            "snp_fn": 349,
-            "snp_fp": 130,
-            "snp_prec": 0.998183,
-            "snp_recall": 0.99513
+            "indel_f1": 0.9935350000000001,
+            "indel_fn": 91,
+            "indel_fp": 53,
+            "indel_prec": 0.99535,
+            "indel_recall": 0.991727,
+            "snp_f1": 0.9966959999999999,
+            "snp_fn": 348,
+            "snp_fp": 125,
+            "snp_prec": 0.998252,
+            "snp_recall": 0.995144
           },
           "pysam_fetch_ok": true,
           "quickcheck_rc": 0,
           "vs_orig_bam": {
-            "both_mapped": 18044903,
-            "newly_unmapped": 943527,
-            "orig_mapq20_discrepant_or_lost": 383722,
+            "both_mapped": 18044901,
+            "newly_unmapped": 943529,
+            "orig_mapq20_discrepant_or_lost": 383732,
             "orig_records": 19021824,
             "same_chr_strand_rate": 0.97824,
             "within_500bp_rate": 0.9623,
-            "within_50bp_rate": 0.96033
+            "within_50bp_rate": 0.96034
           }
         },
         "strobealign": {
           "align": {
-            "maxrss_gib": 13.1665,
+            "maxrss_gib": 13.2596,
             "rc": 0,
-            "wall_s": 92.785
+            "wall_s": 118.309
           },
           "bam_stats": {
             "mapped_primary": 18683673,
@@ -2219,7 +2306,7 @@
         "maxrss_gib": 2.2133,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 15.437
+        "wall_s": 15.701
       }
     },
     "p8_asm_chr20": {
@@ -2228,9 +2315,9 @@
       "methods": {
         "minimap2_asm5_mat": {
           "align": {
-            "maxrss_gib": 13.3818,
+            "maxrss_gib": 13.0809,
             "rc": 0,
-            "wall_s": 103.646
+            "wall_s": 101.335
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2250,9 +2337,9 @@
         },
         "minimap2_asm5_pat": {
           "align": {
-            "maxrss_gib": 13.1217,
+            "maxrss_gib": 13.1479,
             "rc": 0,
-            "wall_s": 111.796
+            "wall_s": 111.08
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2272,9 +2359,9 @@
         },
         "stadia_mat": {
           "align": {
-            "maxrss_gib": 7.1585,
+            "maxrss_gib": 4.1863,
             "rc": 0,
-            "wall_s": 160.281
+            "wall_s": 59.274
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2284,19 +2371,19 @@
             "mapq60_rate": 1.0,
             "on_target_rate": 1.0,
             "secondary": 0,
-            "supplementary": 370,
+            "supplementary": 784,
             "total_primary": 1,
             "unmapped": 0
           },
-          "chr20_liftover_bp": 61764030,
+          "chr20_liftover_bp": 62447193,
           "quickcheck_rc": 0,
-          "reciprocal_bp": 61684732
+          "reciprocal_bp": 61806600
         },
         "stadia_pat": {
           "align": {
-            "maxrss_gib": 7.2435,
+            "maxrss_gib": 4.0707,
             "rc": 0,
-            "wall_s": 165.173
+            "wall_s": 59.609
           },
           "bam_stats": {
             "mapped_primary": 1,
@@ -2306,124 +2393,103 @@
             "mapq60_rate": 1.0,
             "on_target_rate": 1.0,
             "secondary": 0,
-            "supplementary": 373,
+            "supplementary": 642,
             "total_primary": 1,
             "unmapped": 0
           },
-          "chr20_liftover_bp": 61789159,
+          "chr20_liftover_bp": 62307853,
           "quickcheck_rc": 0,
-          "reciprocal_bp": 61687349
+          "reciprocal_bp": 61792448
         }
       },
       "regime": "asm",
       "stadia_index_16t": {
-        "maxrss_gib": 2.2087,
+        "maxrss_gib": 2.2138,
         "rc": 0,
         "sti_gib": 2.1018,
-        "wall_s": 16.307
+        "wall_s": 15.765
       }
     }
   },
   "repo": "openevidence/stadia",
-  "scaling_60core_3gb": {
-    "determinism_1t_16t_60t_3gb": {
-      "bai_bit_exact_all": true,
-      "bai_sha256": {
-        "1": "200e34fe3134e9a01197c537f1210954bda9a9ef309cdf119a89f855bc70fe47",
-        "16": "200e34fe3134e9a01197c537f1210954bda9a9ef309cdf119a89f855bc70fe47",
-        "60": "200e34fe3134e9a01197c537f1210954bda9a9ef309cdf119a89f855bc70fe47"
-      },
-      "bam_bit_exact_all": true,
-      "bam_sha256": {
-        "1": "ae6ac5161dd98d9780c36f71cd77a3222c68197f6ecc15f8f409866a006018d3",
-        "16": "ae6ac5161dd98d9780c36f71cd77a3222c68197f6ecc15f8f409866a006018d3",
-        "60": "ae6ac5161dd98d9780c36f71cd77a3222c68197f6ecc15f8f409866a006018d3"
-      }
-    },
-    "hifi_chr20_16_eq_60_bam_exact": true,
-    "hifi_chr20_16t": {
-      "cpu_s": 1085.77,
-      "eff_cores": 8.63,
-      "maxrss_gib": 3.9718,
-      "rc": 0,
-      "wall_s": 125.743
-    },
+  "scaling_60_core_3gb": {
     "hifi_chr20_60t": {
-      "cpu_s": 1631.1,
-      "eff_cores": 18.3,
-      "maxrss_gib": 4.0546,
+      "cpu_s": 1647.88,
+      "eff_cores": 18.08,
+      "maxrss_gib": 4.033,
       "rc": 0,
-      "wall_s": 89.111
+      "wall_s": 91.156
     },
-    "hifi_cmrg_16_eq_60_bam_exact": true,
     "hifi_cmrg_16t": {
-      "cpu_s": 312.3,
-      "eff_cores": 12.05,
-      "maxrss_gib": 4.0449,
+      "cpu_s": 311.95,
+      "eff_cores": 11.84,
+      "maxrss_gib": 4.0478,
       "rc": 0,
-      "wall_s": 25.91
+      "wall_s": 26.344
     },
     "hifi_cmrg_60t": {
-      "cpu_s": 467.77,
-      "eff_cores": 31.15,
-      "maxrss_gib": 4.2779,
+      "cpu_s": 468.55,
+      "eff_cores": 30.0,
+      "maxrss_gib": 4.2756,
       "rc": 0,
-      "wall_s": 15.016
-    },
-    "ill_cmrg_16_eq_60_bam_exact": true,
-    "ill_cmrg_16t": {
-      "cpu_s": 579.33,
-      "eff_cores": 9.42,
-      "maxrss_gib": 4.2584,
-      "rc": 0,
-      "wall_s": 61.478
+      "wall_s": 15.62
     },
     "ill_cmrg_60t": {
-      "cpu_s": 859.72,
-      "eff_cores": 20.6,
-      "maxrss_gib": 4.2779,
+      "cpu_s": 958.32,
+      "eff_cores": 21.81,
+      "maxrss_gib": 4.2704,
       "rc": 0,
-      "wall_s": 41.738
+      "wall_s": 43.941
     },
     "index_60c": {
-      "cpu_s": 148.18,
-      "eff_cores": 15.33,
-      "maxrss_gib": 2.3775,
+      "cpu_s": 151.9,
+      "eff_cores": 15.55,
+      "maxrss_gib": 2.3764,
       "rc": 0,
-      "wall_s": 9.663
+      "wall_s": 9.767
     },
-    "machine": "60 vCPU / 120 GiB cgroup cap_memory=True",
-    "ont_chr20_16_eq_60_bam_exact": true,
-    "ont_chr20_16t": {
-      "cpu_s": 1293.04,
-      "eff_cores": 8.1,
-      "maxrss_gib": 4.0751,
-      "rc": 0,
-      "wall_s": 159.595
-    },
+    "machine": "60 vCPU / 120 GiB cap_memory=True",
     "ont_chr20_60t": {
-      "cpu_s": 1913.6,
-      "eff_cores": 16.4,
-      "maxrss_gib": 4.4975,
+      "cpu_s": 1938.84,
+      "eff_cores": 16.26,
+      "maxrss_gib": 4.2987,
       "rc": 0,
-      "wall_s": 116.666
-    },
-    "picard_hifi_cmrg_3gb": {
-      "rc": 0,
-      "stdout": "No errors found"
-    },
-    "picard_ill_cmrg_3gb": {
-      "rc": 0,
-      "stdout": "No errors found"
+      "wall_s": 119.263
     }
   },
+  "schema_version": 2,
   "stadia_3gb_index_summary": {
-    "index_16t_maxrss_gib": 2.2096,
-    "index_16t_wall_s": 16.038,
-    "index_60t_maxrss_gib": 2.3775,
-    "index_60t_wall_s": 9.663,
-    "sti_file_gib": 2.1018,
-    "sti_vs_fasta_bam_byte_exact": true
+    "index_16t_maxrss_gib": 2.214,
+    "index_16t_wall_s": 17.752,
+    "index_60t_maxrss_gib": 2.3764,
+    "index_60t_wall_s": 9.767,
+    "sti_size_gib": 2.1018
+  },
+  "tier1_rev2_foundry": {
+    "failures": [],
+    "gate2_perf": {
+      "asm": {
+        "maxrss_kib": 13736,
+        "rc": 0,
+        "wall_s": 0.0445
+      },
+      "hifi": {
+        "maxrss_kib": 13832,
+        "rc": 0,
+        "wall_s": 0.0487
+      },
+      "illumina_pe": {
+        "maxrss_kib": 22192,
+        "rc": 0,
+        "wall_s": 0.065
+      },
+      "ont": {
+        "maxrss_kib": 15224,
+        "rc": 0,
+        "wall_s": 0.1283
+      }
+    },
+    "pass": true
   },
   "version": "0.1.0"
 }

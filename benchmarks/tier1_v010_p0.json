@@ -15,24 +15,24 @@
       "ok": true,
       "perf": {
         "asm": {
-          "maxrss_kib": 14120,
+          "maxrss_kib": 13736,
           "rc": 0,
-          "wall_s": 0.0461
+          "wall_s": 0.0445
         },
         "hifi": {
-          "maxrss_kib": 13964,
+          "maxrss_kib": 13832,
           "rc": 0,
-          "wall_s": 0.0497
+          "wall_s": 0.0487
         },
         "illumina_pe": {
-          "maxrss_kib": 22020,
+          "maxrss_kib": 22192,
           "rc": 0,
-          "wall_s": 0.0593
+          "wall_s": 0.065
         },
         "ont": {
-          "maxrss_kib": 15364,
+          "maxrss_kib": 15224,
           "rc": 0,
-          "wall_s": 0.1571
+          "wall_s": 0.1283
         }
       },
       "regimes": {
@@ -197,18 +197,18 @@
       "sizes": {
         "100k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 13688,
+          "maxrss_kib": 13820,
           "wall_s": 0.0367
         },
         "1200k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 16516,
-          "wall_s": 0.0582
+          "maxrss_kib": 15476,
+          "wall_s": 0.058
         },
         "400k": {
           "mapq_ge20_fp": 0,
-          "maxrss_kib": 14156,
-          "wall_s": 0.0424
+          "maxrss_kib": 14164,
+          "wall_s": 0.0422
         }
       },
       "total_mapq_ge20_fp": 0
@@ -216,5 +216,5 @@
   },
   "label": "stadia-v0.1.0-r2-gate",
   "pass": true,
-  "timestamp_utc": "2026-12-30T05:45:22.208126+00:00"
+  "timestamp_utc": "2026-12-30T10:19:03.303536+00:00"
 }
