@@ -1,0 +1,4100 @@
+// One read: seeds -> exact-match fragments -> chains -> base-level alignments of every competing place -> posterior
+// over places.
+//
+// Frame. Everything is computed from (a) the read in its canonical orientation (the smaller of the read and its
+// reverse complement), (b) the reference text in the direction of that read, and (c) contig names with offsets inside
+// that text. None of these changes when the reference is reverse complemented, its contigs are reordered, the read is
+// reverse complemented, or reads arrive in another order; so neither can any result.
+//
+// Unit. Bits. A matched base earns 2 (it is predicted by the reference instead of costing 2 bits), an unaligned base
+// earns nothing.
+#pragma once
+#include "index.hpp"
+#include "tandem.hpp"
+#include "context.hpp"
+#include "wfa.hpp"
+#include "mosaic.hpp"
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+namespace stadia {
+
+inline const std::array<double, 256>& phred() {
+    static const auto T = [] {
+        std::array<double, 256> t{};
+        for (int q = 0; q < 255; ++q) t[size_t(q)] = std::pow(10.0, -0.1 * q);
+        return t;
+    }();
+    return T;
+}  // error chance of a quality; 0 if there is none
+
+struct Law {                                    // constants of the generative model
+    static constexpr double GAP_NORM = 0.7181;  // log2(pi^2/6): gap lengths follow 1/g^2
+    static constexpr double GERM =
+        12.7;  // -log2 of insertions and deletions per base between two human genomes (1.5e-4)
+    static constexpr double JUNCTION = 20.0;  // -log2 of junctions with an unrelated place per base (1e-6)
+    static double gap(double open, double g) { return open + GAP_NORM + 2.0 * std::log2(g); }
+};
+
+// How sure is a place? Distances between a read and places are measured in units of what typically separates a person
+// from the reference (0.8 substitutions per 1,000 bases). Two laws, both measured on reads of a person whose own
+// genome is finished, neither with a cliff:
+//  - Relatives. If two copies are at distances D1 < D2 from a read, their last exchange of sequence was about D2 ago,
+//  and exchanges are as frequent as that. The
+//    chance that one has happened within the last D1, so that the closer copy is not where the read comes from, is D1
+//    / D2.
+//  - Missing origin. One read in a hundred comes from sequence that the reference lacks, whose closest relative may
+//  be at any distance; the distance of people
+//    at one place falls off with its third power. Both are equally likely at 72 differences, about one very old
+//    tract, and 14 more for every 1,000 bases of the read: the same law holds from pairs of 150 bases to reads of
+//    100,000.
+// Samples of other species, or of distant lines, differ from the reference everywhere. What counts is the distance
+// beyond what all loci have in common (base), in units of how much they vary (unit); both are learned from the reads
+// (see learn_scale). What is ordinary between two people is ordinary in every sample.
+struct Scale {
+    static constexpr double LEAST = 0.8e-3;
+    double base = 0, unit = LEAST;
+    double at(double rate) const {
+        return std::max(0.0, rate - base) / unit;
+    }  // substitutions per base as a distance
+    double spread(double n, double len) const {
+        return n / (unit * std::max(1.0, len));
+    }  // n substitutions that the rate does not show, on len bases
+};
+// The likelihood of one window of an alignment under each rate of difference on a grid of quarter octaves.
+struct Rates1 {
+    static constexpr int N = 60, WINDOW = 10000;
+    std::array<float, N> like{};
+    static double rate(int j) {
+        static const auto T = [] {
+            std::array<double, N> t{};
+            for (int i = 0; i < N; ++i) t[size_t(i)] = 1e-5 * std::exp2(0.25 * i);
+            return t;
+        }();
+        return T[size_t(j)];
+    }
+};
+// The scale of a sample: the rate of a locus is m + an exponential law with mean s (the age of a common ancestor),
+// apart from a few reads whose origin the reference lacks. Maximum likelihood on a grid; coarse steps, so that no
+// other sample of the same reads gives another scale.
+inline Scale learn_scale(const std::vector<Rates1>& w, Team& team, double* spread = nullptr) {
+    Scale best;
+    if (spread) *spread = 0;
+    if (w.size() < 20) return best;
+    const auto law = [](double m, double s) {  // chance of each cell of the grid
+        std::array<double, Rates1::N> p{};
+        const auto F = [&](double r) { return r <= m ? 0.0 : 1 - std::exp(-(r - m) / s); };
+        const double h = std::exp2(0.125);
+        for (int j = 0; j < Rates1::N; ++j) p[size_t(j)] = F(Rates1::rate(j) * h) - (j ? F(Rates1::rate(j) / h) : 0);
+        return p;
+    };
+    constexpr int A = 15, B = 22;
+    const auto base = [](int a) { return a ? 1e-3 * std::exp2(0.5 * (a - 1)) : 0.0; };
+    const auto mean = [](int b) { return 1e-3 * std::exp2(0.5 * (b - 8)); };
+    std::array<double, A * B> fit{};
+    team.each(fit.size(), [&](size_t i, int) {
+        const auto p = law(base(int(i) / B), mean(int(i) % B));
+        double eps = 0.02, sum = 0;
+        for (int turn = 0; turn < 6; ++turn) {  // share of reads that follow no law: any rate is as likely
+            double n = 0;
+            sum = 0;
+            for (const Rates1& x : w) {
+                double u = 0, v = 0;
+                for (size_t j = 0; j < size_t(Rates1::N); ++j) {
+                    u += double(x.like[j]) * p[j];
+                    v += double(x.like[j]);
+                }
+                u *= 1 - eps;
+                v *= eps / Rates1::N;
+                n += v / (u + v + 1e-300);
+                sum += std::log(u + v + 1e-300);
+            }
+            eps = std::clamp(n / double(w.size()), 1e-4, 0.3);
+        }
+        fit[i] = sum;
+    });
+    const int top = int(std::max_element(fit.begin(), fit.end()) - fit.begin());
+    best.base = base(top / B);
+    best.unit = std::max(Scale::LEAST, Scale::LEAST / 1e-3 * mean(top % B));
+    if (spread) *spread = mean(top % B);
+    return best;
+}
+struct Doubt {
+    static constexpr double
+        HALF = 0.5,
+        BREAK = 36, BASE = 0.0125, VAIN = 19,
+        FITS =
+            3;  // BREAK: substitutions that a junction or an unexplained stretch counts for, BASE: each of its bases;
+                // VAIN: odds beyond which it is in vain to compare places; FITS: a distance that is still ordinary
+    static double ratio(double d1, double d2) { return (d1 + HALF) / (std::max(d1, d2) + HALF); }
+    // The same from counts: n differences here and `more` at the other place, on `kb` thousand bases. Few differences
+    // say little about the distance behind them.
+    static double ratio(const Scale& s, double n, double more, double kb) {
+        const double m = kb * 1000 * s.unit, d1 = std::max(0.0, n / m - s.base / s.unit), g = std::max(more, 0.3);
+        double w = 0, b = 0;
+        for (int j = -24; j < 40; ++j) {
+            static const auto X = [] {
+                std::array<double, 64> t{};
+                for (int k = 0; k < 64; ++k) t[size_t(k)] = std::exp2(0.25 * (k - 24));
+                return t;
+            }();
+            const double x = X[size_t(j + 24)] * g / m, p = std::exp(g * std::log(x * m / g) - x * m + g);
+            w += p * (d1 + HALF) / (d1 + x + HALF);
+            b += p;
+        }
+        return w / b;
+    }
+    // What an unexplained stretch says about a missing origin, by the error rate that its base qualities announce:
+    // measured, it is worth 5.5 nats where they are good and nothing from 13 % on, where bursts of noise look the
+    // same.
+    static double clean(double error) { return std::max(0.0, 1 - error / 0.13); }
+    // Odds of a missing origin after n substitutions on `kb` thousand bases, and `extra` units of distance of other
+    // kinds: an average over all distances that could have led to this count.
+    static double missing(const Scale& s, double n, double kb, double extra) {
+        const double m = kb * 1000 * s.unit, least = s.base / s.unit;
+        double w = 0, b = 0;
+        for (int j = -16; j < 32; ++j) {
+            static const auto X = [] {
+                std::array<double, 48> t{};
+                for (int k = 0; k < 48; ++k) t[size_t(k)] = std::exp2(0.5 * (k - 16));
+                return t;
+            }();
+            const double x = X[size_t(j + 16)], p = std::exp(n * std::log(x * m / std::max(n, 1e-9)) - x * m + n) * x,
+                         y = std::max(0.0, x - least) + extra + HALF;
+            w += p / (y * y * y);
+            b += p;
+        }
+        const double lost = 18 + 90 / std::max(kb, 1e-3);
+        return w > 0 ? b / w / (lost * lost * lost) : 1e9;
+    }
+    static std::array<float, 256> real(const Scale& s) {
+        std::array<float, 256> t{};
+        const double r = s.base + 1.25 * s.unit;
+        for (int q = 0; q < 256; ++q)
+            t[size_t(q)] = float(1 / (1 + (q == 255 ? 1e-3 : std::pow(10.0, -0.1 * q)) / r));
+        return t;
+    }  // chance that a mismatch is a difference between genomes and not an error
+};
+
+struct Query {
+    i32 n = 0;
+    bool flip = false, has_n = false;
+    u64 hash = 0;
+    std::vector<u8> code, qual;  // canonical orientation
+    std::vector<u64> F, R, NF;
+    std::vector<i32> next_n, prev_n;
+    static constexpr int PADW = 2;
+    const u64* f() const { return F.data() + PADW; }
+    const u64* r() const { return R.data() + PADW; }
+    i32 room_right(i32 q) const {
+        return has_n ? next_n[size_t(q)] - q : n - q;
+    }  // bases before the next N or the end
+    i32 room_left(i32 q) const { return has_n ? q - prev_n[size_t(q)] : q; }
+
+    void set(std::string_view s, std::string_view ql) {
+        n = i32(s.size());
+        code.resize(size_t(n) + 64);
+        qual.resize(size_t(n));
+        has_n = false;
+        flip = false;
+        const auto& T = code_table();
+        for (i32 i = 0; i < n; ++i) {
+            const u8 a = T[u8(s[size_t(i)])], z = T[u8(s[size_t(n - 1 - i)])], b = z > 3 ? 4 : u8(3 - z);
+            if (a != b) {
+                flip = b < a;
+                break;
+            }
+        }
+        const size_t W = size_t(n) / 32 + 2 + 2 * PADW;
+        F.assign(W, 0);
+        R.assign(W, 0);
+        u64* const w = F.data() + PADW;
+        i32 i = 0;
+#ifdef __AVX2__
+        const __m256i three = _mm256_set1_epi8(3), up = _mm256_set1_epi8(char(0xDF)), one = _mm256_set1_epi8(1);
+        const __m256i turn =
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
+        u32 odd = 0;
+        for (; i + 32 <= n;
+             i += 32) {  // letter -> (letter >> 1) & 3 gives A0 C1 T2 G3; x ^ (x >> 1) puts them in order
+            __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s.data() + (flip ? n - 32 - i : i)));
+            if (flip) c = _mm256_permute2x128_si256(_mm256_shuffle_epi8(c, turn), _mm256_shuffle_epi8(c, turn), 1);
+            const __m256i C = _mm256_and_si256(c, up);
+            __m256i x = _mm256_and_si256(_mm256_srli_epi16(C, 1), three);
+            x = _mm256_xor_si256(x, _mm256_and_si256(_mm256_srli_epi16(x, 1), one));
+            const __m256i ok =
+                _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(C, _mm256_set1_epi8('A')),
+                                                _mm256_cmpeq_epi8(C, _mm256_set1_epi8('C'))),
+                                _mm256_or_si256(_mm256_cmpeq_epi8(C, _mm256_set1_epi8('G')),
+                                                _mm256_or_si256(_mm256_cmpeq_epi8(C, _mm256_set1_epi8('T')),
+                                                                _mm256_cmpeq_epi8(C, _mm256_set1_epi8('U')))));
+            if (flip) x = _mm256_xor_si256(x, three);
+            const u32 bad = ~u32(_mm256_movemask_epi8(ok));
+            odd |= bad;
+            if (bad) x = _mm256_blendv_epi8(_mm256_set1_epi8(4), x, ok);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(code.data() + i), x);
+            if (bad) x = _mm256_and_si256(x, ok);
+            w[i >> 5] = _pdep_u64(u32(_mm256_movemask_epi8(_mm256_slli_epi16(x, 7))), ODD) |
+                        _pdep_u64(u32(_mm256_movemask_epi8(_mm256_slli_epi16(x, 6))), ODD << 1);
+        }
+        has_n = odd != 0;
+#endif
+        for (; i < n; ++i) {
+            const u8 a = T[u8(s[size_t(flip ? n - 1 - i : i)])], b = a > 3 ? 4 : flip ? u8(3 - a) : a;
+            code[size_t(i)] = b;
+            has_n |= b > 3;
+            w[i >> 5] |= u64(b & 3) << (2 * (i & 31));
+        }
+        std::fill(code.begin() + n, code.end(), u8(4));
+        if (ql.empty() || ql == "*") std::fill(qual.begin(), qual.end(), u8(255));
+        else {
+            i = 0;
+#ifdef __AVX2__
+            const __m256i base = _mm256_set1_epi8(33);
+            for (; i + 32 <= n; i += 32) {
+                __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql.data() + (flip ? n - 32 - i : i)));
+                if (flip)
+                    c = _mm256_permute2x128_si256(_mm256_shuffle_epi8(c, turn), _mm256_shuffle_epi8(c, turn), 1);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(qual.data() + i), _mm256_sub_epi8(c, base));
+            }
+#endif
+            for (; i < n; ++i) qual[size_t(i)] = u8(ql[size_t(flip ? n - 1 - i : i)] - 33);
+        }
+        NF.clear();
+        hash = 0x5EED;
+        for (i = 0; i < n; i += 32) {
+            hash = mix64(hash ^ w[i >> 5]);
+            u64 x = rc32(get32(w, i64(n) - 32 - i));
+            if (n - i < 32) x &= low_bases(n - i);
+            R[size_t(i >> 5) + PADW] = x;
+        }
+        hash = mix64(hash ^ u64(n));
+        if (has_n) {  // an N is an A in the words and is masked wherever it could count
+            NF.assign(W, 0);
+            next_n.assign(size_t(n) + 1, n);
+            prev_n.assign(size_t(n) + 1, 0);
+            for (i = n; i--;) next_n[size_t(i)] = code[size_t(i)] > 3 ? i : next_n[size_t(i) + 1];
+            for (i = 0; i < n; ++i) {
+                prev_n[size_t(i) + 1] = code[size_t(i)] > 3 ? i + 1 : prev_n[size_t(i)];
+                if (code[size_t(i)] > 3) NF[size_t(i >> 5) + PADW] |= 1ULL << (2 * (i & 31));
+            }
+        }
+    }
+};
+
+// The path of an alignment follows one law for all reads: differences between a read and the reference are mostly
+// differences between two genomes, and reads that carry the same difference must show it in the same way. A mismatch
+// costs 10 bits, a gap 12 bits and 4 per base, or 52 bits and 2 per base.
+#ifdef STADIA_TUNE
+inline Pen tuned() {
+    Pen p{10, 12, 5, 52, 3};
+    if (const char* e = std::getenv("STADIA_PATH"))
+        std::sscanf(e, "%d,%d,%d,%d,%d", &p.x, &p.o1, &p.e1, &p.o2, &p.e2);
+    return p;
+}
+inline const Pen PATH = tuned();
+#else
+constexpr Pen PATH{10, 12, 5, 52, 3};
+#endif
+
+struct Rates {  // what the read says about itself (Krichevsky-Trofimov estimates); used to weigh places, not to
+                // choose paths
+    double sub = 0.01, gap = 0.003;
+    int clip = 0;
+    std::array<double, 256> hit{}, miss{};
+    std::array<double, 64> shut{};
+    void set(double nsub, double ngap, double n, double called,
+             double least) {  // called: mismatches that the base qualities announce; least: what separates two genomes
+                              // at an average locus, for a read without differences at one says little about the next
+        sub = std::min(0.3, std::max(least, (std::max(0.0, nsub - called) + 0.5) / (n + 1)));
+        gap = std::min(0.2, (ngap + 0.5) / (n + 1));
+        for (int q = 0; q < 256; ++q) {
+            const double mu = std::min(0.75, sub + (q == 255 ? 0.0 : std::pow(10.0, -0.1 * q)));
+            hit[size_t(q)] = 2 + std::log2(1 - mu);
+            miss[size_t(q)] = std::log2(4 * mu / 3);
+        }
+        for (size_t g = 1; g < shut.size(); ++g)
+            shut[g] =
+                -std::log2(gap * 0.75 * std::pow(0.25, double(g) - 1) + std::exp2(-Law::gap(Law::GERM, double(g))));
+    }
+    double gap_cost(double g) const {
+        return g < 64 ? shut[size_t(g)] : Law::gap(Law::GERM, g);
+    }  // sequencing errors are short, differences between genomes follow 1/g^2
+};
+
+struct Frag {
+    i32 q, n;
+    i64 o;
+    u32 txt;
+    i32 up;
+    double f;
+    bool used;
+};  // read [q,q+n) = text txt [o,o+n); txt = 2 * contig + reverse
+struct Aln {
+    u32 txt = 0;
+    i32 q0 = 0, q1 = 0;
+    i64 o0 = 0, o1 = 0;
+    Ops ops;
+    double S = 0;
+    int nm = 0;
+    u32 line = 0;  // line: chain and number of the piece in it
+    // A stretch that does not follow the rates of the read: a noisy copy worth llr bits, or (llr = 0) unrelated. The
+    // true origin of a read differs from it as little as its other parts do, so a noisy copy is shown as an alignment
+    // but says nothing about where the read comes from.
+    struct Odd {
+        i32 qa, qb;
+        i64 oa, ob;
+        double llr;
+    };
+    double similar() const {
+        double t = 0;
+        for (const auto& e : odd) t += std::max(0.0, e.llr);
+        return t;
+    }
+    std::vector<Odd> odd;
+    std::vector<Ev> ev;
+    std::vector<std::pair<i32, i64>>
+        run;  // differences with their price, starts of the matched stretches; filled by score()
+    double prior =
+        0;  // bits against this being the origin: how much better `a distant relative` explains the whole of it
+    i64 at(i32 q) const {
+        auto z = std::upper_bound(run.begin(), run.end(), q, [](i32 x, const auto& r) { return x < r.first; });
+        if (z != run.begin()) --z;
+        return z->second + (q - z->first);
+    }  // text position of a read base
+};
+// Why a place might be wrong. kin: odds that it is a relative of the origin; gone: odds that the origin is missing
+// from the reference; gap: how much further away the next place is; far: how far this one (distances, see Doubt);
+// elsewhere: chance of another place if the read comes from this very reference.
+struct Rival {
+    double t = 1e9, more = 1e3, kb = 1, less = 0, own = 0, kb0 = 1;
+};  // of a pair: see Pairer::rival
+struct Trust {
+    double kin = 0, gone = 0, gap = 1e3, far = 0, elsewhere = 0;
+    Rival pair;
+    double odds() const { return kin + gone; }
+    // The odds behind MAPQ. Callers weigh haplotypes by it, and a haplotype must not lose weight for differing from
+    // the reference: as a plain chance of being wrong, which grows with the differences, MAPQ loses true variants. So
+    // it says how far away the next place is: what separates two people at one place follows an exponential law (the
+    // age of their common ancestor), so the copy of this person lies beyond the next place with a chance of exp(-gap
+    // / PASS). A missing origin counts only where nothing else is left, at odds around SURE, some 20 % away: below
+    // that lie the old haplotypes of the MHC, which no caller must lose. And MAPQ is never higher than what the
+    // places of this reference allow.
+    static constexpr double PASS = 1.36, SURE = 1000;
+    double mapq_odds() const {
+        const double g = gone / SURE;
+        return std::max(std::exp(-std::max(0.0, gap) / PASS) + g * g * g,
+                        elsewhere >= 1 ? 1e9 : elsewhere / (1 - elsewhere));
+    }
+};
+struct Segment {
+    Aln a;
+    double err = 1, odds = 1e9;
+    double second = 0;
+    bool main = false, doubt = false, joined = false;
+    Trust trust;
+};  // err: chance that it lies at the wrong place; odds: what MAPQ is made of
+
+class Aligner {
+public:
+    static constexpr int BAND = 10;
+    static constexpr i64 MAXGAP = 1 << BAND,
+                         LONGGAP =
+                             100000;  // gaps inside a chain (longer ones are junctions between segments, decided by
+                                      // the bases); gaps, and stretches replaced by other sequence, inside a record
+    static constexpr int LOOK = 32, CAP = 32, DEEP = 512;
+    Aligner(const Genome& g, const Index& ix, const Tandem& td, const Context& cx)
+        : g_(g), ix_(ix), td_(td), cx_(cx), place_(std::log2(2.0 * double(g.known))), far_(Law::JUNCTION + place_) {
+        slots_.resize(1024);
+    }
+
+    const Query& query() const { return Q_; }
+    double place_bits() const { return place_; }
+    // A read that belongs here but ends to fit at some base has a junction there. The score of a place pays for the choice
+    // of the base only; against "this read belongs nowhere" the junction itself has to be paid for, too. Otherwise the
+    // matches of 25 bases that chance provides would be believed, with the rest of the read left unexplained.
+    double broken(i32 q0, i32 q1) const { return ((q0 > 0) + (q1 < Q_.n)) * std::max(0.0, Law::JUNCTION - rate_.clip); }
+    void set_scale(const Scale& s) {
+        scale_ = s;
+        real_ = Doubt::real(s);
+    }
+    const Scale& scale() const { return scale_; }
+    double real(const Aln& a) const {
+        double c = 0;
+        for (const Ev& e : a.ev) c += e.sub ? double(real_[Q_.qual[size_t(e.q)]]) : 1;
+        return c;
+    }  // differences that are no sequencing errors
+    // What a placed read says about the distance between the sample and the reference: for every window of its main
+    // segment, the log likelihood of each rate of a grid.
+    void observe(const std::vector<Segment>& seg, std::vector<Rates1>& out) const {
+        for (const Segment& s : seg) {
+            if (!s.main || s.trust.elsewhere > 1e-3) continue;
+            Aln a = s.a;
+            differences(a);
+            const i32 n = std::max(1, (a.q1 - a.q0 + Rates1::WINDOW / 2) / Rates1::WINDOW);
+            size_t e = 0, o = 0;
+            for (i32 w = 0; w < n; ++w) {
+                const i32 x = a.q0 + i32(i64(a.q1 - a.q0) * w / n), y = a.q0 + i32(i64(a.q1 - a.q0) * (w + 1) / n);
+                Rates1 r;
+                double len = y - x;
+                std::array<double, Rates1::N> l{};
+                for (; o < a.odd.size() && a.odd[o].qa < y; ++o)
+                    len -= std::min(y, a.odd[o].qb) - std::max(x, a.odd[o].qa);
+                for (; e < a.ev.size() && a.ev[e].q < y; ++e)
+                    if (const Ev& v = a.ev[e];
+                        v.sub && std::none_of(a.odd.begin(), a.odd.end(),
+                                              [&](const Aln::Odd& z) { return v.q >= z.qa && v.q < z.qb; })) {
+                        const double err = phred()[Q_.qual[size_t(v.q)]];
+                        for (int j = 0; j < Rates1::N; ++j) l[size_t(j)] += std::log(Rates1::rate(j) + err);
+                    }
+                if (len < 50) continue;
+                for (int j = 0; j < Rates1::N; ++j) l[size_t(j)] -= Rates1::rate(j) * len;
+                const double top = *std::max_element(l.begin(), l.end());
+                for (int j = 0; j < Rates1::N; ++j) r.like[size_t(j)] = float(std::exp(l[size_t(j)] - top));
+                out.push_back(r);
+            }
+        }
+    }
+    u64 text_begin(u32 txt) const {
+        const Contig& c = g_.ctg[txt >> 1];
+        return txt & 1 ? 2 * g_.G - c.off - c.len : c.off;
+    }
+    i64 text_len(u32 txt) const { return i64(g_.ctg[txt >> 1].len); }
+    static bool against(u32 txt) {
+        return txt & 1;
+    }  // the text runs against the reference as it is written: of equal paths the one with its gaps further left is
+       // taken, as VCF and SAM want it
+    bool turned(u32 txt) const {
+        return g_.ctg[txt >> 1].flip != bool(txt & 1);
+    }  // the text runs against the direction in which ties between different paths are broken on this contig
+
+    struct Unlisted {
+        double most, like, count;
+        double log2() const { return count > 0 ? std::min(most, like) + std::log2(count) : -1e9; }
+    };  // bits that one of them can have at most, bits that it is likely to have, their number
+
+    // The segments of the read in read order (canonical frame); empty if the read is better explained without the
+    // reference.
+    std::vector<Segment> single(std::string_view seq, std::string_view qual) {
+        read(seq, qual);
+        single_ = true;
+        for (int cap = CAP;;) {
+            auto p = places(cap);
+            if (p.empty()) return {};
+            if (alone_) {
+                std::vector<Segment> s(1);
+                s[0].a = std::move(p[0]);
+                s[0].main = true;
+                differences(s[0].a);
+                s[0].trust = misplaced(s[0].a, 0, {}, true);
+                s[0].err = s[0].trust.odds() / (1 + s[0].trust.odds());
+                s[0].odds = s[0].trust.mapq_odds();
+                return s;
+            }
+            const bool open = unseen(p[0].q0, p[0].q1, p).log2() - p[0].S > -20;  // could an unlisted place matter?
+            if (cap < DEEP && poor(p)) cap *= 4;  // where it comes from may not have been listed
+            else if (cap < DEEP && open && deeper(DEEP)) cap = DEEP;
+            else return resolve(p);
+        }
+    }
+    // A seed lists the place where the read comes from if no error of the sequencer lies within the bases that a listed place
+    // has to share. In a unique stretch that is the length of a seed, in a repeat far more, and in a noisy read most seeds
+    // then miss it. If that is so, and the best place falls short of what the qualities promise by more than chance and the
+    // differences between people explain, the origin may well be missing and longer lists are needed: they ask for shorter
+    // matches. Where most seeds are free of errors, longer lists would only add places that fit worse.
+    bool poor(const std::vector<Aln>& p) {
+        const Unlisted u = unseen(0, Q_.n, p);  // sorts cert_ by the end of the stretch
+        if (u.count <= 0 || u.most <= p[0].S) return false;
+        double fit = 0, errors = 0;
+        std::vector<double> sum(size_t(Q_.n) + 1, 0.0);
+        for (i32 q = 0; q < Q_.n; ++q) {
+            const u8 x = Q_.qual[size_t(q)];
+            const double e = x == 255 ? 0.0 : phred()[x];
+            fit += (1 - e) * rate_.hit[x] + e * rate_.miss[x];
+            errors += e;
+            sum[size_t(q) + 1] = errors;
+        }
+        if (p[0].S >= fit - (rate_.hit[255] - rate_.miss[255]) * (std::sqrt(errors) + 1 + (scale_.base + scale_.unit) * Q_.n)) return false;
+        double good = 0;  // seeds that no error has hit
+        i32 last = 0;
+        int all = 0;
+        for (const Cert& c : cert_)  // stretches that do not overlap
+            if (c.a >= last) {
+                good += std::exp(sum[size_t(c.a)] - sum[size_t(c.b)]);
+                last = c.b;
+                ++all;
+            }
+        return 2 * good < all;
+    }
+    void read(std::string_view seq, std::string_view qual) {
+        Q_.set(seq, qual);
+        known_.clear();
+        look_.clear();
+        single_ = generous_ = false;
+    }
+    // Every place of every stretch of the read that is worth considering, best first; each seed lists its `cap`
+    // longest matches. A place that a seed has not listed differs from the read inside that seed, so a sample of
+    // seeds, somewhat more of them than the read has differences, proves that nothing better was missed. If no place
+    // stands out, the sample is made four times denser, until all seeds have been looked up.
+    std::vector<Aln> places(int cap) {
+        listed_ = cap;
+        alone_ = false;
+        std::vector<Aln> p;
+        i32 step = sample(0, Q_.n);
+#ifdef STADIA_TUNE
+        static const bool FULL = std::getenv("STADIA_DENSE") != nullptr;
+        if (FULL) step = 1;
+#endif
+        for (;; step /= 4) {
+            dense_ = step < 24;
+            reach_ = dense_ ? MAXGAP : 1 << 20;
+            aside_.clear();
+            seeds(0, Q_.n, dense_ ? 1 : step, cap, true, dense_ ? nullptr : &aside_);
+            for (int turn = 0; turn < 2;
+                 ++turn) {  // seeds with many places are looked at only if the others do not suffice
+                if (turn) {
+                    if (aside_.empty()) break;
+                    for (const Seed& x : aside_) resolve_seed(x, cap);
+                }
+                if (!dense_ && cert_.size() < 4) continue;
+                rated_ = false;
+                fragments();
+                chains();
+                p = compete();
+                if (alone_) return p;
+                if (!rated_) set_rates(0, 0, Q_.n);
+                order(p);
+                if (dense_ || (sample_ > 60 + place_ && !p.empty())) return p;
+            }
+        }
+    }
+    // Distance between the seeds of a sample of read [a,b). An origin shows itself in every seed that no error has
+    // hit; the sample is large enough to expect 32 such seeds, by what the base qualities announce, and never leaves
+    // more than WIDE bases without a seed.
+    static constexpr i32 WIDE = 400;
+    i32 sample(i32 a, i32 b) {
+        double errors = 0.002 * (b - a);
+        for (i32 q = a + 8; q < b; q += 16)
+            errors += Q_.qual[size_t(q)] == 255 ? 0.05 : 16 * phred()[Q_.qual[size_t(q)]];
+        intact_ = std::exp(-ix_.k * std::min(0.2, errors / std::max(1, b - a)));
+        return i32(std::min(double(WIDE), (b - a) * intact_ / 32));
+    }
+    // Places inside a window of one text. The window is small, so shorter seeds are already specific: their length
+    // follows from the same rule.
+    // Only places of `floor` bits and more are of interest: disjoint stretches of the read that occur nowhere in the window
+    // hold a difference each, which mostly says at once that there is none.
+    std::vector<Aln> nearby(u32 txt, i64 a, i64 b, double floor) {
+        a = std::max<i64>(a, 0);
+        b = std::min(b, text_len(txt));
+        std::vector<Aln> out;
+        const int k = Index::seed_length(2.0 * double(std::max<i64>(b - a, 1)));
+        if (b - a < k || Q_.n < k) return out;
+        const u64 T = text_begin(txt), mask = low_bases(k);
+        constexpr size_t HB = 11;
+        near_.assign(size_t(1) << HB, -1);
+        next_.assign(size_t(Q_.n), -1);
+        for (i32 q = Q_.n - k; q >= 0; --q)
+            if (Q_.room_right(q) >= k) {
+                const size_t h = mix64(get32(Q_.f(), q) & mask) >> (64 - HB);
+                next_[size_t(q)] = near_[h];
+                near_[h] = q;
+            }
+        frag_.clear();
+        diag_.assign(size_t(b - a) + size_t(Q_.n) + 1, -1);
+        met_.assign(size_t(Q_.n), 0);
+        for (i64 o = a; o + k <= b; o += 32) {
+            const u64 w0 = g_.text32(i64(T) + o), w1 = g_.text32(i64(T) + o + 32);
+            for (int j = 0; j < 32 && o + j + k <= b; ++j) {
+                const u64 w = (j ? (w0 >> (2 * j)) | (w1 << (64 - 2 * j)) : w0) & mask;
+                for (i32 q = near_[mix64(w) >> (64 - HB)]; q >= 0; q = next_[size_t(q)]) {
+                    if ((get32(Q_.f(), q) & mask) != w) continue;
+                    met_[size_t(q)] = 1;
+                    const i64 x = o + j;
+                    i64& last = diag_[size_t(x - a + Q_.n - q)];  // end of the last fragment on this diagonal
+                    if (last >= x + k) continue;
+                    if (!g_.in_segment(T + u64(x))) continue;
+                    const auto P = g_.locate(T + u64(x));
+                    if (T + u64(x) + u64(k) > P.end) continue;
+                    const i32 r = same_right(q + k, T + u64(x) + u64(k), P.end), l = same_left(q, T + u64(x), P.beg);
+                    frag_.push_back({q - l, k + l + r, x - l, txt, -1, 0, false});
+                    last = x + k + r;
+                }
+            }
+        }
+        if (frag_.empty()) return out;
+        double most = fall(0, Q_.n);
+        for (i32 q = 0; q + k <= Q_.n && most >= floor;)
+            if (met_[size_t(q)] || Q_.room_right(q) < k) ++q;
+            else {
+                double least = std::min(rate_.shut[1], fall(q, q + k));
+                for (i32 i = q; i < q + k; ++i) least = std::min(least, rate_.hit[Q_.qual[size_t(i)]] - rate_.miss[Q_.qual[size_t(i)]]);
+                most -= std::max(0.0, least);
+                q += k;
+            }
+        if (most < floor) return out;
+        order_fragments();
+        chains();
+        return compete();
+    }
+    Unlisted unlisted(const std::vector<Aln>& p) { return unseen(0, Q_.n, p); }
+    // Listing this many places per seed would leave some seed with nothing unlisted that matches in full. In a long
+    // read the seeds check each other.
+    bool deeper(int cap) const { return few_ <= u64(cap) && cert_.size() * size_t(cap) <= 1 << 15; }
+    const Rates& rates() const { return rate_; }
+    i64 path_score(
+        const Aln& A) const {  // the path law; beyond 64 bases a gap costs only what its length is surprising
+        i64 s = 0, gaps = 0;
+        for (const auto& e : A.ops)
+            if (e.c == 'M') s += 2 * i64(e.n);
+            else {
+                s -= e.n <= 64 ? gap_pen(PATH, e.n) - i64(e.n) : gap_pen(PATH, 64) - 64 + i64(2 * lg(i64(e.n)) - 12);
+                gaps += e.n;
+            }
+        return s - PATH.x * (A.nm - gaps);
+    }
+    bool inside(u64 a, u64 b) const {
+        if (a >= b) return true;
+        const auto P = g_.locate(a);
+        return g_.in_segment(a) && b <= P.end;
+    }
+    double far_bits() const { return far_; }
+
+private:
+    using Span = std::pair<i32, i32>;
+    const Genome& g_;
+    const Index& ix_;
+    const Tandem& td_;
+    const Context& cx_;
+    const double place_, far_;
+    Scale scale_;
+    std::array<float, 256> real_ = Doubt::real(Scale{});
+    Query Q_;
+    Reach reach_out_;
+    Grid grid_;
+    Rates rate_;
+    struct Seed {
+        i32 q, room;
+        bool rc;
+        u64 w, lo, hi;
+    };
+    struct Hit {
+        i32 q;
+        u64 t;
+    };
+    struct Cert {
+        i32 a, b;
+        u64 left;
+        i32 q;
+    };  // a place not listed for the seed at q differs from the read somewhere in [a,b)
+    struct Slot {
+        i64 d = 0;
+        i32 f = 0;
+        u32 epoch = 0;
+    };
+    struct Chain {
+        std::vector<i32> fr;
+        double f;
+        i32 q0, q1;
+        u32 txt;
+        i64 o0, o1;
+        i32 got = 0, of = 0;
+    };            // got, of: seeds of the sample that it explains and spans
+    struct Kin {  // a place that seeds point to: the seeds that it explains, each with its diagonal
+        u32 txt;
+        i32 q0, q1;
+        double fare;
+        std::vector<i32> at;
+        std::vector<i64> line;
+        i64 near(i32 q) const {
+            if (at.empty()) return line[0];
+            const size_t i = size_t(std::lower_bound(at.begin(), at.end(), q) - at.begin());
+            return line[i == at.size() || (i && q - at[i - 1] < at[i] - q) ? i - 1 : i];
+        }  // the diagonal around read position q: on a chromosome it drifts by thousands of bases
+        bool same(u32 t, i64 d, i32 q) const { return t == txt && std::abs(near(q) - d) < 1000; }
+    };
+    struct Look {
+        std::vector<i32> seed;
+        std::vector<float> wide;
+        double left = 0, errors = 0;
+        std::vector<Kin> kin;
+    };
+    std::vector<Look>
+        look_;  // one search: its seeds, within how many bases the places that a seed does not list leave the read,
+                // how many these typically are, expected sequencing errors per base, what was found
+    std::vector<Seed> seed_;
+    std::vector<Hit> hit_;
+    std::vector<Cert> cert_;
+    struct Level {
+        i32 q, room;
+        u64 left;
+    };
+    std::vector<Level> level_;  // seeds that have more places, equally good, than are listed
+    u64 few_ = 0, over_ = 0;
+    std::vector<Slot> slots_;
+    u32 epoch_ = 0;
+    struct Band {
+        u64 key = 0;
+        i32 last = -1, top = -1;
+        u32 epoch = 0;
+    };
+    std::vector<Band> band_;
+    struct Member {
+        u32 txt;
+        i32 i;
+        i64 d;
+    };
+    std::vector<Member> group_;  // fragments by neighbourhood
+    std::vector<i32> prev_;
+    u32 bepoch_ = 0;
+    std::vector<Frag> frag_;
+    std::vector<Chain> chain_;
+    std::vector<u64> pick_, qw_, tw_, tm_, qm_;
+    Ops tmp_;
+    std::vector<i32> near_, next_;
+    std::vector<u8> met_;
+    std::vector<i64> diag_;
+    std::vector<u8> taken_;
+    bool dense_ = true, alone_ = false, single_ = false;
+    i64 reach_ = MAXGAP;
+    std::vector<Seed> aside_;
+    std::vector<i32> start_;
+    std::vector<double> value_;
+    double sample_ = 0;
+    std::vector<double> cover_;
+    int listed_ = CAP;
+    Mosaic mos_;
+    using Losses = std::vector<std::pair<i32, double>>;
+    Losses rival_, base_;
+    double intact_ = 1, spent_ = 0;
+    i32 seen_from_ = 0, seen_to_ = 0;
+    bool dropped_ = false, inner_ = false, outside_ = false, enough_ = false, cut_ = false, stray_ = false;
+    size_t crowd_ = 0;
+    bool generous_ = false; /* noisy stretches count for what they are worth */
+    std::vector<double> earn_;
+    std::vector<float> known_;
+    std::vector<i32> seen_;
+    bool rated_ = false;
+
+    // ---------------------------------------------------------------- seeds
+    // Looks up seeds of read [lo,hi): the first sampled k-mer of every `stride` bases, or all of them if the stride
+    // is 1. Each lists its `cap` longest matches. Seeds with many places cost much and tell little; with `later` they
+    // are put aside.
+    void seeds(i32 lo, i32 hi, i32 stride, int cap, bool fresh, std::vector<Seed>* later = nullptr) {
+        STADIA_CLOCK(seeds);
+        if (fresh) {
+            hit_.clear();
+            cert_.clear();
+            level_.clear();
+            few_ = ~0ULL;
+            over_ = 0;
+        }
+        seed_.clear();
+        const int k = ix_.k;
+        if (hi - lo < k) return;
+        auto add = [&](i64 q, bool rc) {
+            Seed s;
+            s.q = i32(q);
+            s.rc = rc;
+            s.room = rc ? Q_.room_left(i32(q) + k) : Q_.room_right(i32(q));
+            u64 w = rc ? get32(Q_.r(), Q_.n - k - q) : get32(Q_.f(), q);
+            if (s.room < 32) w &= low_bases(s.room);
+            s.w = rev2(w);
+            s.lo = s.hi = 0;
+            seed_.push_back(s);
+            return false;
+        };
+        if (stride <= 1)
+            scan_syncmers(Q_.code.data() + lo, hi - lo, k, ix_.s, [&](i64 q, bool rc) { return add(lo + q, rc); });
+        else
+            for (i64 at = lo; at + k <= hi;) {
+                bool rc = false;
+                const i64 to = std::min<i64>(at + stride, hi - k + 1),
+                          q = first_syncmer(Q_.code.data(), hi, at, to, k, ix_.s, rc);
+                if (q < to) add(q, rc);
+                at = to;
+            }
+        constexpr size_t B = 32;
+        const int sh = 64 - 2 * ix_.p;
+        for (size_t a = 0; a < seed_.size(); a += B) {
+            const size_t b = std::min(seed_.size(), a + B);
+            for (size_t i = a; i < b; ++i) __builtin_prefetch(&ix_.off[seed_[i].w >> sh]);
+            for (size_t i = a; i < b; ++i) {
+                auto& s = seed_[i];
+                const u64 x = s.w >> sh;
+                s.lo = ix_.start(x);
+                s.hi = ix_.start(x + 1);
+                __builtin_prefetch(&ix_.ent[s.lo]);
+            }
+            for (size_t i = a; i < b; ++i)
+                if (later && seed_[i].hi - seed_[i].lo > 512) later->push_back(seed_[i]);
+                else resolve_seed(seed_[i], cap, later);
+        }
+    }
+    i32 match_text(const Seed& s, u64 t,
+                   i32 from) const {  // length of the match of the read's text from the seed on with the text at t
+        const auto P = g_.locate(t);
+        const i32 lim = i32(std::min<i64>(s.room, i64(P.end - t)));
+        const u64* a = s.rc ? Q_.r() : Q_.f();
+        const i32 q = s.rc ? Q_.n - ix_.k - s.q : s.q;
+        for (i32 d = from; d < lim; d += 32) {
+            const u64 x = get32(a, q + d) ^ g_.text32(i64(t) + d);
+            if (x) return std::min(lim, d + (std::countr_zero(x) >> 1));
+        }
+        return lim;
+    }
+    void resolve_seed(const Seed& s, int cap, std::vector<Seed>* later = nullptr) {
+        STADIA_CLOCK(resolve_seed);
+        const int k = ix_.k, p = ix_.p, kb = ix_.kb, tb = ix_.tb, low = 2 * (kb - (k - p));
+        const u64 ctx = (s.w << (2 * p)) >> (64 - 2 * kb), a0 = (ctx >> low) << low, a1 = a0 + (1ULL << low);
+        const u64* E = ix_.ent.data();
+        auto cut = [&](u64 lo, u64 hi, auto&& pred) {
+            while (lo < hi) {
+                const u64 m = (lo + hi) / 2;
+                if (pred(m)) lo = m + 1;
+                else hi = m;
+            }
+            return lo;
+        };
+        const u64 x0 = cut(s.lo, s.hi, [&](u64 i) { return (E[i] >> tb) < a0; }),
+                  x1 = cut(x0, s.hi, [&](u64 i) { return (E[i] >> tb) < a1; });
+        const u64 c = x1 - x0;
+        if (later && c > 12) {
+            later->push_back(s);
+            return;
+        }
+        auto take = [&](u64 i) {
+            const u64 t = ix_.coord(E[i]);
+            hit_.push_back({s.q, s.rc ? 2 * g_.G - u64(k) - t : t});
+        };
+        auto err = [&](i32 depth,
+                       u64 left) {  // unlisted places leave the read within `depth` bases of the seed's start
+            if (depth > s.room) {  // they fit as well as the listed ones, up to the end of the read
+                level_.push_back({s.q, s.room, left});
+                return;
+            }
+            cert_.push_back(s.rc ? Cert{s.q + k - depth, s.q + k, left, s.q} : Cert{s.q, s.q + depth, left, s.q});
+        };
+        if (c <= u64(cap)) {
+            for (u64 i = x0; i < x1; ++i) take(i);
+            err(k, 0);
+            few_ = 0;
+            return;
+        }
+        auto lcp = [&](u64 i) -> i32 {
+            const u64 x = (E[i] >> tb) ^ ctx;
+            const i32 d = x ? p + ((std::countl_zero(x) - (64 - 2 * kb)) >> 1) : p + kb;
+            if (x)
+                return std::min(
+                    {d, s.room, i32(std::min<u64>(1u << 30, g_.locate(ix_.coord(E[i])).end - ix_.coord(E[i])))});
+            return match_text(s, ix_.coord(E[i]), std::min(d, s.room));
+        };
+        u64 y0 = cut(x0, x1, [&](u64 i) { return (E[i] >> tb) < ctx; });
+        const u64 y1 = cut(y0, x1, [&](u64 i) { return (E[i] >> tb) <= ctx; });
+        y0 = cut(y0, y1, [&](u64 i) {  // the text at i precedes the read's text
+            const u64 t = ix_.coord(E[i]);
+            const i32 d = match_text(s, t, std::min(p + kb, s.room));
+            if (d == s.room) return false;
+            if (d == i32(std::min<u64>(1u << 30, g_.locate(t).end - t))) return true;
+            const int qb = int((s.rc ? get32(Q_.r(), Q_.n - k - s.q + d) : get32(Q_.f(), s.q + d)) & 3);
+            return g_.base(t + u64(d)) < qb;
+        });
+        pick_.clear();
+        u64 up = y0, dn = y0;
+        i32 lu = up > x0 ? lcp(up - 1) : -1, ld = dn < x1 ? lcp(dn) : -1, cls = -1;
+        size_t first = 0;
+        i32 unseen = 0;
+        u64 full = 0;
+        for (;;) {
+            const i32 L = std::max(lu, ld);
+            if (L < 0) break;
+            if (pick_.size() == size_t(cap)) {
+                unseen = L;
+                if (L == cls) {
+                    if (first) pick_.resize(first);
+                    else {  // more equally good places than can be listed: a sample fixed by the read, in the order
+                            // of the text around them
+                        const u64 a = cut(x0, up, [&](u64 i) { return lcp(i) < cls; }),
+                                  b = cut(dn, x1, [&](u64 i) { return lcp(i) >= cls; });
+                        full = b - a;
+                        pick_.clear();
+                        for (int i = 0; i < cap; ++i) pick_.push_back(a + (Q_.hash + u64(i)) % (b - a));
+                    }
+                }
+                break;
+            }
+            if (L != cls) {
+                cls = L;
+                first = pick_.size();
+            }
+            if (ld >= lu) {
+                pick_.push_back(dn++);
+                ld = dn < x1 ? lcp(dn) : -1;
+            } else {
+                pick_.push_back(--up);
+                lu = up > x0 ? lcp(up - 1) : -1;
+            }
+        }
+        for (u64 i : pick_) take(i);
+        few_ = std::min(few_, full);
+        err(unseen + 1, c - pick_.size());
+        if (unseen + 1 > s.room) over_ = std::max(over_, full);
+    }
+
+    // ---------------------------------------------------------------- exact-match fragments
+    void fragments() {
+        STADIA_CLOCK(fragments);
+        frag_.clear();
+        size_t want = std::bit_ceil(2 * hit_.size() + 16);
+        if (slots_.size() < want) slots_.assign(want, {});
+        const size_t mask = slots_.size() - 1;
+        ++epoch_;
+        const int k = ix_.k;
+        constexpr size_t AHEAD = 12;
+        for (size_t h = 0; h < hit_.size(); ++h) {
+            if (h + AHEAD < hit_.size()) {
+                const u64 t = hit_[h + AHEAD].t, x = t < g_.G ? t : 2 * g_.G - 1 - t;
+                __builtin_prefetch(&g_.pac[(x + Genome::PAD) >> 5]);
+            }
+            const i32 q = hit_[h].q;
+            const u64 t = hit_[h].t;
+            const i64 d = i64(t) - q;
+            size_t s = mix64(u64(d)) & mask;
+            while (slots_[s].epoch == epoch_ && slots_[s].d != d) s = (s + 1) & mask;
+            if (slots_[s].epoch == epoch_) {
+                const Frag& F = frag_[size_t(slots_[s].f)];
+                if (F.q <= q && F.q + F.n >= q + k) continue;
+            }
+            const auto P = g_.locate(t);
+            const i32 r = same_right(q + k, t + u64(k), P.end), l = same_left(q, t, P.beg);
+            slots_[s] = {d, i32(frag_.size()), epoch_};
+            frag_.push_back({q - l, k + l + r, i64(t - P.cbeg) - l, P.ctg * 2 + (P.rev ? 1u : 0u), -1, 0, false});
+        }
+        order_fragments();
+    }
+    i32 same_right(i32 q, u64 t, u64 end) const {  // matching bases from read q and text t on
+        const i32 lim = i32(std::min<i64>(Q_.room_right(q), i64(end) - i64(t)));
+        i32 r = 0;
+        while (r < lim) {
+            const u64 x = get32(Q_.f(), q + r) ^ g_.text32(i64(t) + r);
+            if (x) {
+                r += std::countr_zero(x) >> 1;
+                break;
+            }
+            r += 32;
+        }
+        return std::min(r, lim);
+    }
+    i32 same_left(i32 q, u64 t, u64 beg) const {  // matching bases before read q and text t
+        const i32 lim = i32(std::min<i64>(Q_.room_left(q), i64(t) - i64(beg)));
+        i32 l = 0;
+        while (l < lim) {
+            const u64 x = get32(Q_.f(), i64(q) - l - 32) ^ g_.text32(i64(t) - l - 32);
+            if (x) {
+                l += std::countl_zero(x) >> 1;
+                break;
+            }
+            l += 32;
+        }
+        return std::min(l, lim);
+    }
+    void order_fragments() {
+        std::sort(frag_.begin(), frag_.end(), [&](const Frag& a, const Frag& b) {
+            if (a.q != b.q) return a.q < b.q;
+            if (a.n != b.n) return a.n < b.n;
+            const u32 ra = g_.ctg[a.txt >> 1].rank, rb = g_.ctg[b.txt >> 1].rank;
+            return ra != rb ? ra < rb : a.o != b.o ? a.o < b.o : a.txt < b.txt;
+        });
+    }
+
+    // ---------------------------------------------------------------- chains
+    static double lg(i64 g) {
+        static const auto T = [] {
+            std::array<double, 4096> t{};
+            for (size_t i = 1; i < t.size(); ++i) t[i] = std::log2(double(i));
+            return t;
+        }();
+        return g < 4096 ? T[size_t(g)] : std::log2(double(g));
+    }
+    double link(const Frag& a, const Frag& b) const {
+        constexpr double
+            X = 8.2,
+            C = 9.1;  // a mismatch and a gap at a divergence of 1 %: fragments only propose places, bases decide
+        const i64 dq = i64(b.q) - (a.q + a.n), dt = b.o - (a.o + a.n);
+        const i64 ov = std::max<i64>(0, -std::min(dq, dt)), len = b.n - ov, g = std::abs(dq - dt),
+                  c = std::min(dq, dt) + ov;
+        if (len <= 0 || b.q <= a.q || b.o <= a.o || g > MAXGAP || c > reach_) return -1e18;
+        double v = 2.0 * double(len);
+        if (g) v -= C + 2 * lg(g);
+        if (c) {
+            const double m = double(std::min<i64>(c, 64)),
+                         e = std::max(2 * m - X * (1 + (m - 1) / 24) - 0.75 * double(std::max<i64>(0, c - 512)),
+                                      -(2 * C + 4 * lg(c)));
+            v += g > 64 ? std::min(e, 0.0) : e;
+        }
+        return v;
+    }
+    // The best predecessor of each fragment: among all of a small neighbourhood; in a large one among the most recent
+    // fragments within +-MAXGAP diagonals, the best-scoring one so far and the last one on the same diagonal. The latter
+    // two keep a chain together through repeats that shower the neighbourhood with fragments.
+    void chain_group(const Member* const g, const size_t N) {
+        double m1 = 0, m2 = 0;
+        i32 i1 = -1;  // the best fragment so far and the score of the second best
+        size_t mask = 0;
+        bool table = false;
+        auto find = [&](u64 key) -> Band& {
+            size_t s = mix64(key) & mask;
+            while (band_[s].epoch == bepoch_ && band_[s].key != key) s = (s + 1) & mask;
+            if (band_[s].epoch != bepoch_) band_[s] = {key, -1, -1, bepoch_};
+            return band_[s];
+        };
+        auto wide = [&](i64 b) { return u64(b) << 1; };
+        auto fine = [&](i64 d) { return u64(d) << 1 | 1; };
+        auto file = [&](i32 j) {
+            const Frag& b = frag_[size_t(j)];
+            const i64 db = b.o - b.q + Q_.n;
+            Band& B = find(wide((db >> BAND) + 1));
+            prev_[size_t(j)] = B.last;
+            B.last = j;
+            if (B.top < 0 || b.f >= frag_[size_t(B.top)].f) B.top = j;
+            find(fine(db)).last = j;
+        };
+        for (size_t z = 0; z < N; ++z) {
+            const i32 j = g[z].i;
+            Frag& b = frag_[size_t(j)];
+            b.f = 2.0 * b.n;
+            b.up = -1;
+            b.used = false;
+            int seen = 0;
+            const i64 db = b.o - b.q + Q_.n;
+            auto test = [&](i32 i) {
+                if (i < 0) return;
+                const Frag& a = frag_[size_t(i)];
+                if (std::abs((a.o - a.q + Q_.n) - db) > MAXGAP) return;
+                ++seen;
+                const double v = a.f + link(a, b);
+                if (v > b.f || (v == b.f && i > b.up)) {
+                    b.f = v;
+                    b.up = i;
+                }
+            };
+            test(i1);
+            if (b.up != i1 || i1 < 0 || b.f < m2 + 2.0 * b.n) {  // some other fragment could still be the better predecessor
+                if (N <= 96) {
+                    for (size_t y = z; y-- > 0;)
+                        if (const i32 i = g[y].i; i != i1 && frag_[size_t(i)].f + 2.0 * b.n > b.f) test(i);
+                } else {
+                    if (!table) {
+                        table = true;
+                        const size_t H = std::bit_ceil(4 * N);
+                        if (band_.size() < H) band_.assign(H, {});
+                        mask = band_.size() - 1;
+                        ++bepoch_;
+                        for (size_t y = 0; y < z; ++y) file(g[y].i);
+                    }
+                    const i64 m = (db >> BAND) + 1;
+                    i32 h[3], top[3];
+                    for (int e = 0; e < 3; ++e) {
+                        const Band& B = find(wide(m - 1 + e));
+                        h[e] = B.last;
+                        top[e] = B.top;
+                    }
+                    test(find(fine(db)).last);
+                    for (int e = 0; e < 3; ++e) test(top[e]);
+                    for (seen = 0; seen < LOOK;) {
+                        int e = 0;
+                        if (h[1] > h[e]) e = 1;
+                        if (h[2] > h[e]) e = 2;
+                        if (h[e] < 0) break;
+                        test(h[e]);
+                        h[e] = prev_[size_t(h[e])];
+                    }
+                }
+            }
+            if (table) file(j);
+            if (b.f >= m1) {
+                m2 = m1;
+                m1 = b.f;
+                i1 = j;
+            } else m2 = std::max(m2, b.f);
+        }
+    }
+    void chains(bool weigh = false) {
+        STADIA_CLOCK(chains);
+        chain_.clear();
+        const size_t N = frag_.size();
+        if (!N) return;
+        prev_.assign(N, -1);
+        // Fragments whose diagonals are far apart, or that lie on different texts, have nothing to do with each other: each
+        // neighbourhood is chained by itself.
+        group_.resize(N);
+        for (size_t i = 0; i < N; ++i) {
+            const Frag& f = frag_[i];
+            group_[i] = {f.txt, i32(i), f.o - f.q};
+        }
+        if (N > 1)
+            std::sort(group_.begin(), group_.end(), [](const Member& a, const Member& b) {
+                return a.txt != b.txt ? a.txt < b.txt : a.d != b.d ? a.d < b.d : a.i < b.i;
+            });
+        for (size_t a = 0; a < N;) {
+            size_t b = a + 1;
+            while (b < N && group_[b].txt == group_[a].txt && group_[b].d - group_[b - 1].d <= MAXGAP) ++b;
+            if (b - a == 1) {
+                Frag& f = frag_[size_t(group_[a].i)];
+                f.f = 2.0 * f.n;
+                f.up = -1;
+                f.used = false;
+            } else {
+                std::sort(group_.begin() + i64(a), group_.begin() + i64(b), [](const Member& x, const Member& y) { return x.i < y.i; });
+                chain_group(group_.data() + a, b - a);
+            }
+            a = b;
+        }
+        std::vector<i32> ord(N);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](i32 a, i32 b) {
+            return frag_[size_t(a)].f != frag_[size_t(b)].f ? frag_[size_t(a)].f > frag_[size_t(b)].f : a < b;
+        });
+        for (i32 e : ord) {
+            if (frag_[size_t(e)].used) continue;
+            Chain c;
+            double base = 0;
+            for (i32 i = e; i >= 0; i = frag_[size_t(i)].up) {
+                if (frag_[size_t(i)].used) {
+                    base = frag_[size_t(i)].f;
+                    break;
+                }
+                frag_[size_t(i)].used = true;
+                c.fr.push_back(i);
+            }
+            c.f = frag_[size_t(e)].f - base;
+            if (c.f < 2.0 * ix_.k) continue;
+            std::reverse(c.fr.begin(), c.fr.end());
+            const Frag &x = frag_[size_t(c.fr[0])], &y = frag_[size_t(e)];
+            c.q0 = x.q;
+            c.o0 = x.o;
+            c.q1 = y.q + y.n;
+            c.o1 = y.o + y.n;
+            c.txt = x.txt;
+            chain_.push_back(std::move(c));
+        }
+        if (!dense_) count_seeds(weigh);
+        std::stable_sort(chain_.begin(), chain_.end(), [](const Chain& a, const Chain& b) { return a.f > b.f; });
+    }
+
+    // With a sample of seeds, a place counts for the seeds that it explains. If it is the origin of the read, every
+    // seed without a sequencing error is found there; each seed that another place explains and this one does not is
+    // worth a difference, 10 bits, against it.
+    void count_seeds(bool weigh) {
+        std::sort(cert_.begin(), cert_.end(), [](const Cert& x, const Cert& y) { return x.q < y.q; });
+        start_.clear();
+        for (const auto& c : cert_) start_.push_back(c.q);
+        const i32 k = ix_.k;
+        value_.resize(start_.size());
+        for (size_t z = 0; z < start_.size(); ++z) value_[z] = weigh ? 10.0 * share(start_[z]) : 10.0;
+        for (Chain& c : chain_) {
+            i32 done = -1;
+            c.f = 0;
+            c.got = 0;
+            c.of = i32(std::upper_bound(start_.begin(), start_.end(), c.q1 - k) -
+                       std::lower_bound(start_.begin(), start_.end(), c.q0));
+            for (i32 z : c.fr) {
+                const Frag& f = frag_[size_t(z)];
+                for (auto a = std::lower_bound(start_.begin(), start_.end(), std::max(f.q, done));
+                     a != start_.end() && *a <= f.q + f.n - k; ++a) {
+                    ++c.got;
+                    done = *a + 1;
+                    c.f += value_[size_t(a - start_.begin())];
+                }
+            }
+        }
+        std::erase_if(chain_, [](const Chain& c) { return c.f <= 0; });
+    }
+    double share(i32 q) const {
+        return std::clamp(fall(q, q + ix_.k) / (2.0 * ix_.k), 0.0, 1.0);
+    }  // how much of its bits a seed is really worth
+    double message(const Chain& c) const {
+        double t = 0;
+        i32 at = 0;
+        for (i32 z : c.fr) {
+            const Frag& f = frag_[size_t(z)];
+            const i32 a = std::max(at, f.q);
+            if (f.q + f.n > a) {
+                t += fall(a, f.q + f.n);
+                at = f.q + f.n;
+            }
+        }
+        return t;
+    }  // bits of the exact matches of a chain
+
+    // ---------------------------------------------------------------- bases
+    // windows of the read and of a text, forward or read backwards from the end
+    void window(i32 q, i32 x, u32 txt, i64 o, i32 y, bool back, View& v) {
+        auto put = [&](std::vector<u64>& w, i32 len, auto&& word) {
+            w.resize(size_t(len) / 32 + 2);
+            for (size_t i = 0; i < w.size(); ++i) w[i] = i64(i) * 32 < len ? word(i64(i) * 32) : 0;
+        };
+        const u64 T = text_begin(txt);
+        const i64 L = text_len(txt);
+        if (!back) {
+            put(qw_, x, [&](i64 i) { return get32(Q_.f(), q + i); });
+            put(tw_, y, [&](i64 i) { return g_.text32(i64(T) + o + i); });
+        } else {
+            put(qw_, x, [&](i64 i) { return rev2(get32(Q_.f(), i64(q) + x - i - 32)); });
+            put(tw_, y, [&](i64 i) { return rev2(g_.text32(i64(T) + o + y - i - 32)); });
+        }
+        v = {qw_.data(), x, tw_.data(), y};
+        if (Q_.has_n) {
+            const u64* N = Q_.NF.data() + Query::PADW;
+            if (!back) put(qm_, x, [&](i64 i) { return get32(N, q + i); });
+            else put(qm_, x, [&](i64 i) { return rev2(get32(N, i64(q) + x - i - 32)); });
+            v.qn = qm_.data();
+        }
+        if (!inside(T + u64(o), T + u64(o) + u64(y))) {
+            if (!back) put(tm_, y, [&](i64 i) { return g_.nmask32(i64(T) + o + i, T, T + u64(L)); });
+            else put(tm_, y, [&](i64 i) { return rev2(g_.nmask32(i64(T) + o + y - i - 32, T, T + u64(L))); });
+            v.tn = tm_.data();
+        }
+    }
+    // The largest loss of score along a path before it is made good.
+    static int drop(const View& v, const Ops& ops) {
+        i64 S = 0, best = 0, most = 0;
+        i32 i = 0, j = 0;
+        auto lose = [&](i64 x) {
+            best = std::max(best, S);
+            S -= x;
+            most = std::max(most, best - S);
+        };
+        for (const auto& e : ops) {
+            if (e.c != 'M') {
+                lose(gap_pen(PATH, e.n) - i64(e.n));
+                (e.c == 'I' ? i : j) += i32(e.n);
+                continue;
+            }
+            i32 at = 0;
+            for (i32 b = 0; b < i32(e.n); b += 32)
+                for (u64 d = diff(v, i + b, j + b) & low_bases(std::min(32, i32(e.n) - b)); d; d &= d - 1) {
+                    const i32 z = b + (std::countr_zero(d) >> 1);
+                    S += 2 * i64(z - at);
+                    lose(PATH.x - 2);
+                    at = z + 1;
+                }
+            S += 2 * i64(i32(e.n) - at);
+            i += i32(e.n);
+            j += i32(e.n);
+        }
+        return int(std::min<i64>(most, 1 << 30));
+    }
+    // Cheapest path between two fixed ends into tmp_, if it costs less than `bound` and nowhere loses more than
+    // `most`.
+    bool solve(const View& v, int bound, int most) {
+        STADIA_CLOCK(solve);
+        tmp_.clear();
+        if (bound <= 0) return false;
+        return grid_.global(v, PATH, bound, tmp_) < bound && (most >= 1 << 28 || drop(v, tmp_) <= most);
+    }
+    static u64 diff(const View& v, i32 i, i32 j) {
+        u64 x = mism_bits(get32(v.q, i) ^ get32(v.t, j));
+        if (v.qn) x |= get32(v.qn, i) & ODD;
+        if (v.tn) x |= get32(v.tn, j) & ODD;
+        return x;
+    }
+    // What an alignment of two stretches is worth as evidence that they are related: every gap costs what its length
+    // is surprising between two genomes. The path law chooses the path; this decides whether to believe it, against
+    // -gap(x) - gap(y) for two unrelated stretches.
+    static double evidence(const View& v, const Ops& ops) {
+        double s = 0;
+        i32 i = 0, j = 0;
+        for (const auto& e : ops)
+            if (e.c == 'M') {
+                s += 2.0 * e.n - PATH.x * hamming(v, i, j, i32(e.n));
+                i += i32(e.n);
+                j += i32(e.n);
+            } else {
+                s -= Law::gap(Law::GERM, double(e.n));
+                (e.c == 'I' ? i : j) += i32(e.n);
+            }
+        return s;
+    }
+    static int hamming(const View& v, i32 i, i32 j, i32 n) {
+        int m = 0;
+        for (; n > 0; i += 32, j += 32, n -= 32) m += std::popcount(diff(v, i, j) & low_bases(std::min(n, 32)));
+        return m;
+    }
+
+public:
+    static int gap_pen(const Pen& P, i64 g) {
+        return g ? int(std::min<i64>({P.o1 + P.e1 * g, P.o2 + P.e2 * g, 1 << 29})) : 0;
+    }
+
+private:
+    // Walks from (q,o) towards (q2,o2), forwards or backwards. Along exact matches nothing has to be decided: leaving
+    // a diagonal earlier than at its first difference is never cheaper. At a difference the walk looks for the next
+    // milestone, an exact run of 20 bases on a diagonal close by that is not a plain repeat, so that no other
+    // diagonal could show it as well; what lies in between goes to the exact kernel. Stops before (q2,o2), or where
+    // there is no milestone within reach, and returns that point. Operations are appended in the order of the walk.
+    static constexpr i32 RUN = 20, DRIFT = 8;
+    struct Point {
+        i32 q;
+        i64 o;
+    };
+    static bool plain(u64 w) {  // 20 bases that nearly repeat with a period of up to 6
+        w &= low_bases(RUN);
+        for (int p = 1; p <= 6; ++p)
+            if (std::popcount(mism_bits(w ^ (w >> (2 * p))) & low_bases(RUN - p)) < 4) return true;
+        return false;
+    }
+    static u32 squeeze(u64 d) {  // one bit per base
+#ifdef __BMI2__
+        return u32(_pext_u64(d, ODD));
+#else
+        d &= ODD;
+        d = (d | (d >> 1)) & 0x3333333333333333ULL;
+        d = (d | (d >> 2)) & 0x0F0F0F0F0F0F0F0FULL;
+        d = (d | (d >> 4)) & 0x00FF00FF00FF00FFULL;
+        d = (d | (d >> 8)) & 0x0000FFFF0000FFFFULL;
+        return u32(d | (d >> 16));
+#endif
+    }
+    template <bool BACK>
+    Point walk(Aln& A, Ops& out, i32 q, i64 o, i32 q2, i64 o2) {
+        STADIA_CLOCK(walk);
+        const u64 T = text_begin(A.txt);
+        const i64 L = text_len(A.txt);
+        constexpr int S = BACK ? -1 : 1;
+        auto differ32 = [&](i64 a, i64 b) {  // mismatches of the next 32 bases in the direction of the walk, the
+                                             // first one in the lowest bits
+            const i64 x = BACK ? a - 32 : a, y = BACK ? b - 32 : b;
+            u64 d = mism_bits(get32(Q_.f(), x) ^ g_.text32(i64(T) + y));
+            if (Q_.has_n) d |= get32(Q_.NF.data() + Query::PADW, x) & ODD;
+            if (y < 0) d |= low_bases(int(std::min<i64>(32, -y))) & ODD;
+            if (y + 32 > L) d |= ~low_bases(int(std::clamp<i64>(L - y, 0, 32))) & ODD;
+            return BACK ? rev2(d) : d;
+        };
+        const bool clean = g_.locate(T + u64(std::clamp<i64>(o - BACK, 0, L - 1))).beg <=
+                               T + u64(std::max<i64>(0, std::min(o, o2))) &&
+                           inside(T + u64(std::max<i64>(0, std::min(o, o2))), T + u64(std::min(L, std::max(o, o2))));
+        if (!clean) return {q, o};  // N in the way
+        for (;;) {
+            const i64 room = std::min<i64>(std::abs(i64(q2) - q), std::abs(o2 - o));
+            i64 r = 0;
+            while (r < room) {
+                const u64 d = differ32(q + S * r, o + S * r);
+                if (d) {
+                    r += std::countr_zero(d) >> 1;
+                    break;
+                }
+                r += 32;
+            }
+            r = std::min(r, room);
+            push(out, 'M', r);
+            q += i32(S * r);
+            o += S * r;
+            const i64 left = std::min<i64>(std::abs(i64(q2) - q), std::abs(o2 - o));
+            if (left < 2 * RUN) return {q, o};
+            i32 at = -1, by = 0;  // the nearest milestone: `at` read bases ahead, on diagonal `by`
+            for (i32 base = 0; base <= 200 && at < 0 && base + 2 * RUN <= left; base += 64 - RUN + 1) {
+                for (int e = 0; e <= 2 * DRIFT; ++e) {
+                    const i32 g = e & 1 ? -((e + 1) >> 1) : e >> 1;  // 0, -1, 1, -2, 2, ...: negative is an insertion
+                    u64 m = u64(squeeze(differ32(q + S * i64(base), o + S * i64(base + g)))) |
+                            u64(squeeze(differ32(q + S * i64(base + 32), o + S * i64(base + 32 + g)))) << 32;
+                    if (base + g < 0) m |= (1ULL << std::min(63, -g - base)) - 1;
+                    u64 y = ~m;
+                    y &= y >> 1;
+                    y &= y >> 2;
+                    y &= y >> 4;
+                    y &= y >> 8;
+                    y &= y >> 4;  // starts of 20 matches in a row
+                    while (y) {
+                        const i32 z = base + std::countr_zero(y);
+                        if ((at >= 0 && z >= at) || z + RUN + std::max(0, g) > left) break;
+                        i32 n = std::countr_zero(~(y >> (z - base)));
+                        if (z - base + n + RUN - 1 >= 64)
+                            n += 40;  // starts in this run; it may go on behind the window
+                        bool good = false;
+                        for (i32 k = 0; k < n && !good && z + k + RUN <= left; k += 5) {
+                            if (k + z - base + RUN > 64) {
+                                const u64 d = differ32(q + S * i64(z + k), o + S * i64(z + k + g));
+                                if (d & low_bases(RUN)) break;
+                            }
+                            const i64 a = q + S * i64(z + k);
+                            good = !plain(BACK ? get32(Q_.f(), a - RUN) : get32(Q_.f(), a));
+                        }
+                        if (good) {
+                            at = z;
+                            by = g;
+                            break;
+                        }
+                        const int skip = z - base + std::countr_zero(~(y >> (z - base)));
+                        y = skip >= 64 ? 0 : y & (~0ULL << skip);
+                    }
+                }
+            }
+            if (at < 0) return {q, o};
+            if (!rival_.empty() && hopeless(BACK ? q - 1 : q, BACK)) return {q, o};
+            const i32 nq = q + S * at;
+            const i64 no = o + S * i64(at + by);
+            Aln t;
+            t.txt = A.txt;
+            if (BACK) {
+                bridge(t, nq, no, q, o);
+                append(out, t.ops, true);
+                A.odd.insert(A.odd.begin(), t.odd.begin(), t.odd.end());
+            } else {
+                bridge(t, q, o, nq, no);
+                append(out, t.ops, false);
+                A.odd.insert(A.odd.end(), t.odd.begin(), t.odd.end());
+            }
+            q = nq;
+            o = no;
+        }
+    }
+    // The best explanation of the read so far, whole or in part, tells what each stretch of the read costs. Another
+    // place is of interest where it costs less. It is given up when it is RIVAL bits behind over the bases that both
+    // have seen, plus what it could still make good: the losses of the best explanation ahead, as far as they are
+    // denser there than here. An extension beyond the seeds of a place ends where it is RIVAL bits behind.
+    static constexpr double RIVAL = 150;
+    bool hopeless(i32 q, bool back) {
+        if (inner_)
+            return false;  // between two seeds the walk comes from both sides; what it finds there is not counted
+        if (q >= seen_from_ && q <= seen_to_)
+            return outside_ ? enough_ : dropped_;  // a walk that lost its way starts again further back: every
+                                                   // difference counts once
+        const u8 w = Q_.qual[size_t(q)];
+        spent_ += std::min(rate_.hit[w] - rate_.miss[w], rate_.shut[1]);
+        (back ? seen_from_ : seen_to_) = q;
+        auto upto = [&](i32 x) {
+            auto z =
+                std::upper_bound(rival_.begin(), rival_.end(), x, [](i32 a, const auto& r) { return a < r.first; });
+            return z == rival_.begin() ? 0.0 : (z - 1)->second;
+        };
+        const double seen = upto(seen_to_ + 64) - upto(seen_from_ - 64);
+        if (outside_) return enough_ = spent_ - seen > RIVAL;
+        if (spent_ - seen <= RIVAL) return false;
+        const double all = rival_.back().second, part = double(seen_to_ - seen_from_ + 128) / Q_.n;
+        return dropped_ = spent_ - seen > RIVAL + std::max(0.0, all - seen - seen * std::max(0.0, 1 - part) / part);
+    }
+    void bare(Losses& c, i32 a, i32 b) const {
+        for (i32 x = a; x < b; x += 64) c.push_back({x, fall(x, std::min(b, x + 64))});
+    }
+    void losses(Losses& c, const Aln& A, i32 a, i32 b) const {
+        for (const Ev& e : A.ev)
+            if (e.q >= a && e.q < b) {
+                if (e.e - e.q < 64) c.push_back({e.q, std::max(e.bits, rate_.shut[1])});
+                else {
+                    const i32 n = (e.e - e.q + 63) / 64;
+                    for (i32 k = 0; k < n; ++k) c.push_back({e.q + 64 * k, e.bits / n});
+                }
+            }  // at least what another place is charged for the same difference
+    }
+    void set_rival(const Aln& A) {  // A in its part of the read, the best explanation of the last round elsewhere
+        if (base_.empty()) bare(base_, 0, Q_.n);
+        Losses c;
+        for (const auto& x : base_)
+            if (x.first < A.q0) c.push_back(x);
+        losses(c, A, A.q0, A.q1);
+        for (const auto& x : base_)
+            if (x.first >= A.q1) c.push_back(x);
+        rival_.assign(1, {-1 << 30, 0.0});
+        double t = 0;
+        for (const auto& x : c) rival_.push_back({x.first, t += x.second});
+    }
+    // Walks towards an end of the read. Where the walk loses its way, the exact kernel looks at the next 256 bases;
+    // if a good part of them belongs here, the walk goes on.
+    template <bool BACK>
+    Point stride(Aln& A, Ops& out, i32 q, i64 o, i32 end) {
+        constexpr i32 LOOK_AT = 256;
+        const i64 L = text_len(A.txt);
+        for (;;) {
+            const i32 left = BACK ? q - end : end - q;
+            if (left <= 3 * RUN) return {q, o};
+            const Point p =
+                walk<BACK>(A, out, q, o, end, BACK ? std::max<i64>(0, o - left - 512) : std::min(L, o + left + 512));
+            q = p.q;
+            o = p.o;
+            const i32 rest = BACK ? q - end : end - q;
+            if (rest <= LOOK_AT || dropped_ || enough_) return {q, o};
+            Ops t;
+            i32 dq;
+            i64 dt;
+            tail(BACK ? q - LOOK_AT : q, LOOK_AT, A.txt, BACK ? 0 : o, BACK ? o : L - o, BACK, 0, t, dq, dt);
+            if (dq < 3 * RUN) return {q, o};
+            append(out, t, false);
+            q += BACK ? -dq : dq;
+            o += BACK ? -dt : dt;
+        }
+    }
+    // Aligns read [q,q2) with text [o,o2), both ends fixed. If the ends lie on different diagonals, the walk comes
+    // from both of them, and the gap goes where the two walks together are worth most: a walk from one side alone
+    // would run past it into the neighbouring copy of a repeat.
+    void fill(Aln& A, i32 q, i64 o, i32 q2, i64 o2) {
+        if (q2 - q <= 3 * RUN || o2 - o <= 3 * RUN) {
+            bridge(A, q, o, q2, o2);
+            return;
+        }
+        if (std::abs((o2 - o) - (q2 - q)) <= DRIFT) {
+            const Point p = walk<false>(A, A.ops, q, o, q2, o2);
+            bridge(A, p.q, p.o, q2, o2);
+            return;
+        }
+        Aln x, y;
+        x.txt = y.txt = A.txt;
+        Ops r;
+        inner_ = true;
+        const Point p = walk<false>(x, x.ops, q, o, q2, o2), z = walk<true>(y, r, q2, o2, q, o);
+        inner_ = false;
+        x.q0 = q;
+        x.o0 = o;
+        x.q1 = p.q;
+        x.o1 = p.o;
+        y.q0 = z.q;
+        y.o0 = z.o;
+        y.q1 = q2;
+        y.o1 = o2;
+        for (size_t i = r.size(); i--;) push(y.ops, r[i].c, r[i].n);
+        meet(x, y);
+        if (x.ops.empty()) {
+            x.q0 = x.q1 = q;
+            x.o0 = x.o1 = o;
+        }
+        if (y.ops.empty()) {
+            y.q0 = y.q1 = q2;
+            y.o0 = y.o1 = o2;
+        }
+        push(A.ops, 'I', x.q0 - q);
+        push(A.ops, 'D', x.o0 - o);  // a part starts and ends with matches
+        for (const auto& e : x.ops) push(A.ops, e.c, e.n);
+        for (const auto& e : x.odd) A.odd.push_back(e);
+        bridge(A, x.q1, x.o1, y.q0, y.o0);
+        for (const auto& e : y.ops) push(A.ops, e.c, e.n);
+        for (const auto& e : y.odd) A.odd.push_back(e);
+        push(A.ops, 'I', q2 - y.q1);
+        push(A.ops, 'D', o2 - y.o1);
+    }
+    // Exact runs of 20 bases that occur once in either of two windows, in the same order in both: the best path
+    // passes them. In the direction of the contig.
+    struct Mark {
+        i32 q;
+        i64 o;
+        i32 n;
+    };
+    std::vector<Mark> marks(u32 txt, i32 q, i64 o, i32 q2, i64 o2) const {
+        STADIA_CLOCK(marks);
+        const i32 x = q2 - q;
+        const i64 y = o2 - o;
+        std::vector<Mark> run;
+        if (x < RUN || y < RUN || y > 1 << 17) return run;
+        struct Slot {
+            u64 w = ~0ULL;
+            i32 o = -1, q = -1;
+        };
+        static thread_local std::vector<Slot> tab;
+        const size_t H = std::bit_ceil(size_t(2 * y)), mask = H - 1;
+        tab.assign(H, {});  // -2: more than once
+        const u64 T = text_begin(txt);
+        constexpr u64 LOW = (1ULL << (2 * RUN)) - 1;
+        if (!inside(T + u64(o), T + u64(o2)) || Q_.has_n) return run;
+        auto find = [&](u64 w) -> Slot& {
+            size_t s = mix64(w) & mask;
+            while (tab[s].w != w && tab[s].w != ~0ULL) s = (s + 1) & mask;
+            return tab[s];
+        };
+        for (i64 j = 0; j + RUN <= y; j += 12) {
+            u64 w = g_.text32(i64(T) + o + j);
+            for (i64 k = j; k < j + 12 && k + RUN <= y; ++k, w >>= 2) {
+                Slot& z = find(w & LOW);
+                z.o = z.w == ~0ULL ? i32(k) : -2;
+                z.w = w & LOW;
+            }
+        }
+        for (int turn = 0; turn < 2; ++turn)
+            for (i32 i = 0; i + RUN <= x; i += 12) {
+                u64 w = get32(Q_.f(), q + i);
+                for (i32 k = i; k < i + 12 && k + RUN <= x; ++k, w >>= 2) {
+                    Slot& z = find(w & LOW);
+                    if (z.o < 0) continue;
+                    if (!turn) {
+                        z.q = z.q == -1 ? k : -2;
+                        continue;
+                    }
+                    if (z.q != k) continue;
+                    if (!run.empty() && run.back().q + run.back().n == k + RUN - 1 &&
+                        run.back().o + run.back().n == z.o + RUN - 1)
+                        ++run.back().n;
+                    else run.push_back({k, z.o, RUN});
+                }
+            }
+        const size_t N = run.size();
+        if (!N || N > 2000) return {};
+        if (against(txt)) {
+            for (Mark& r : run) {
+                r.q = x - r.q - r.n;
+                r.o = y - r.o - r.n;
+            }
+            std::reverse(run.begin(), run.end());
+        }
+        std::vector<i32> best(N), up(N, -1);
+        size_t top = 0;  // the heaviest chain of runs that keep their order
+        for (size_t j = 0; j < N; ++j) {
+            const Mark& r = run[j];
+            i32 most = r.n, from = -1;
+            for (size_t i = j > 64 ? j - 64 : 0; i < j; ++i) {
+                const Mark& s = run[i];
+                if (s.o >= r.o) continue;
+                const i64 ov = std::max<i64>({0, i64(s.q) + s.n - r.q, i64(s.o) + s.n - r.o});
+                if (ov + RUN > r.n) continue;
+                const i32 sum = best[i] + r.n - i32(ov);
+                if (sum <= most) continue;
+                most = sum;
+                from = i32(i);
+            }
+            best[j] = most;
+            up[j] = from;
+            if (best[j] > best[top]) top = j;
+        }
+        std::vector<Mark> out;
+        for (i32 i = i32(top); i >= 0; i = up[size_t(i)]) out.push_back(run[size_t(i)]);
+        std::reverse(out.begin(), out.end());
+        if (against(txt)) {
+            for (Mark& r : out) {
+                r.q = x - r.q - r.n;
+                r.o = y - r.o - r.n;
+            }
+            std::reverse(out.begin(), out.end());
+        }
+        for (Mark& r : out) {
+            r.q += q;
+            r.o += o;
+        }
+        return out;
+    }
+    static constexpr u32 LARGE = 40;  // bases of a gap that is an event of its own
+    // Cuts a large stretch at its milestones and aligns what lies between them; false if there are none.
+    bool pass(Aln& A, i32 q, i64 o, i32 q2, i64 o2) {
+        if (cut_ || std::min<i64>(q2 - q, o2 - o) < 3 * RUN) return false;
+        const auto M = marks(A.txt, q, o, q2, o2);
+        if (M.empty()) return false;
+        Aln B;
+        B.txt = A.txt;
+        cut_ = true;
+        for (const Mark& r : M) {
+            const i32 skip = i32(std::max<i64>({0, q - r.q, o - r.o}));
+            if (skip >= r.n) continue;
+            bridge(B, q, o, r.q + skip, r.o + skip);
+            push(B.ops, 'M', r.n - skip);
+            q = r.q + r.n;
+            o = r.o + r.n;
+        }
+        bridge(B, q, o, q2, o2);
+        cut_ = false;
+        // (Three sums in one loop of conditions come out wrong with GCC 14 and vectors of 512 bits.)
+        const auto sum = [&](char c, u32 least) {
+            i64 n = 0;
+            for (const auto& e : B.ops) n += e.c == c && e.n >= least ? i64(e.n) : 0;
+            return n;
+        };
+        const i64 same = sum('M', 0), more = sum('I', LARGE), less = sum('D', LARGE);
+        if (std::min(less, more) > same) return false;  // more is replaced than shared
+        for (const auto& e : B.ops) push(A.ops, e.c, e.n);
+        A.odd.insert(A.odd.end(), B.odd.begin(), B.odd.end());
+        return true;
+    }
+    void bridge(Aln& A, i32 q, i64 o, i32 q2, i64 o2) {
+        STADIA_CLOCK(bridge);
+        const i32 x = q2 - q;
+        const i64 y = o2 - o;
+        const Pen& P = PATH;
+        if (!x || !y) {
+            push(A.ops, 'I', x);
+            push(A.ops, 'D', y);
+            return;
+        }
+        const i64 g = std::abs(i64(x) - y);
+        const i32 m = i32(std::min<i64>(x, y));
+        const bool back = against(A.txt);
+        // penalty at which the stretch is better explained as two gaps, one in each sequence; the one gap that it
+        // needs anyway is priced alike on both sides
+        const int blk =
+            std::max<i64>(x, y) < 40
+                ? 1 << 28
+                : int(std::min<i64>(1 << 28, i64(Law::gap(Law::GERM, double(x)) + Law::gap(Law::GERM, double(y))) +
+                                                 x + y +
+                                                 (g ? gap_pen(P, g) - i64(Law::gap(Law::GERM, double(g))) - g : 0)));
+        if (g > 64 && m > 400) {
+            if (double(x) * double(y) > 4e6 && pass(A, q, o, q2, o2)) return;
+            View v;
+            window(q, x, A.txt, o, i32(y), back, v);
+            if (solve(v, blk, 1 << 28) &&
+                evidence(v, tmp_) > -Law::gap(Law::GERM, double(x)) - Law::gap(Law::GERM, double(y))) {
+                append(A.ops, tmp_, back);
+                return;
+            }
+            if (!pass(A, q, o, q2, o2)) odd(A, q, o, q2, o2);
+            return;
+        }
+        i32 cut = m;
+        int cost = blk;
+        View v;
+        if (g <= 4096) {
+            window(q, x, A.txt, o, i32(y), back, v);
+            if (!g) cost = P.x * hamming(v, 0, 0, x);
+            else {  // one gap: the split with the fewest mismatches
+                const i32 sq = i64(x) > y ? i32(g) : 0, st = i64(x) > y ? 0 : i32(g);
+                int mm = hamming(v, sq, st, m), best = mm;
+                cut = 0;
+                for (i32 i = 0; i < m; ++i) {
+                    mm += int(diff(v, i, i) & 1) - int(diff(v, i + sq, i + st) & 1);
+                    if (mm < best) {
+                        best = mm;
+                        cut = i + 1;
+                    }
+                }
+                cost = P.x * best + gap_pen(P, g);
+            }
+            const int two = std::min(g > 1 ? gap_pen(P, 1) + gap_pen(P, g - 1) : 1 << 28,
+                                     gap_pen(P, 1) + gap_pen(P, g + 1));  // anything else has at least two gaps
+            if (cost > (g ? two : 2 * gap_pen(P, 1))) {
+                if (g <= 64 || std::max<i64>(x, y) <= 2 * (m + ARM) + BAR) {
+                    const int most =
+                        std::max(x, i32(y)) < 50
+                            ? 1 << 28
+                            : int(far_) + 2 * rate_.clip + P.o2 +
+                                  (P.e2 - 1) * int(g);  // what one path may lose in one place: beyond that it is
+                                                        // cheaper to go elsewhere and to come back
+                    if (solve(v, std::min(cost, blk), most)) {
+                        append(A.ops, tmp_, back);
+                        return;
+                    }
+                    if (cost < blk && cost > most) {
+                        tmp_.clear();
+                        push(tmp_, 'M', cut);
+                        push(tmp_, i64(x) > y ? 'I' : 'D', g);
+                        push(tmp_, 'M', m - cut);
+                        if (drop(v, tmp_) > most) cost = blk;
+                    }
+                } else if (squeezed(A, q, o, x, y, std::min(cost, blk), back)) return;
+            }
+        } else if (squeezed(A, q, o, x, y, blk, back)) return;
+        if (cost >= blk) {
+            if (!pass(A, q, o, q2, o2)) odd(A, q, o, q2, o2);
+            return;
+        }
+        tmp_.clear();
+        push(tmp_, 'M', cut);
+        push(tmp_, i64(x) > y ? 'I' : 'D', g);
+        push(tmp_, 'M', m - cut);
+        append(A.ops, tmp_, back);
+    }
+    static void append(Ops& to, const Ops& from, bool back) {
+        if (back)
+            for (size_t i = from.size(); i--;) push(to, from[i].c, from[i].n);
+        else
+            for (auto& e : from) push(to, e.c, e.n);
+    }
+    // One long gap between two short stretches: the middle of the longer sequence is taken out and replaced by a
+    // barrier, the ends are aligned exactly.
+    static constexpr i32 ARM = 40, BAR = 8;
+    bool squeezed(Aln& A, i32 q, i64 o, i32 x, i64 y, int cost, bool back) {
+        STADIA_CLOCK(squeezed);
+        const bool del = y > x;
+        const i32 m = i32(std::min<i64>(x, y)), arm = m + ARM;
+        const i64 Lg = std::max<i64>(x, y);
+        if (Lg <= 2 * arm + BAR) return false;
+        std::vector<u64> w(size_t(2 * arm + BAR) / 32 + 2, 0), n(w.size(), 0), s, sn;
+        View a, b;
+        auto lay = [&](const u64* src, const u64* msk, i32 len, i32 at) {
+            for (i32 i = 0; i < len; ++i) {
+                const u64 c = (src[i >> 5] >> (2 * (i & 31))) & 3, z = msk ? (msk[i >> 5] >> (2 * (i & 31))) & 1 : 0;
+                w[size_t(at + i) >> 5] |= c << (2 * ((at + i) & 31));
+                n[size_t(at + i) >> 5] |= z << (2 * ((at + i) & 31));
+            }
+        };
+        for (i32 i = 0; i < BAR; ++i) n[size_t(arm + i) >> 5] |= 1ULL << (2 * ((arm + i) & 31));
+        const i32 L2 = 2 * arm + BAR;  // the window seen in the direction of the contig: its near end and its far end
+        if (del) {
+            window(q, x, A.txt, back ? o + y - arm : o, arm, back, a);
+            lay(a.t, a.tn, arm, 0);
+            s = qw_;
+            if (a.qn) sn = qm_;
+            window(q, x, A.txt, back ? o : o + y - arm, arm, back, b);
+            lay(b.t, b.tn, arm, arm + BAR);
+        } else {
+            window(back ? q + x - arm : q, arm, A.txt, o, i32(y), back, a);
+            lay(a.q, a.qn, arm, 0);
+            s = tw_;
+            if (a.tn) sn = tm_;
+            window(back ? q : q + x - arm, arm, A.txt, o, i32(y), back, b);
+            lay(b.q, b.qn, arm, arm + BAR);
+        }
+        const View v = del ? View{s.data(), x, w.data(), L2, sn.empty() ? nullptr : sn.data(), n.data()}
+                           : View{w.data(), L2, s.data(), i32(y), n.data(), sn.empty() ? nullptr : sn.data()};
+        const int gone = PATH.e2 * int(Lg - L2);
+        if (!solve(v, std::min(cost - gone, gap_pen(PATH, L2) + PATH.x * m + 1),
+                   int(far_) + 2 * rate_.clip + PATH.o2 + (PATH.e2 - 1) * L2))
+            return false;
+        i64 pos = 0;
+        bool done = false;
+        const char G = del ? 'D' : 'I';
+        for (auto& e : tmp_) {
+            const bool on = e.c == 'M' || e.c == G;
+            if (!done && on && pos < arm + BAR && pos + e.n > arm) {
+                if (e.c != G || pos > arm || pos + e.n < arm + BAR) return false;
+                e.n += u32(Lg - L2);
+                done = true;
+                pos += e.n;
+                continue;
+            }
+            if (on) pos += e.n;
+        }
+        if (!done) return false;
+        append(A.ops, tmp_, back);
+        return true;
+    }
+    // A stretch that does not follow the rates of the read: extend from both sides as far as it pays; what remains is
+    // a noisy copy or unrelated.
+    void odd(Aln& A, i32 q, i64 o, i32 q2, i64 o2) {
+        STADIA_CLOCK(odd);
+        Ops l, r;
+        i32 ql = 0, qr = 0;
+        i64 ol = 0, orr = 0;
+        tail(q, i32(q2 - q), A.txt, o, o2 - o, false, 0, l, ql, ol);
+        tail(q + ql, q2 - q - ql, A.txt, o + ol, o2 - o - ol, true, 0, r, qr, orr);
+        for (auto& e : l) push(A.ops, e.c, e.n);
+        const i32 qa = q + ql, qb = q2 - qr;
+        const i64 oa = o + ol, ob = o2 - orr;
+        if (qb > qa && ob > oa) {
+            const double given = -Law::gap(Law::GERM, double(qb - qa)) - Law::gap(Law::GERM, double(ob - oa));
+            Ops n;
+            const double llr = noisy(A.txt, qa, oa, qb, ob, n);
+            if (llr - Law::gap(Law::GERM, double(std::max<i64>(qb - qa, ob - oa))) > given && llr > 0) {
+                for (auto& e : n) push(A.ops, e.c, e.n);
+                A.odd.push_back({qa, qb, oa, ob, llr});
+            } else {
+                push(A.ops, 'I', qb - qa);
+                push(A.ops, 'D', ob - oa);
+                A.odd.push_back({qa, qb, oa, ob, 0});
+            }
+        } else {
+            push(A.ops, 'I', qb - qa);
+            push(A.ops, 'D', ob - oa);
+        }
+        for (size_t i = r.size(); i--;) push(A.ops, r[i].c, r[i].n);
+    }
+    // Best path of a pair hidden Markov model with 12 % substitutions and 10 % gap openings, against two unrelated
+    // sequences. The model is normalised, so unrelated stretches reach n bits with a chance below 2^-n.
+    double noisy(u32 txt, i32 q, i64 o, i32 q2, i64 o2, Ops& out) {
+        const i32 x = q2 - q;
+        const i64 y = o2 - o;
+        constexpr double HIT = 1.66, MISS = -2.80, OPEN = -4.9, MORE = -1.32;
+        constexpr Pen N{4, 4, 2, 1 << 26, 2};
+        if (x > 5000 || y > 5000 || std::abs(i64(x) - y) > (x + y) / 6 + 8) return -1;
+        const bool back = against(txt);
+        View v;
+        window(q, x, txt, o, i32(y), back, v);
+        const int bound = int(0.83 * double(x + y)) + 1;
+        if (grid_.global(v, N, bound, out) >= bound) return -1;
+        double s = 0;
+        i32 i = 0, j = 0;
+        for (auto& e : out) {
+            if (e.c == 'M') {
+                const int mm = hamming(v, i, j, i32(e.n));
+                s += HIT * double(e.n - u32(mm)) + MISS * mm;
+                i += i32(e.n);
+                j += i32(e.n);
+            } else {
+                s += OPEN + MORE * double(e.n - 1);
+                (e.c == 'I' ? i : j) += i32(e.n);
+            }
+        }
+        if (back) std::reverse(out.begin(), out.end());
+        return s;
+    }
+    // Extension over at most x read bases and y text bases away from a fixed point; back: towards smaller
+    // coordinates. Operations run away from the point. Returns the score of the extension under the path law.
+    i64 tail(i32 q, i32 x, u32 txt, i64 o, i64 y, bool back, int clip, Ops& out, i32& dq, i64& dt) {
+        constexpr i32 STAGE = 4096;
+        i64 sum = 0;
+        dq = 0;
+        dt = 0;  // far from the end of the read it goes window by window, as long as all of a window belongs here
+        for (;;) {
+            const i32 left = x - dq;
+            i32 a;
+            i64 b;
+            const bool last = left <= STAGE;
+            const i32 w = last ? left : STAGE;
+            sum += tail_near(back ? q + left - w : q + dq, w, txt, back ? o : o + dt, y - dt, back, last ? clip : 0,
+                             out, a, b);
+            dq += a;
+            dt += b;
+            if (last || a < w) return sum;
+        }
+    }
+    i64 tail_near(i32 q, i32 x, u32 txt, i64 o, i64 y, bool back, int clip, Ops& out, i32& dq, i64& dt) {
+        STADIA_CLOCK(tail);
+        dq = 0;
+        dt = 0;
+        if (x <= 0 || y <= 0) return 0;
+        const Pen& P = PATH;
+        const i32 ty = i32(std::min<i64>(y, i64(x) + std::min(x, 256) + 8)), L = i32(std::min<i64>(x, ty));
+        View v;
+        window(q, x, txt, back ? o + y - ty : o, ty, back, v);
+        i64 top = 0, sc = 0;
+        i32 at = 0, mm = 0;
+        for (i32 i = 0; i < L; i += 32) {
+            for (u64 d = diff(v, i, i) & low_bases(std::min(32, L - i)); d; d &= d - 1) {
+                const i32 z = i + (std::countr_zero(d) >> 1);
+                sc = 2 * i64(z) - i64(P.x) * mm;
+                if (sc > top) {
+                    top = sc;
+                    at = z;
+                }
+                ++mm;
+            }
+            if (2 * i64(i) - i64(P.x) * mm < top - i64(far_) - 64) break;
+        }
+        const i64 all = 2 * i64(L) - i64(P.x) * hamming(v, 0, 0, L);
+        if (all > top) {
+            top = all;
+            at = L;
+        }
+        const bool end = L == x && all >= top - clip;
+        const i64 have = end ? all : top - clip;
+        if (have < 2 * i64(x) - (P.o1 + P.e1 - 1)) {
+            const size_t keep = out.size();
+            const auto e = reach_out_.extend(v, P, clip, int(far_), have, out);
+            if ((e.end ? e.score : e.score - clip) > have) {
+                dq = e.v;
+                dt = e.h;
+                return e.score;
+            }
+            out.resize(keep);
+        }
+        dq = end ? L : at;
+        dt = dq;
+        push(out, 'M', dq);
+        return end ? all : top;
+    }
+
+    // The alignments along a chain; extension stays within read [lo,hi). A long gap belongs into an alignment if both
+    // sides are worth more than what the gap costs by the path law and than simply reading on; otherwise the chain is
+    // two pieces, each as long as the path law carries it, and whether they are joined is decided with all other
+    // places in view.
+    void base_align(const Chain& c, i32 lo, i32 hi, std::vector<Aln>& out) {
+        STADIA_CLOCK(base_align);
+        out.clear();
+        std::vector<Frag> s;
+        for (size_t i = 0; i < c.fr.size(); ++i) {  // a short fragment off the diagonal of its neighbours is a guess
+            const Frag& f = frag_[size_t(c.fr[i])];
+            if (i && i + 1 < c.fr.size() && f.n < ix_.k + 6) {
+                const Frag &a = frag_[size_t(c.fr[i - 1])], &b = frag_[size_t(c.fr[i + 1])];
+                const i64 d = f.o - f.q;
+                if (d != a.o - a.q && d != b.o - b.q && b.q > a.q + a.n && b.o > a.o + a.n) continue;
+            }
+            s.push_back(f);
+        }
+        Aln A;
+        i32 q = 0, dq;
+        i64 o = 0, dt;
+        double done = 0;  // done: bits of the fragments of this piece so far
+        auto start = [&](i32 q2, i64 o2) {
+            const double kept = spent_;
+            const i32 from = seen_from_, to = seen_to_;
+            outside_ = true;
+            enough_ = false;
+            spent_ = 0;
+            seen_from_ = seen_to_ = q2;
+            A = {};
+            A.txt = s[0].txt;
+            Ops head;
+            const Point first = stride<true>(A, head, q2, o2, lo);
+            dq = 0;
+            dt = 0;
+            if (!enough_) tail(lo, first.q - lo, A.txt, 0, first.o, true, rate_.clip, head, dq, dt);
+            outside_ = enough_ = false;
+            spent_ = kept;
+            seen_from_ = from;
+            seen_to_ = to;
+            A.q0 = first.q - dq;
+            A.o0 = first.o - dt;
+            for (size_t i = head.size(); i--;) push(A.ops, head[i].c, head[i].n);
+            q = q2;
+            o = o2;
+            done = 0;
+        };
+        auto finish = [&] {
+            const double kept = spent_;
+            const i32 from = seen_from_, to = seen_to_;
+            outside_ = true;
+            enough_ = false;
+            spent_ = 0;
+            seen_from_ = seen_to_ = q;
+            const Point p = stride<false>(A, A.ops, q, o, hi);
+            q = p.q;
+            o = p.o;
+            dq = 0;
+            dt = 0;
+            if (!enough_) tail(q, hi - q, A.txt, o, text_len(A.txt) - o, false, rate_.clip, A.ops, dq, dt);
+            outside_ = enough_ = false;
+            spent_ = kept;
+            seen_from_ = from;
+            seen_to_ = to;
+            A.q1 = q + dq;
+            A.o1 = o + dt;
+            polish(A, lo, hi);
+            if (!A.ops.empty()) out.push_back(std::move(A));
+        };
+        spent_ = 0;
+        dropped_ = false;
+        seen_from_ = seen_to_ = s[0].q;
+        start(s[0].q, s[0].o);
+        for (size_t i = 0; i < s.size() && !dropped_; ++i) {
+            {  // fragments on about the same diagonal are milestones: the walk passes them
+                size_t j = i;
+                while (j + 1 < s.size() && std::abs((s[j + 1].o - s[j + 1].q) - (s[j].o - s[j].q)) <= 4 &&
+                       s[j + 1].q > s[j].q)
+                    ++j;
+                if (j > i && std::abs((s[i].o - s[i].q) - (o - q)) <= 4) {
+                    const Frag& z = s[j];
+                    const Point p = walk<false>(A, A.ops, q, o, z.q + z.n, z.o + z.n);
+                    done += 2.0 * (p.q - q);
+                    q = p.q;
+                    o = p.o;
+                    if (dropped_) break;
+                    if (q >= z.q && o - q == z.o - z.q) {
+                        i = j;
+                        continue;
+                    }
+                    while (i < j && (s[i].q < q || s[i].o < o)) ++i;  // lost: on from the first fragment ahead
+                }
+            }
+            const Frag& b = s[i];
+            const i64 ov = std::max<i64>(0, std::max(q - i64(b.q), o - b.o));
+            if (ov >= b.n) continue;
+            const i32 q2 = b.q + i32(ov);
+            const i64 o2 = b.o + ov, g = std::abs((o2 - o) - (q2 - q));
+            bool leap = false;
+            if (g > 64) {
+                const double price = double(gap_pen(PATH, g) - g);
+                double rest = 2.0 * double(b.n - ov);
+                for (size_t k = i + 1; k < s.size(); ++k)
+                    rest += 2.0 * std::min(s[k].n, std::max(0, s[k].q + s[k].n - s[k - 1].q - s[k - 1].n));
+                leap = rest <= price || done <= price;
+                if (!leap) {
+                    Ops t;
+                    leap = rest - price <=
+                           double(tail(q, hi - q, A.txt, o, text_len(A.txt) - o, false, rate_.clip, t, dq, dt));
+                }
+                if (!leap) {
+                    Ops t;
+                    leap = done - price <= double(tail(lo, q2 - lo, A.txt, 0, o2, true, rate_.clip, t, dq, dt));
+                }
+            }
+            if (leap) {
+                finish();
+                if (!dropped_) start(q2, o2);
+                if (dropped_) break;
+            } else {
+                fill(A, q, o, q2, o2);
+                if (dropped_) break;
+            }
+            push(A.ops, 'M', b.n - ov);
+            q = b.q + b.n;
+            o = b.o + b.n;
+            done += 2.0 * double(b.n - ov);
+        }
+        if (!dropped_) finish();
+        if (dropped_) out.clear();
+    }
+    std::pair<i64, i64> repeat_of(const Aln& A) const {  // the tandem repeat that holds all of the text of an
+                                                         // alignment, in its coordinates; empty if there is none
+        const u64 T = text_begin(A.txt);
+        const bool rev = A.txt & 1;
+        constexpr u64 SIDE = 30;
+        const u64 a = rev ? 2 * g_.G - (T + u64(A.o1)) : T + u64(A.o0),
+                  b = rev ? 2 * g_.G - (T + u64(A.o0)) : T + u64(A.o1);
+        const size_t i = td_.first(a);
+        if (i >= td_.iv.size() || td_.iv[i].beg > a + SIDE || td_.iv[i].end + SIDE < b) return {0, 0};
+        const auto& v = td_.iv[i];
+        return rev ? std::pair{i64(2 * g_.G - v.end - T), i64(2 * g_.G - v.beg - T)}
+                   : std::pair{i64(v.beg - T), i64(v.end - T)};
+    }
+    void polish(Aln& A, i32 lo, i32 hi) {  // repeats as a whole, matches at both ends, gaps in their place
+        mend(A, lo, hi);
+        while (!A.ops.empty() && A.ops.back().c != 'M') {
+            if (A.ops.back().c == 'I') A.q1 -= i32(A.ops.back().n);
+            else A.o1 -= A.ops.back().n;
+            A.ops.pop_back();
+        }
+        size_t z = 0;
+        while (z < A.ops.size() && A.ops[z].c != 'M') {
+            if (A.ops[z].c == 'I') A.q0 += i32(A.ops[z].n);
+            else A.o0 += A.ops[z].n;
+            ++z;
+        }
+        A.ops.erase(A.ops.begin(), A.ops.begin() + i64(z));
+        settle(A);
+        i32 q = A.q0;
+        i64 o = A.o0;  // sequence replaced by other sequence is unrelated, whoever found it
+        for (size_t i = 0; i < A.ops.size(); ++i) {
+            const auto e = A.ops[i];
+            if (e.c != 'M' && i + 1 < A.ops.size() && A.ops[i + 1].c != 'M' && e.n >= LARGE &&
+                A.ops[i + 1].n >= LARGE) {
+                const i32 x = i32(e.c == 'I' ? e.n : A.ops[i + 1].n);
+                const i64 y = e.c == 'D' ? e.n : A.ops[i + 1].n;
+                if (std::none_of(A.odd.begin(), A.odd.end(),
+                                 [&](const Aln::Odd& w) { return w.qa < q + x && w.qb > q; })) {
+                    A.odd.push_back({q, q + x, o, o + y, 0});
+                    std::sort(A.odd.begin(), A.odd.end(),
+                              [](const Aln::Odd& a, const Aln::Odd& b) { return a.qa < b.qa; });
+                }
+                q += x;
+                o += y;
+                ++i;
+                continue;
+            }
+            if (e.c != 'D') q += i32(e.n);
+            if (e.c != 'I') o += e.n;
+        }
+    }
+    // Aligns the read anew across every tandem repeat in which it does not simply follow the reference.
+    void mend(Aln& A, i32 lo, i32 hi) {
+        STADIA_CLOCK(mend);
+        const u64 T = text_begin(A.txt);
+        const bool rev = A.txt & 1;
+        const i64 L = text_len(A.txt);
+        constexpr i64 SIDE = 12, MOST = 12000;
+        const u64 f0 = rev ? 2 * g_.G - (T + u64(A.o1)) : T + u64(A.o0),
+                  f1 = rev ? 2 * g_.G - (T + u64(A.o0)) : T + u64(A.o1);
+        std::vector<std::pair<i64, i64>> win;  // text ranges, borders included, in the direction of the read
+        for (size_t i = td_.first(f0); i < td_.iv.size() && td_.iv[i].beg < f1; ++i) {
+            const auto& v = td_.iv[i];
+            if (v.end - v.beg > u64(MOST)) continue;
+            const i64 a = i64(rev ? 2 * g_.G - v.end - T : v.beg - T) - SIDE,
+                      b = i64(rev ? 2 * g_.G - v.beg - T : v.end - T) + SIDE;
+            win.push_back({a, b});
+        }
+        if (win.empty()) return;
+        for (int turn = 0; turn < 2; ++turn)
+            for (auto& v : win)
+                for (const auto& e : A.odd)
+                    if (e.oa < v.second && e.ob > v.first)
+                        v = {std::min(v.first, e.oa - 1), std::max(v.second, e.ob + 1)};
+        std::sort(win.begin(), win.end());
+        size_t n = 0;
+        for (auto& w : win) {
+            if (n && w.first < win[n - 1].second) win[n - 1].second = std::max(win[n - 1].second, w.second);
+            else win[n++] = w;
+        }
+        win.resize(n);
+        Ops out;
+        i32 q = A.q0;
+        i64 o = A.o0;
+        size_t w = 0;
+        Ops in;
+        i32 qa = 0;
+        i64 oa = 0;
+        bool open = false, front = false;
+        int cost = 0, gaps = 0, wrong = 0;
+        double proof = 0;
+        auto differ = [&](i32 x, i64 y, u32 len) {
+            int m = 0;
+            for (u32 b = 0; b < len; b += 32) {
+                u64 d = mism_bits(get32(Q_.f(), x + i64(b)) ^ g_.text32(i64(T) + y + b));
+                if (Q_.has_n) d |= get32(Q_.NF.data() + Query::PADW, x + i64(b)) & ODD;
+                m += std::popcount(d & low_bases(int(std::min<u32>(32, len - b))));
+            }
+            return m;
+        };
+        std::vector<std::pair<i32, i32>> gone;
+        auto forget = [&](i32 a, i32 b) {
+            gone.push_back({a, b});
+        };  // odd stretches of these parts of the read are replaced
+        // another path through the repeat needs two gaps of at least five bases, unless there is already a gap that
+        // it could change
+        auto doubt = [&] { return gaps || PATH.x * wrong >= 2 * gap_pen(PATH, 5); };
+        auto close = [&] {  // replaces what lies between (qa,oa) and (q,o)
+            const i32 x = q - qa;
+            const i64 y = o - oa;
+            open = false;
+            const int net = int(std::abs(i64(x) - y));
+            if (front) {  // the read begins inside the repeat
+                Ops t;
+                i32 dq;
+                i64 dt;
+                if (doubt()) {
+                    STADIA_CLOCK(mend_end);
+                    const i64 now = i64(x) + y - cost - (qa > lo ? rate_.clip : 0),
+                              best = tail(lo, q - lo, A.txt, 0, o, true, rate_.clip, t, dq, dt) -
+                                     (dq < q - lo ? rate_.clip : 0);
+                    if (dq > 0 && best > now) {
+                        A.q0 = q - dq;
+                        A.o0 = o - dt;
+                        append(out, t, true);
+                        forget(0, q);
+                        return;
+                    }
+                }
+                for (auto& e : in) push(out, e.c, e.n);
+                return;
+            }
+            bool strange = false;
+            for (const auto& e : A.odd) strange |= e.llr == 0 && e.qa >= qa && e.qb <= q && e.oa >= oa && e.ob <= o;
+            if (doubt() && cost > gap_pen(PATH, net) && x > 0 && y > 0) {
+                const bool back = against(A.txt);
+                View v;
+                window(qa, x, A.txt, oa, i32(y), back, v);
+                bool got = solve(v, strange ? 1 << 24 : cost + 1, 1 << 28);
+                if (got && strange)
+                    got = evidence(v, tmp_) > proof;  // part of it was given up as unrelated: is this better?
+#ifdef STADIA_DEBUG_MEND
+                std::fprintf(stderr, "window %s%c read %d-%d text %lld-%lld fwd %lld gaps %d cost %d net %d -> %d:",
+                             g_.ctg[A.txt >> 1].name.c_str(), rev ? '-' : '+', qa, q, (long long)oa, (long long)o,
+                             (long long)(rev ? L - o : oa), gaps, cost, net, got);
+                for (auto& e : tmp_)
+                    if (e.c != 'M') std::fprintf(stderr, " %c%u", e.c, e.n);
+                std::fprintf(stderr, "\n");
+#endif
+                if (got) {
+                    append(out, tmp_, back);
+                    forget(qa, q);
+                    return;
+                }
+            }
+#ifdef STADIA_DEBUG_MEND
+            std::fprintf(stderr, "window %s%c read %d-%d text %lld-%lld fwd %lld gaps %d cost %d net %d kept\n",
+                         g_.ctg[A.txt >> 1].name.c_str(), rev ? '-' : '+', qa, q, (long long)oa, (long long)o,
+                         (long long)(rev ? L - o : oa), gaps, cost, net);
+#endif
+            for (auto& e : in) push(out, e.c, e.n);
+        };
+        for (size_t i = 0; i < A.ops.size(); ++i) {
+            char c = A.ops[i].c;
+            u32 left = A.ops[i].n;
+            while (left) {
+                while (w < win.size() && !open && win[w].second <= o) ++w;
+                u32 take = left;
+                if (c == 'M') {
+                    if (open) {
+                        if (o >= win[w].second) {
+                            close();
+                            ++w;
+                            in.clear();
+                            continue;
+                        }
+                        take = u32(std::min<i64>(left, win[w].second - o));
+                    } else if (w < win.size()) {
+                        if (o >= win[w].first) {
+                            open = true;
+                            front = out.empty() && o > win[w].first;
+                            qa = q;
+                            oa = o;
+                            in.clear();
+                            cost = gaps = wrong = 0;
+                            proof = 0;
+                            continue;
+                        }
+                        take = u32(std::min<i64>(left, win[w].first - o));
+                    }
+                }
+                Ops& to = open ? in : out;
+                if (open) {
+                    if (c == 'M') {
+                        const int m = differ(q, o, take);
+                        cost += PATH.x * m;
+                        wrong += m;
+                        proof += 2.0 * take - PATH.x * m;
+                    } else {
+                        cost += gap_pen(PATH, take);
+                        gaps += take > 3;
+                        proof -= Law::gap(Law::GERM, double(take));
+                    }
+                }
+                push(to, c, take);
+                if (c != 'D') q += i32(take);
+                if (c != 'I') o += take;
+                left -= take;
+            }
+        }
+        if (open) {  // the read ends inside a repeat
+            if (doubt() && !front) {
+                STADIA_CLOCK(mend_end);
+                Ops t;
+                i32 dq;
+                i64 dt;
+                const i64 now = i64(q - qa) + (o - oa) - cost - (q < hi ? rate_.clip : 0),
+                          best = tail(qa, hi - qa, A.txt, oa, L - oa, false, rate_.clip, t, dq, dt) -
+                                 (dq < hi - qa ? rate_.clip : 0);
+                if (dq > 0 && best > now) {
+                    for (auto& e : t) push(out, e.c, e.n);
+                    q = qa + dq;
+                    o = oa + dt;
+                    in.clear();
+                    forget(qa, Q_.n);
+                }
+            }
+            for (auto& e : in) push(out, e.c, e.n);
+        }
+        for (const auto& w2 : gone)
+            std::erase_if(A.odd, [&](const Aln::Odd& e) { return e.qa >= w2.first && e.qb <= w2.second; });
+        A.ops.swap(out);
+        A.q1 = q;
+        A.o1 = o;
+    }
+
+    // how far a gap can move without changing the alignment of any base; bounded by the matched stretches around it
+    int slide(const Aln& A, char c, i32 q, i64 o, i32 g, int room, bool left) const {
+        const u64 T = text_begin(A.txt);
+        int s = 0;
+        auto tb = [&](i64 x) { return g_.in_segment(T + u64(x)) ? g_.base(T + u64(x)) : 4; };
+        if (c == 'D') {
+            if (left)
+                while (s < room && tb(o - 1 - s) == tb(o + g - 1 - s)) ++s;
+            else
+                while (s < room && tb(o + s) == tb(o + g + s)) ++s;
+        } else {
+            if (left)
+                while (s < room && Q_.code[size_t(q - 1 - s)] == Q_.code[size_t(q + g - 1 - s)]) ++s;
+            else
+                while (s < room && Q_.code[size_t(q + s)] == Q_.code[size_t(q + g + s)]) ++s;
+        }
+        return s;
+    }
+    struct Count {
+        double sub = 0, gap = 0, paired = 0;
+    };
+    // Lists the differences of an alignment with the bits that each costs under the read's rates; a gap counts once
+    // for all of its equivalent placements. The score is what the matching bases are worth less these costs. An odd
+    // stretch is one difference.
+    double score(Aln& A) const {
+        STADIA_CLOCK(score);
+        const u64 T = text_begin(A.txt);
+        i32 q = A.q0;
+        i64 o = A.o0;
+        A.nm = 0;
+        A.ev.clear();
+        A.run.clear();
+        A.prior = 0;
+        double lost = 0;
+        size_t z = 0;
+        i64 same = 0;
+        int wrong = 0, gaps = 0;
+        auto put = [&](i32 a, i32 b, double bits, bool sub = false) {
+            A.ev.push_back({a, b, bits, sub});
+            lost += bits;
+        };
+        for (const auto& e : A.odd) {
+            const double g =
+                e.llr > 0 ? Law::gap(Law::GERM, double(std::max<i64>(e.qb - e.qa, e.ob - e.oa)))
+                          : Law::gap(Law::GERM, double(e.qb - e.qa)) + Law::gap(Law::GERM, double(e.ob - e.oa));
+            put(e.qa, e.qb, fall(e.qa, e.qb) + g - (generous_ ? std::max(0.0, e.llr) : 0));
+        }
+        for (size_t i = 0; i < A.ops.size(); ++i) {
+            const auto [op, len] = A.ops[i];
+            if (op == 'M') {
+                A.run.push_back({q, o});
+                const bool clean = inside(T + u64(o), T + u64(o) + len);
+                for (u32 b = 0; b < len; b += 32) {
+                    u64 d = mism_bits(get32(Q_.f(), q + i64(b)) ^ g_.text32(i64(T) + o + b));
+                    if (Q_.has_n) d |= get32(Q_.NF.data() + Query::PADW, q + i64(b)) & ODD;
+                    if (!clean) d |= g_.nmask32(i64(T) + o + b, T, T + u64(text_len(A.txt)));
+                    for (d &= low_bases(int(std::min<u32>(32, len - b))); d; d &= d - 1) {
+                        const i32 p = q + i32(b) + (std::countr_zero(d) >> 1);
+                        ++A.nm;
+                        while (z < A.odd.size() && p >= A.odd[z].qb) ++z;
+                        if (z < A.odd.size() && p >= A.odd[z].qa) continue;
+                        const u8 w = Q_.qual[size_t(p)];
+                        ++wrong;
+                        put(p, p + 1, Q_.code[size_t(p)] > 3 ? rate_.hit[w] : rate_.hit[w] - rate_.miss[w], true);
+                    }
+                }
+                q += i32(len);
+                o += len;
+                same += len;
+                continue;
+            }
+            A.nm += int(len);
+            bool in = false;
+            for (const auto& e : A.odd)
+                in |= q >= e.qa && o >= e.oa && q + (op == 'I' ? i32(len) : 0) <= e.qb &&
+                      o + (op == 'D' ? i64(len) : 0) <= e.ob;
+            if (!in) {
+                const int L = i && A.ops[i - 1].c == 'M' ? int(std::min<u32>(A.ops[i - 1].n, 64)) : 0,
+                          R = i + 1 < A.ops.size() && A.ops[i + 1].c == 'M' ? int(std::min<u32>(A.ops[i + 1].n, 64))
+                                                                            : 0;
+                const int ways = 1 + slide(A, op, q, o, i32(len), L, true) + slide(A, op, q, o, i32(len), R, false);
+                const double g = std::max(1.0, rate_.gap_cost(double(len)) - std::log2(double(ways)));
+                ++gaps;
+                put(q, op == 'I' ? q + i32(len) : q, g + (op == 'I' ? fall(q, q + i32(len)) : 0));
+            }
+            if (op == 'I') q += i32(len);
+            else o += len;
+        }
+        if (!A.odd.empty())
+            std::stable_sort(A.ev.begin(), A.ev.end(), [](const Ev& a, const Ev& b) { return a.q < b.q; });
+        const double raw = fall(A.q0, A.q1) - lost;
+        if (const double like = generous_ ? 0 : A.similar(); like > 0) {
+            for (const auto& e : A.odd) same -= e.qb - e.qa;
+            A.prior = std::max(0.0, like + 1.66 * double(same) - 4.46 * wrong - 4.9 * gaps - raw);
+        }
+        A.S = raw - A.prior - (A.q0 > 0 ? rate_.clip : 0) - (A.q1 < Q_.n ? rate_.clip : 0);
+        return A.S;
+    }
+    // Only where the differences are, not what they cost.
+    void differences(Aln& A) const {
+        const u64 T = text_begin(A.txt);
+        i32 q = A.q0;
+        i64 o = A.o0;
+        A.ev.clear();
+        A.run.clear();
+        for (const auto& e : A.ops) {
+            if (e.c == 'M') {
+                A.run.push_back({q, o});
+                for (u32 b = 0; b < e.n; b += 32)
+                    for (u64 d = mism_bits(get32(Q_.f(), q + i64(b)) ^ g_.text32(i64(T) + o + b)) &
+                                 low_bases(int(std::min<u32>(32, e.n - b)));
+                         d; d &= d - 1) {
+                        const i32 p = q + i32(b) + (std::countr_zero(d) >> 1);
+                        A.ev.push_back({p, p + 1, 0, Q_.code[size_t(p)] < 4});
+                    }
+            } else A.ev.push_back({q, e.c == 'I' ? q + i32(e.n) : q, 0, false});
+            if (e.c != 'D') q += i32(e.n);
+            if (e.c != 'I') o += e.n;
+        }
+    }
+    Count tally(const Aln& A) const {  // differences outside of odd stretches
+        const u64 T = text_begin(A.txt);
+        i32 q = A.q0;
+        i64 o = A.o0;
+        Count c;
+        size_t z = 0;
+        for (const auto& e : A.ops) {
+            while (z < A.odd.size() && q >= A.odd[z].qb) ++z;
+            const bool in = z < A.odd.size() && q + i32(e.c == 'D' ? 0 : e.n) >
+                                                    A.odd[z].qa;  // a run that touches an odd stretch does not count
+            if (!in && e.c == 'M') {
+                int m = 0;
+                for (u32 b = 0; b < e.n; b += 32)
+                    m += std::popcount(mism_bits(get32(Q_.f(), q + i64(b)) ^ g_.text32(i64(T) + o + b)) &
+                                       low_bases(int(std::min<u32>(32, e.n - b))));
+                c.sub += m;
+                c.paired += e.n;
+            } else if (!in) c.gap += 1;
+            if (e.c != 'D') q += i32(e.n);
+            if (e.c != 'I') o += e.n;
+        }
+        return c;
+    }
+    void set_rates(double sub, double gap, double n, double called = 0) {
+        rate_.set(sub, gap, n, called, scale_.unit);
+        earn();
+    }
+    void earn() {
+        earn_.resize(size_t(Q_.n) / 64 + 2);
+        double t = 0;
+        earn_[0] = 0;
+        for (i32 b = 0; b < Q_.n; b += 64) {
+            t += worth(b, std::min(b + 64, Q_.n));
+            earn_[size_t(b >> 6) + 1] = t;
+        }
+    }
+    double worth(i32 a, i32 b) const {  // bits of the bases [a,b) if all match
+        double s[4] = {0, 0, 0, 0};
+        const u8* const w = Q_.qual.data();
+        i32 i = a;
+        for (; i + 4 <= b; i += 4)
+            for (int k = 0; k < 4; ++k) s[k] += rate_.hit[w[i + k]];
+        for (; i < b; ++i) s[0] += rate_.hit[w[i]];
+        double t = (s[0] + s[1]) + (s[2] + s[3]);
+        if (!known_.empty()) {
+            float f = 0;
+            for (i = a; i < b; ++i) f += known_[size_t(i)];
+            t -= double(f);
+        }
+        return t;
+    }
+    double fall(i32 a, i32 b) const {
+        if ((a >> 6) == (b >> 6)) return a < b ? worth(a, b) : 0.0;
+        const i32 x = (a + 63) >> 6, y = b >> 6;
+        return (a & 63 ? worth(a, x << 6) : 0.0) + (earn_[size_t(y)] - earn_[size_t(x)]) +
+               (b & 63 ? worth(y << 6, b) : 0.0);
+    }
+    // Discounts what could be known without a place, from now on and in the places found so far.
+    void discount(std::vector<Aln>& pool) {
+        if (!known_.empty() || !Q_.n) return;
+        novelty();
+        earn();
+        for (Aln& a : pool) score(a);
+    }
+    // How much of the 2 bits of each base can be predicted without knowing where the read comes from: by a mixture of
+    // three predictors, a uniform one, the contexts of the genome, and the last place in the read with the same 11
+    // bases before it. Each has the weight that its predictions so far have earned (fixed-share mixing). Tandem
+    // repeats, satellites and transposons say little about where a read comes from.
+    void novelty() {
+        STADIA_CLOCK(novelty);
+        static const auto CHANCE = [] {
+            std::array<float, 256> t{};
+            for (int i = 0; i < 256; ++i) t[size_t(i)] = float(std::exp2(-double(i) / Context::UNIT));
+            return t;
+        }();
+        constexpr int K = 11;
+        constexpr size_t H = 1 << 12;
+        constexpr float SHARE = 1.f / 64;
+        const int k = cx_.k;
+        const u8* const info = cx_.info.data();
+        known_.assign(size_t(Q_.n), 0.f);
+        seen_.assign(H, -1);
+        float w0 = 1.f / 3, w1 = w0, w2 = w0;
+        u64 w = 0, x = 0;
+        i32 run = 0, from = -1;
+        int good = 0, bad = 0;
+        u32 at[64];
+        for (i32 a = 0; a < Q_.n; a += 64) {
+            const i32 z = std::min(a + 64, Q_.n);
+            for (i32 i = a; i < z; ++i) {
+                x = (x >> 2) | u64(Q_.code[size_t(i)] & 3) << (2 * k);
+                at[i - a] = u32(x);
+                __builtin_prefetch(info + x);
+            }
+            for (i32 i = a; i < z; ++i) {
+                const u8 b = Q_.code[size_t(i)];
+                if (b > 3) {
+                    run = 0;
+                    from = -1;
+                    continue;
+                }
+                const float p1 = run >= k ? CHANCE[info[at[i - a]]] : .25f;
+                float p2 = .25f;
+                if (from >= 0) {
+                    const float hit = (float(good) + 1.f) / (float(good) + 1.5f);
+                    if (Q_.code[size_t(from)] == b) {
+                        p2 = hit;
+                        good = std::min(good + 1, 64);
+                        bad = std::max(0, bad - 1);
+                    } else {
+                        p2 = (1 - hit) / 3;
+                        good /= 4;
+                        bad += 8;
+                    }
+                    from = bad > 16 ? -1 : from + 1;
+                }
+                const float m = w0 * .25f + w1 * p1 + w2 * p2;
+                known_[size_t(i)] = 2 + std::log2(m);
+                w0 = (1 - SHARE) * w0 * .25f / m + SHARE / 3;
+                w1 = (1 - SHARE) * w1 * p1 / m + SHARE / 3;
+                w2 = 1 - w0 - w1;
+                w = (w << 2 | b) & ((1ULL << (2 * K)) - 1);
+                if (++run < K) continue;
+                const size_t h = (w * 0x9E3779B97F4A7C15ULL) >> 52;
+                const i32 e = seen_[h];
+                seen_[h] = i + 1;
+                if (from < 0 && e >= K) {
+                    bool same = true;
+                    for (int d = 1; d <= K && same; ++d) same = Q_.code[size_t(e - d)] == Q_.code[size_t(i + 1 - d)];
+                    if (same) {
+                        from = e;
+                        good = bad = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // The part of an alignment on read [a,b) and text [ta,tb), from its first to its last matched base; no operations
+    // if nothing is left.
+    static Aln part(const Aln& A, i32 a, i32 b, i64 ta = 0, i64 tb = std::numeric_limits<i64>::max()) {
+        Aln P;
+        P.txt = A.txt;
+        P.line = A.line;
+        i32 q = A.q0;
+        i64 o = A.o0;
+        bool on = false;
+        for (const auto& e : A.ops) {
+            if (e.c == 'M') {
+                const i64 x = std::max<i64>({0, a - i64(q), ta - o}),
+                          y = std::min<i64>({i64(e.n), b - i64(q), tb - o});
+                if (y > x) {
+                    if (!on) {
+                        P.q0 = q + i32(x);
+                        P.o0 = o + x;
+                        on = true;
+                    }
+                    push(P.ops, 'M', y - x);
+                    P.q1 = q + i32(y);
+                    P.o1 = o + y;
+                }
+                q += i32(e.n);
+                o += e.n;
+            } else {
+                if (on && q < b && o < tb) push(P.ops, e.c, e.n);
+                if (e.c == 'I') q += i32(e.n);
+                else o += e.n;
+            }
+        }
+        while (!P.ops.empty() && P.ops.back().c != 'M') P.ops.pop_back();
+        for (const auto& e : A.odd)
+            if (on && e.qa >= P.q0 && e.qb <= P.q1 && e.oa >= P.o0 && e.ob <= P.o1) P.odd.push_back(e);
+        return P;
+    }
+    // Two alignments on one text that cover the same bases of the read (a deletion between similar sequences) or of
+    // the text (an additional copy) are cut where the two together are worth most.
+    void meet(Aln& x, Aln& y) const {
+        const bool late = against(x.txt);
+        std::vector<double> l, r;
+        for (int turn = 0; turn < 2 && !x.ops.empty() && !y.ops.empty() && (x.q1 > y.q0 || x.o1 > y.o0); ++turn) {
+            const bool text = x.q1 <= y.q0;
+            const i64 lo = text ? y.o0 : y.q0, hi = text ? x.o1 : x.q1;
+            earned(x, text, lo, hi, l);
+            earned(y, text, lo, hi, r);
+            size_t at = 0;
+            double most = -1e300;
+            for (size_t c = 0; c < l.size(); ++c) {
+                const double t = l[c] - r[c];
+                if (t > most + 1e-9 || (late && t > most - 1e-9)) {
+                    most = std::max(most, t);
+                    at = c;
+                }
+            }
+            const i64 cut = lo + i64(at);
+            constexpr i32 Q = std::numeric_limits<i32>::max();
+            constexpr i64 O = std::numeric_limits<i64>::max();
+            x = text ? part(x, 0, Q, 0, cut) : part(x, 0, i32(cut));
+            y = text ? part(y, 0, Q, cut, O) : part(y, i32(cut), Q);
+        }
+    }
+    // Bits earned under the path law before each coordinate of [lo,hi], along the text or along the read.
+    void earned(const Aln& A, bool text, i64 lo, i64 hi, std::vector<double>& s) const {
+        std::vector<double> d(size_t(hi - lo) + 2, 0.0);
+        const u64 T = text_begin(A.txt);
+        i64 q = A.q0, o = A.o0;
+        auto at = [&](i64 c, double v) { d[size_t(std::clamp<i64>(c - lo, -1, hi - lo) + 1)] += v; };
+        for (const auto& e : A.ops) {
+            if (e.c != 'M') {
+                at(text ? o : q, double(e.n) - gap_pen(PATH, e.n));
+                (e.c == 'I' ? q : o) += e.n;
+                continue;
+            }
+            const i64 c = text ? o : q, a = std::max<i64>(0, lo - c),
+                      b = std::min<i64>(e.n, hi - c);  // what lies before adds the same to every cut
+            for (i64 i = a; i < b; ++i)
+                at(c + i, g_.in_segment(T + u64(o + i)) && g_.base(T + u64(o + i)) == Q_.code[size_t(q + i)]
+                              ? 2.0
+                              : 2.0 - PATH.x);
+            q += e.n;
+            o += e.n;
+        }
+        s.resize(size_t(hi - lo) + 1);
+        double c = 0;
+        for (size_t i = 0; i < s.size(); ++i) s[i] = c += d[i];
+    }
+
+    // ---------------------------------------------------------------- competing places
+    // What the best chain explains of the read up to each position; a stretch that another chain leaves out may be a
+    // copy of it, at the price of two junctions.
+    void survey() {
+        cover_.assign(size_t(Q_.n) / 16 + 2, 0.0);
+        if (chain_.empty()) return;
+        auto put = [&](i32 a, i32 b, double v) {
+            for (i32 x = a; x < b;) {
+                const i32 e = std::min(b, (x | 15) + 1);
+                cover_[size_t(x >> 4) + 1] += v * (e - x);
+                x = e;
+            }
+        };
+        i32 at = 0;
+        for (i32 k : chain_[0].fr) {
+            const Frag& f = frag_[size_t(k)];
+            const i32 a = std::max(at, f.q), b = f.q + f.n;
+            if (b <= a) continue;
+            if (dense_) put(a, b, 2.0);
+            else
+                for (auto z = std::lower_bound(start_.begin(), start_.end(), a); z != start_.end() && *z <= b - ix_.k;
+                     ++z)
+                    cover_[size_t(*z >> 4) + 1] += value_[size_t(z - start_.begin())];
+            at = b;
+        }
+        for (size_t i = 1; i < cover_.size(); ++i) cover_[i] += cover_[i - 1];
+    }
+    double copied(i32 a, i32 b) const {
+        return b - a < 53 ? 0.0 : std::max(0.0, cover_[size_t(b >> 4)] - cover_[size_t((a + 15) >> 4)] - 2 * far_);
+    }
+    // Score of the best path of chains through each of the given chains: what counts is not how much of the read one
+    // chain explains, but how much of it can be explained together with that chain. `in`, `off`: what it costs to
+    // come to a chain from what is explained already, and to leave it. Returns what the best path explains by itself.
+    double through(const std::vector<i32>& use, std::vector<double>& T, const std::vector<double>& in,
+                   const std::vector<double>& off) const {
+        const size_t N = use.size();
+        T.assign(N, 0.0);
+        std::vector<i32> v(N);
+        std::iota(v.begin(), v.end(), 0);
+        double all = 0;
+        auto C = [&](i32 k) -> const Chain& { return chain_[size_t(use[size_t(k)])]; };
+        std::sort(v.begin(), v.end(), [&](i32 a, i32 b) {
+            return C(a).q0 != C(b).q0   ? C(a).q0 < C(b).q0
+                   : C(a).q1 != C(b).q1 ? C(a).q1 < C(b).q1
+                                        : use[size_t(a)] < use[size_t(b)];
+        });
+        std::vector<double> F(N), B(N), P(N, 0.0), E(N * N, -1e18), own(N);
+        for (size_t j = 0; j < N; ++j) {
+            const Chain& c = C(v[j]);
+            own[j] = c.f;
+            for (size_t i = 1; i < c.fr.size(); ++i) {
+                const Frag &x = frag_[size_t(c.fr[i - 1])], &y = frag_[size_t(c.fr[i])];
+                if ((y.q - x.q) - (y.o - x.o) >= 53) own[j] += copied(x.q + x.n, y.q);
+            }
+        }
+        for (size_t j = 0; j < N; ++j) {
+            const Chain& b = C(v[j]);
+            F[j] = -in[size_t(v[j])];
+            B[j] = -off[size_t(v[j])];
+            for (size_t i = 0; i < j; ++i) {
+                const Chain& a = C(v[i]);
+                const i32 ov = std::max(0, a.q1 - b.q0);
+                if (b.q1 <= a.q1 || b.q0 <= a.q0 || 2 * ov > std::min(a.q1 - a.q0, b.q1 - b.q0)) continue;
+                const double e = -(dense_ ? 2.0 : 10.0 * double(cert_.size()) / std::max(1, Q_.n)) * ov -
+                                 leap(a.txt, a.q1, a.o0, a.o1, b.txt, b.q0, b.o0, b.o1) + copied(a.q1, b.q0);
+                E[i * N + j] = e;
+                F[j] = std::max(F[j], F[i] + e);
+                P[j] = std::max(P[j], P[i] + e);
+            }
+            F[j] += own[j];
+            P[j] += own[j];
+            all = std::max(all, P[j]);
+        }
+        for (size_t i = N; i-- > 0;) {
+            for (size_t j = i + 1; j < N; ++j) B[i] = std::max(B[i], E[i * N + j] + own[j] + B[j]);
+            T[size_t(v[i])] = F[i] + B[i];
+        }
+        return all;
+    }
+    // Seeds with more places than are listed may lack the one next to what is explained already, which is the most
+    // likely one: it is looked up there.
+    void look_around(const Span& u, const std::vector<Aln>& pool) {
+        bool open = false;
+        for (const Cert& c : cert_) open |= c.left > 0;
+        if (!open) return;
+        const int k = ix_.k;
+        constexpr i64 SIDE = 1000;
+        std::vector<std::pair<u64, u64>> win;  // stretches of the doubled text
+        for (const Aln& a : pool)
+            for (int end = 0; end < 2; ++end) {
+                if (end ? std::abs(a.q0 - u.second) > 50 : std::abs(a.q1 - u.first) > 50) continue;
+                const i64 at = end ? a.o0 : a.o1, len = u.second - u.first, L = text_len(a.txt);
+                const u64 T = text_begin(a.txt);
+                win.push_back({T + u64(std::max<i64>(0, at - len - SIDE)), T + u64(std::min(L, at + len + SIDE))});
+            }
+        if (win.empty() || win.size() > 8) return;
+        std::vector<std::pair<u64, i32>> key;
+        for (size_t i = 0; i < seed_.size(); ++i) key.push_back({seed_[i].w >> (64 - 2 * k), i32(i)});
+        std::sort(key.begin(), key.end());
+        std::vector<u8> code;
+        for (auto [a, b] : win) {
+            code.resize(size_t(b - a));
+            for (u64 x = a; x < b; ++x) code[size_t(x - a)] = g_.in_segment(x) ? u8(g_.base(x)) : u8(4);
+            scan_syncmers(code.data(), i64(b - a), k, ix_.s, [&](i64 q, bool rc) {
+                const u64 X = a + u64(q), t = rc ? 2 * g_.G - X - u64(k) : X,
+                          w = rev2(g_.text32(i64(t))) >> (64 - 2 * k);
+                for (auto z = std::lower_bound(key.begin(), key.end(), std::pair<u64, i32>{w, 0});
+                     z != key.end() && z->first == w; ++z) {
+                    const Seed& x = seed_[size_t(z->second)];
+                    hit_.push_back({x.q, x.rc ? 2 * g_.G - u64(k) - t : t});
+                }
+                return false;
+            });
+        }
+    }
+
+    // Alignments of all chains that can matter: those through which a path runs that is about as good as the best.
+    // They are cut where they stop following the read, and stretches that the best path of alignments leaves
+    // unexplained are searched again.
+    std::vector<Aln> compete() {
+        STADIA_CLOCK(compete);
+        std::vector<Aln> pool;
+        rival_.clear();
+        base_.clear();
+        crowd_ = 0;
+        stray_ = false;
+        double lead = -1e300;
+        u32 lines = 0;
+        if (chain_.empty()) return pool;
+        taken_.assign(chain_.size(), 0);
+        rate_.clip = int(std::lround(std::log2(2.0 * (Q_.n + 1))));
+        if (!rated_) {
+            rate_.set(0, 0, Q_.n, 0, scale_.unit);
+            earn_.clear();
+        }
+        struct Known {
+            u32 txt;
+            i32 from, to;
+            i64 d0, d1;
+        };
+        std::vector<Known>
+            known;  // the explanation so far: what lies where, and the diagonals at both ends of each step
+        std::vector<Span> open{{0, Q_.n}}, past;
+        std::vector<i32> use, pick;
+        std::vector<double> T;
+        std::vector<Hit> hits;
+        std::vector<Cert> certs;
+        const u64 few = few_, over = over_;
+        const bool dense = dense_;
+        const i64 reach = reach_;
+        bool kept = false;
+        for (int round = 0; round < 6 && !open.empty() && pool.size() < 512 + size_t(Q_.n) / 1000; ++round) {
+            bool found = false;
+            for (const Span& u : open) {
+                past.push_back(u);
+                use.clear();
+                bool crowded = false, again = false;
+                std::vector<double> in, off;
+                std::vector<std::pair<i32, double>> rest;
+                const size_t before = pool.size();
+                double alone = 0;
+                const size_t looks = look_.size();
+            search:
+                if (round) {  // a sample was enough for the read as a whole; what is left of it gets a sample of its
+                              // own
+                    if (!kept) {
+                        kept = true;
+                        hits.swap(hit_);
+                        certs.swap(cert_);
+                    }
+                    const i32 a = std::max(0, u.first - ix_.k), b = std::min(Q_.n, u.second + ix_.k),
+                              step = sample(a, b);
+                    dense_ = again || step < 24;
+                    reach_ = dense_ ? MAXGAP : 1 << 20;
+                    if (again) {  // seeds with many places have nothing to say about a distant relative
+                        aside_.clear();
+                        seeds(a, b, 1, CAP, true, &aside_);
+                    } else {
+                        seeds(a, b, dense_ ? 1 : step, CAP, true);
+                        if (dense_) look_around(u, pool);
+                    }
+                    fragments();
+                    chains(true);
+                    taken_.assign(chain_.size(), 0);
+                }
+                use.clear();
+                in.clear();
+                off.clear();
+                rest.clear();
+                for (size_t i = 0; i < chain_.size(); ++i)
+                    if (use.size() < 64) use.push_back(i32(i));
+                    else if (2 * chain_[i].f >= chain_[0].f) rest.push_back({i32(i), 0.0});
+                if (use.empty()) continue;
+                if (round) {  // the way there and back counts as much as what is found
+                    std::vector<std::pair<double, double>> way(chain_.size());
+                    std::vector<double> net(chain_.size());
+                    std::priority_queue<double, std::vector<double>, std::greater<double>> best;  // the 64 best
+                    size_t some = 0, ahead = 0;
+                    for (size_t i = 0; i < chain_.size(); ++i, ++some) {
+                        const Chain& c = chain_[i];
+                        // chains come in the order of f, which is more than they can be worth: the others change nothing
+                        if (best.size() == 64 && c.f < best.top() && c.f < net[ahead] - 16 && 2 * c.f < chain_[ahead].f) break;
+                        way[i] = fares(c.txt, c.q0, c.q1, c.o0, c.o1, pool, before);
+                        if (c.q0 <= ix_.k) way[i].first = 0;
+                        if (c.q1 >= Q_.n - ix_.k) way[i].second = 0;
+                        net[i] = c.f - way[i].first - way[i].second;
+                        if (net[i] > net[ahead]) ahead = i;
+                        best.push(net[i]);
+                        if (best.size() > 64) best.pop();
+                    }
+                    use.resize(some);
+                    std::iota(use.begin(), use.end(), 0);
+                    std::stable_sort(use.begin(), use.end(),
+                                     [&](i32 a, i32 b) { return net[size_t(a)] > net[size_t(b)]; });
+                    crowded = std::count_if(use.begin(), use.end(), [&](i32 k) { return net[size_t(k)] >= net[size_t(use[0])] - 16; }) > 8;
+                    rest.clear();
+                    for (size_t i = 64; i < use.size(); ++i)
+                        if (const i32 k = use[i]; 2 * chain_[size_t(k)].f >= chain_[size_t(use[0])].f)
+                            rest.push_back({k, way[size_t(k)].first + way[size_t(k)].second});
+                    if (use.size() > 64) use.resize(64);
+                    for (i32 k : use) {
+                        in.push_back(way[size_t(k)].first);
+                        off.push_back(way[size_t(k)].second);
+                    }
+                } else {
+                    in.assign(use.size(), 0.0);
+                    off.assign(use.size(), 0.0);
+                }
+                remember(use, in, off, rest);
+                if (!round) crowd_ = rest.size();
+                survey();
+                alone = through(use, T, in, off);
+                double top = -1e300;
+                for (double t : T) top = std::max(top, t);
+                if (!round) {
+                    sample_ = top;
+                    if (!dense_ && top <= 60 + place_) return pool;
+                }                    // no place stands out: a denser sample is needed
+                else if (!dense_) {  // the best path of places explains less than a quarter of the sample: a distant
+                                     // relative, for which every seed is needed, or nothing at all
+                    double most = 0;
+                    for (double v : value_) most += v;
+                    if (alone < 0.25 * intact_ * most) {
+                        if (!single_ || look_.size() == looks || look_.back().left > 0) {  // a repeat that lies everywhere: more seeds tell no more
+                            look_.erase(look_.begin() + i64(looks), look_.end());
+                            continue;
+                        }
+                        again = true;
+                        look_.erase(look_.begin() + i64(looks), look_.end());
+                        goto search;
+                    }
+                }
+#ifdef STADIA_DEBUG
+                std::fprintf(stderr, "round %d stretch %d-%d dense %d hits %zu frags %zu chains %zu top %.0f\n",
+                             round, u.first, u.second, dense_, hit_.size(), frag_.size(), chain_.size(), top);
+                for (size_t z = 0; z < use.size() && z < 8; ++z) {
+                    const Chain& c = chain_[size_t(use[z])];
+                    std::fprintf(stderr, "    %s%c q %d-%d o %lld-%lld f %.0f through %.0f frags %zu\n",
+                                 g_.ctg[c.txt >> 1].name.c_str(), c.txt & 1 ? '-' : '+', c.q0, c.q1, (long long)c.o0,
+                                 (long long)c.o1, c.f, T[z], c.fr.size());
+                }
+#endif
+                pick.clear();
+                for (size_t i = 0; i < use.size(); ++i)
+                    if (T[i] >= top - 0.02 * alone - 60) pick.push_back(i32(i));
+                std::sort(pick.begin(), pick.end(), [&](i32 a, i32 b) {
+                    return T[size_t(a)] != T[size_t(b)] ? T[size_t(a)] > T[size_t(b)] : a < b;
+                });
+                if (!dense_) {  // an origin explains most of the seeds that it spans; of distant relatives a few are
+                                // enough
+                    size_t n = 0;
+                    for (size_t i = 0; i < pick.size(); ++i) {
+                        const Chain& c = chain_[size_t(use[size_t(pick[i])])];
+                        if (i < 4 || (c.got > 2 && c.got > 0.6 * intact_ * c.of)) pick[n++] = pick[i];
+                    }
+                    pick.resize(n);
+                }
+                if (!dense_ && pick.size() > 1 && contradict(use)) {
+                    crowd_ += pick.size() - 1;
+                    pick.resize(1);
+                    stray_ |= !round;
+                }  // a relative of many places: one of them is shown, none is believed
+                if (crowded) {  // it fits many places equally well: one of them, drawn by lot, stands for all
+                    size_t n = 0;
+                    while (n < pick.size() && T[size_t(pick[n])] >= top - 1e-6) ++n;
+                    pick[0] = pick[Q_.hash % n];
+                    crowd_ += pick.size() - 1;
+                    pick.resize(1);
+                }
+                if (round)
+                    std::erase_if(pick, [&](i32 i) {
+                        return message(chain_[size_t(use[size_t(i)])]) < LEAST;
+                    });  // too little to pay for a junction
+                lead = -1e300;
+                rival_.clear();
+                // A place may explain neighbouring stretches better than what is known about them, so its alignment
+                // goes as far as it can. It ends a little behind the point where the read is known to be at this
+                // place anyway.
+                auto limits = [&](const Chain& c) {
+                    i32 lo = 0, hi = Q_.n;
+                    for (const Known& w : known)
+                        if (w.txt == c.txt) {
+                            if (w.to <= u.first && std::abs(w.d1 - (c.o0 - c.q0)) <= LONGGAP)
+                                lo = std::max(lo, w.to - 200);
+                            else if (w.from >= u.second && std::abs(w.d0 - (c.o1 - c.q1)) <= LONGGAP)
+                                hi = std::min(hi, w.from + 200);
+                        }
+                    return Span{lo, hi};
+                };
+                size_t tried = 0;
+                bool strangers = false;
+                double paid = 0;  // paid: for the junctions of the best place of this stretch
+                // Where the seeds show that nobody can place a stretch, one of its places is shown and the others are
+                // not even aligned.
+                const Look* const look = single_ && !round && !dense_ && !look_.empty() ? &look_.back() : nullptr;
+                std::vector<i32> shown;
+                for (i32 k : pick) {
+                    const size_t c = size_t(use[size_t(k)]);
+                    if (look && std::any_of(shown.begin(), shown.end(), [&](i32 h) {
+                            const Kin &x = look->kin[size_t(h)], &y = look->kin[size_t(k)];
+                            return 2 * (std::min(x.q1, y.q1) - std::max(x.q0, y.q0)) >= y.q1 - y.q0;
+                        })) {
+                        ++crowd_;
+                        continue;
+                    }
+                    if (tried >= 4 && strangers && !flawless(chain_[c])) {
+                        if (!round) ++crowd_;
+                        continue;
+                    }  // the read comes from none of these places
+                    if (tried && !matters(chain_[c], pool, before, paid)) continue;
+                    ++tried;
+                    taken_[c] = 1;
+                    found = true;
+                    std::vector<Aln> piece;
+                    const Span lim = limits(chain_[c]);
+                    base_align(chain_[c], lim.first, lim.second, piece);
+                    double most = 0;
+                    ++lines;
+                    for (size_t z = 0; z < piece.size(); ++z)
+                        piece[z].line = lines << 8 | u32(std::min<size_t>(z, 255));
+                    if (piece.empty()) continue;
+                    if (single_ && !round && pick.size() == 1 && piece.size() == 1 && piece[0].odd.empty() &&
+                        piece[0].q0 <= 20 &&
+                        piece[0].q1 >=
+                            Q_.n - 20) {  // the read as a whole at one place, and proof that there is no other
+                        Aln& A = piece[0];
+                        A.nm = edits(A);
+                        const double P = double(path_score(A));
+                        if (P > 400 && !dense_ && top > 60 + place_) {
+                            alone_ = true;
+                            A.S = P;
+                            pool.push_back(std::move(A));
+                            return pool;
+                        }
+                    }
+                    if (!rated_) {  // the best chain tells how accurate the read is
+                        rated_ = true;
+                        Count n;
+                        double exp = 0;
+                        for (const Aln& A : piece) {
+                            const Count t = tally(A);
+                            n.sub += t.sub;
+                            n.gap += t.gap;
+                            n.paired += t.paired;
+                            double e[4] = {0, 0, 0, 0};
+                            i32 q = A.q0;
+                            for (; q + 4 <= A.q1; q += 4)
+                                for (int k2 = 0; k2 < 4; ++k2) e[k2] += phred()[Q_.qual[size_t(q + k2)]];
+                            exp += e[0] + e[1] + e[2] + e[3];
+                        }
+                        set_rates(n.sub, n.gap, std::max(1.0, n.paired), exp);
+                    }
+                    for (const Aln& A : piece) {
+                        i32 from = A.q0;
+                        for (size_t z = 0; z <= A.odd.size(); ++z) {  // cut out what is unrelated
+                            if (z < A.odd.size() && A.odd[z].llr > 0) continue;
+                            Aln P = part(A, from, z < A.odd.size() ? A.odd[z].qa : A.q1);
+                            if (z < A.odd.size()) from = A.odd[z].qb;
+                            if (P.ops.empty()) continue;
+                            score(P);
+                            most = std::max(most, P.S);
+                            if (P.S > lead) {
+                                lead = P.S;
+                                set_rival(P);
+                                paid = 0;
+                                if (round) {
+                                    const auto [in, off] = fares(P.txt, P.q0, P.q1, P.o0, P.o1, pool, before);
+                                    paid = (P.q0 > OWN ? in : 0) + (P.q1 < Q_.n - OWN ? off : 0);
+                                }
+                            }
+                            if (P.S + P.prior + P.similar() + 2 * rate_.clip > 0) pool.push_back(std::move(P));
+                        }
+                    }
+                    if (look && most > place_ + 2 * rate_.clip && !flawless(chain_[c]) &&
+                        forlorn(*look, look->kin[size_t(k)]) > Doubt::VAIN && distance(piece) >= Doubt::FITS)
+                        shown.push_back(
+                            k);  // unless it fits after all: seeds with thousands of places do not list every one
+                    if (tried > 1 && !strangers && pool.size() > before + 1) strangers = conflict(pool, before);
+                }
+            }
+            if (!found || stray_) break;
+            {
+                const auto way = explain(pool);
+                if (way.size() != 1 || pool[size_t(way[0].piece)].S < 400 || way[0].from > 50 ||
+                    way[0].to < Q_.n - 50)
+                    discount(pool);
+            }
+            open.clear();
+            base_.clear();
+            i32 at = 0;  // what is still unexplained is searched again
+            auto gap = [&](i32 a, i32 b) {
+                if (b - a >= ix_.k && std::find(past.begin(), past.end(), Span{a, b}) == past.end())
+                    open.push_back({a, b});
+            };
+            known.clear();
+            for (const auto& w : explain(pool)) {
+                const Aln& z = pool[size_t(w.piece)];
+                known.push_back({z.txt, w.from, w.to, z.at(w.from) - w.from, z.at(w.to - 1) - (w.to - 1)});
+                gap(at, w.from);
+                bare(base_, at, w.from);
+                losses(base_, z, w.from, w.to);
+                at = std::max(at, w.to);
+            }
+            gap(at, Q_.n);
+            bare(base_, at, Q_.n);
+        }
+        if (!pool.empty() && !generous_) {  // nothing in the read follows its rates: a distant relative of the
+                                            // reference is still better than nothing
+            double t;
+            explain(pool, &t);
+            if (t <= place_) {
+                generous_ = true;
+                for (Aln& a : pool) score(a);
+            }
+        }
+        if (kept) {
+            hits.swap(hit_);
+            certs.swap(cert_);
+            few_ = few;
+            over_ = over;
+            dense_ = dense;
+            reach_ = reach;
+        }
+        copies(pool);
+        return pool;
+    }
+    // Keeps the places of the current search for the question how sure the chosen one is.
+    // rest: chains that are not weighed further because there are too many, and their fares; as places they count.
+    void remember(const std::vector<i32>& use, const std::vector<double>& in, const std::vector<double>& off,
+                  const std::vector<std::pair<i32, double>>& rest) {
+        if (!single_ || use.empty()) return;
+        Look l;
+        const i32 k = ix_.k;
+        if (cert_.empty() && level_.empty()) return;
+        std::vector<std::pair<i32, i32>> v;
+        for (const auto& c : cert_) v.push_back({c.q, c.b - c.a});
+        for (const auto& c : level_) v.push_back({c.q, c.room});
+        std::sort(v.begin(), v.end());
+        for (const auto& x : v) {
+            l.seed.push_back(x.first);
+            l.wide.push_back(float(x.second));
+        }
+        l.errors = -std::log(std::max(1e-9, intact_)) / k;
+        std::vector<u64> left;
+        for (const auto& c : cert_) left.push_back(c.left);
+        for (const auto& c : level_) left.push_back(c.left);
+        std::nth_element(left.begin(), left.begin() + i64(left.size() / 2), left.end());
+        l.left = double(left[left.size() / 2]);
+        for (size_t i = 0; i < use.size() + rest.size(); ++i) {
+            const auto [id, fare] = i < use.size() ? std::pair<i32, double>(use[i], in[i] + off[i]) : rest[i - use.size()];
+            const Chain& c = chain_[size_t(id)];
+            Kin y;
+            y.txt = c.txt;
+            y.q0 = c.q0;
+            y.q1 = c.q1;
+            y.fare = fare;
+            i32 done = -1;
+            for (i32 z : c.fr) {
+                const Frag& f = frag_[size_t(z)];
+                for (auto a = std::lower_bound(l.seed.begin(), l.seed.end(), std::max(f.q, done));
+                     a != l.seed.end() && *a <= f.q + f.n - k; ++a) {
+                    y.at.push_back(*a);
+                    y.line.push_back(f.o - f.q);
+                    done = *a + 1;
+                }
+            }
+            if (y.at.empty()) y.line.push_back(c.o0 - c.q0);
+            l.kin.push_back(std::move(y));
+        }
+        look_.push_back(std::move(l));
+    }
+    // How many differences per base, beyond sequencing errors, a place has that n of the seeds on read [q0,q1) list.
+    // A seed lists it if it has no difference within the window that the other places, those not listed, leave the
+    // read in. Substitutions per base: 85 % of all differences.
+    double drift(const Look& l, i32 q0, i32 q1, double n) const {
+        const size_t a = size_t(std::lower_bound(l.seed.begin(), l.seed.end(), q0) - l.seed.begin()),
+                     b = size_t(std::upper_bound(l.seed.begin(), l.seed.end(), q1 - ix_.k) - l.seed.begin());
+        n = std::max(n, 0.5);
+        double x = l.errors;
+        for (int turn = 0; turn < 12;
+             ++turn) {  // Newton's method from below: the number listed is a convex function that falls
+            double f = 0, g = 0;
+            for (size_t i = a; i < b; ++i) {
+                const double w = double(l.wide[i]), p = std::exp(-x * w);
+                f += p;
+                g += p * w;
+            }
+            if (f <= n || g <= 0) break;
+            const double step = (f - n) / g;
+            x += step;
+            if (step < 1e-6) break;
+        }
+        return 0.85 * (x - l.errors);
+    }
+    // The same question asked of the seeds alone, before anything is aligned: how many of the seeds in its range a
+    // chain explains, and who else explains how many of them. Returns odds.
+    double forlorn(const Look& l, const Kin& x) const {
+        const i32 k = ix_.k;
+        auto within = [&](const std::vector<i32>& v) {
+            return double(std::upper_bound(v.begin(), v.end(), x.q1 - k) -
+                          std::lower_bound(v.begin(), v.end(), x.q0));
+        };
+        const double g1 = double(x.at.size()), rate = drift(l, x.q0, x.q1, g1), d1 = scale_.at(rate),
+                     len = x.q1 - x.q0;
+        double kin = 0, m = 0;
+        std::vector<double> d2(size_t(g1) + 1, -1);
+        for (const Kin& y : l.kin) {
+            if (&y == &x || 2 * (std::min(x.q1, y.q1) - std::max(x.q0, y.q0)) < x.q1 - x.q0 ||
+                y.same(x.txt, x.near(x.q0 + (x.q1 - x.q0) / 2), x.q0 + (x.q1 - x.q0) / 2))
+                continue;
+            if (const double g = within(y.at); g >= 1) {
+                double& d = d2[size_t(std::min(g, g1))];
+                if (d < 0) d = g < g1 ? scale_.at(drift(l, x.q0, x.q1, g)) : d1;
+                kin += Doubt::ratio(d1, d);
+                m += 1;
+            }
+        }
+        return kin + (m > 0 ? l.left * kin / m : 0) + Doubt::missing(scale_, rate * len, 1e-3 * len, 0);
+    }
+    double noise(i32 a, i32 b) const {
+        double e = 0;
+        for (i32 q = a; q < b; ++q) e += phred()[Q_.qual[size_t(q)]];
+        return b > a ? e / (b - a) : 0;
+    }  // announced errors per base
+    // Substitutions of the pieces of an alignment that are not sequencing errors, in units of Doubt.
+    double distance(const std::vector<Aln>& piece) const {
+        double n = 0, len = 0;
+        Aln x;
+        for (const Aln& a : piece) {
+            x = a;
+            differences(x);
+            for (const Ev& e : x.ev)
+                if (e.sub && std::none_of(a.odd.begin(), a.odd.end(),
+                                          [&](const Aln::Odd& o) { return e.q >= o.qa && e.q < o.qb; }))
+                    n += double(real_[Q_.qual[size_t(e.q)]]);
+            len += a.q1 - a.q0;
+        }
+        return len > 0 ? scale_.at(n / len) : 0;
+    }
+    // The chance that a segment lies at the wrong place (see Doubt). extra: distance of the read from this reference
+    // that substitutions do not show.
+    Trust misplaced(const Aln& a, double extra, const std::vector<Aln>& pool, bool main) const {
+        const i32 q0 = a.q0, q1 = a.q1, k = ix_.k;
+        const double kb = 1e-3 * std::max(1, q1 - q0);
+        auto weigh = [&](const Ev& e) { return double(real_[Q_.qual[size_t(e.q)]]); };
+        double n = 0;
+        for (const Ev& e : a.ev)
+            if (e.sub) n += weigh(e);
+        const double rate = 1e-3 * n / kb, d1 = scale_.at(rate) + extra;
+        double kin = 0, others = 0, next = 1e3;
+        double shifts = 0, shifted = 0;  // places inside the same repeat: as such they are not wrong, but those that no seed lists may be anywhere
+        std::vector<std::pair<u32, i64>> seen;
+        const i32 mid = q0 + (q1 - q0) / 2;
+        seen.push_back({a.txt, a.at(mid) - mid});
+        auto line = [&](const Aln& x) {
+            const i32 q = std::clamp(mid, x.q0, x.q1 - 1);
+            return x.at(q) - q;
+        };  // the diagonal in the middle of this segment
+        auto known = [&](u32 txt, i64 d) {
+            for (auto& z : seen)
+                if (z.first == txt && std::abs(z.second - d) < 1000) return true;
+            return false;
+        };
+        for (const Aln& x : pool) {  // places that were aligned: where only one of the two disagrees with the read,
+                                     // the copies differ
+            const i32 lo = std::max(q0, x.q0), hi = std::min(q1, x.q1);
+            if (2 * (hi - lo) < q1 - q0 || known(x.txt, line(x))) continue;
+            double both = 0;
+            int here = 0, there = 0, large = 0;
+            auto from = [&](const Aln& y) {
+                return std::lower_bound(y.ev.begin(), y.ev.end(), lo, [](const Ev& e, i32 q) { return e.q < q; });
+            };
+            auto p = from(a), r = from(x);
+            for (;;) {
+                while (p != a.ev.end() && p->q < hi && !p->sub) ++p;
+                while (r != x.ev.end() && r->q < hi && !r->sub) {
+                    large += r->bits > 40;
+                    ++r;
+                }
+                const i32 u = p != a.ev.end() && p->q < hi ? p->q : hi, v = r != x.ev.end() && r->q < hi ? r->q : hi;
+                if (u == hi && v == hi) break;
+                if (u == v) {
+                    both += weigh(*p);
+                    ++p;
+                    ++r;
+                } else if (u < v) {
+                    ++here;
+                    ++p;
+                } else {
+                    ++there;
+                    ++r;
+                }
+            }
+            const double ov = hi - lo, e1 = scale_.at((here + both) / ov) + extra,
+                         more = scale_.spread(
+                             Doubt::BREAK * large +
+                                 (hi - lo < q1 - q0 - 100 ? Doubt::BREAK + Doubt::BASE * (q1 - q0 - hi + lo) : 0),
+                             q1 - q0),
+                         e2 = scale_.at((there + both) / ov) + extra + more;
+            kin += Doubt::ratio(e1, e2);
+            others += 1;
+            next = std::min(next, (there - here) / ov / scale_.unit + more);
+            seen.push_back({x.txt, line(x)});
+        }
+        for (const Look& l : look_) {  // the others: by the seeds that they share with it
+            auto a0 = std::lower_bound(l.seed.begin(), l.seed.end(), q0),
+                 a1 = std::upper_bound(l.seed.begin(), l.seed.end(), q1 - k);
+            if (a1 <= a0) continue;
+            double own = 1e9, sum = 0, m = 0;
+            std::vector<i32> mine;
+            const i64 at = a.at(mid) - mid;  // the seeds that this place explains
+            for (const Kin& y : l.kin)
+                if (y.same(a.txt, at, mid)) {
+                    own = std::min(own, y.fare);
+                    for (i32 z : y.at)
+                        if (z >= q0 && z <= q1 - k) mine.push_back(z);
+                }
+            if (mine.empty()) continue;
+            std::sort(mine.begin(), mine.end());
+            const double g1 = double(std::unique(mine.begin(), mine.end()) - mine.begin());
+            double near = -1, self = 0;
+            for (const Kin& y : l.kin) {
+                if (2 * (std::min(q1, y.q1) - std::max(q0, y.q0)) < q1 - q0) continue;
+                const double g = double(std::upper_bound(y.at.begin(), y.at.end(), q1 - k) -
+                                        std::lower_bound(y.at.begin(), y.at.end(), q0));
+                if (g < 1) continue;
+                const double gap = 0.85 * std::max(0.0, std::log(g1 / g)) / k, d2 = scale_.at(rate + gap) + extra;
+                if (y.same(a.txt, at, mid)) {
+                    const double odds = Doubt::ratio(d1, d2);
+                    shifts += odds;
+                    shifted += 1;
+                    if (g > near) near = g, self = odds;
+                    continue;
+                }
+                if (known(y.txt, y.near(mid))) continue;
+                next = std::min(next, gap / scale_.unit);
+                sum += Doubt::ratio(d1, d2) * (main || own > 1e8 ? 1.0 : std::exp2(std::min(0.0, own - y.fare)));
+                m += 1;
+                seen.push_back({y.txt, y.near(mid)});
+            }
+            if (near > 0) shifts -= self, shifted -= 1;  // the best of them is this place itself
+            kin += sum;
+            if (l.left > 0 && m + others + shifted > 0) {
+                kin += l.left * ((kin + shifts) / (m + others + shifted));
+                if (shifted > 0) next = std::min(next, std::max(0.0, (d1 + Doubt::HALF) * (shifted / std::max(shifts, 1e-9) - 1)));
+            }
+        }
+        return {kin, Doubt::missing(scale_, n, kb, extra), next, d1, 0, {}};
+    }
+    // What it costs to come to a stretch from the first n places of a list, and to go from it to one of them.
+    std::pair<double, double> fares(u32 txt, i32 q0, i32 q1, i64 o0, i64 o1, const std::vector<Aln>& pool,
+                                    size_t n) const {
+        double in = far_, off = far_;
+        for (size_t i = 0; i < n; ++i) {
+            const Aln& x = pool[i];
+            if (x.q0 < q0)
+                in = std::min(in, x.txt == txt && x.q1 > q0 ? Law::gap(Law::GERM, 1)
+                                                            : leap(x.txt, std::min(x.q1, q0), x.o0,
+                                                                   std::min(x.o1, x.at(q0)), txt, q0, o0, o1));
+            if (x.q1 > q1)
+                off = std::min(off, x.txt == txt && x.q0 < q1 ? Law::gap(Law::GERM, 1)
+                                                              : leap(txt, q1, o0, o1, x.txt, std::max(x.q0, q1),
+                                                                     std::max(x.o0, x.at(q1)), x.o1));
+        }
+        return {in, off};
+    }
+    // Could a chain change the best explanation of the read so far, or the confidence in it? It can only gain what
+    // that explanation loses on the bases that the chain covers, less its own differences (every break of a chain is
+    // one) and what it costs to go there and back.
+    bool matters(const Chain& c, const std::vector<Aln>& pool, size_t before, double paid) const {
+        if (rival_.size() < 2) return true;
+        auto upto = [&](i32 x) {
+            auto z =
+                std::upper_bound(rival_.begin(), rival_.end(), x, [](i32 a, const auto& r) { return a < r.first; });
+            return z == rival_.begin() ? 0.0 : (z - 1)->second;
+        };
+        i32 a = std::max(0, c.q0 - 2 * ix_.k), b = std::min(Q_.n, c.q1 + 2 * ix_.k), own = 0;
+        if (dense_) {
+            for (size_t i = 1; i < c.fr.size(); ++i)
+                own += frag_[size_t(c.fr[i])].q > frag_[size_t(c.fr[i - 1])].q + frag_[size_t(c.fr[i - 1])].n ||
+                       frag_[size_t(c.fr[i])].o - frag_[size_t(c.fr[i])].q !=
+                           frag_[size_t(c.fr[i - 1])].o - frag_[size_t(c.fr[i - 1])].q;
+        } else {
+            auto z = std::lower_bound(start_.begin(), start_.end(), c.q0);
+            a = z == start_.begin() ? 0 : *(z - 1);
+            z = std::upper_bound(start_.begin(), start_.end(), c.q1 - ix_.k);
+            b = z == start_.end() ? Q_.n : *z + ix_.k;
+            own = c.of - c.got;
+        }
+        const auto [in, off] = fares(c.txt, c.q0, c.q1, c.o0, c.o1, pool, before ? before : pool.size());
+        const double cost = std::min(rate_.hit[255] - rate_.miss[255], rate_.shut[1]);
+        const double most = upto(b) - upto(a) - (a > 0 ? in : 0) - (b < Q_.n ? off : 0) + paid +
+                            (single_ ? 0 : 60);  // bits that its own differences may cost
+        if (most - own * cost <= 0) return false;
+        if (dense_ || !single_) return true;
+        // A place that differs from the read so little would be listed for more seeds: how many of them, if its
+        // differences lie anywhere?
+        double mean = 0, var = 0;
+        const double rate = most / cost / std::max(1, b - a);
+        for (auto z = std::lower_bound(start_.begin(), start_.end(), a); z != start_.end() && *z <= b - ix_.k; ++z) {
+            const Cert& x = cert_[size_t(z - start_.begin())];
+            const double p = std::exp(-rate * (x.b - x.a));
+            mean += p;
+            var += p * (1 - p);
+        }
+        return c.got + 0.5 >= mean - 3 * std::sqrt(var);
+    }
+    // Could the stretch that a chain spans come from there as it is, apart from the errors that the base qualities
+    // announce?
+    bool flawless(const Chain& c) const {
+        return dense_ ? c.f >= 1.9 * (c.q1 - c.q0) : c.got >= 0.9 * intact_ * c.of - 1;
+    }
+    // The same question asked of the seeds: the best two places over a stretch, each explaining seeds that the other
+    // does not, in turns along the read. A read with one origin contradicts it nowhere but at its few errors.
+    bool contradict(const std::vector<i32>& use) const {
+        if (use.empty()) return false;
+        const Chain& x = chain_[size_t(use[0])];
+        if (flawless(x)) return false;
+        auto mark = [&](const Chain& c, std::vector<u8>& m) {
+            m.assign(start_.size(), 0);
+            for (i32 z : c.fr) {
+                const Frag& f = frag_[size_t(z)];
+                for (auto a = std::lower_bound(start_.begin(), start_.end(), f.q);
+                     a != start_.end() && *a <= f.q + f.n - ix_.k; ++a)
+                    m[size_t(a - start_.begin())] = 1;
+            }
+        };
+        std::vector<u8> mx, my;
+        mark(x, mx);
+        for (size_t i = 1; i < use.size() && i < 8; ++i) {
+            const Chain& y = chain_[size_t(use[i])];
+            const i32 lo = std::max(x.q0, y.q0), hi = std::min(x.q1, y.q1);
+            if (2 * (hi - lo) < x.q1 - x.q0) continue;
+            mark(y, my);
+            int a = 0, b = 0, turns = 0, last = 0;
+            for (size_t z = 0; z < start_.size(); ++z)
+                if (start_[z] >= lo && start_[z] < hi && mx[z] != my[z]) {
+                    const int w = mx[z] ? 1 : 2;
+                    (mx[z] ? a : b) += 1;
+                    turns += w != last;
+                    last = w;
+                }
+            if (b >= 6 && turns >= 6 && double(a - b) * (a - b) < 9.0 * (a + b)) return true;
+        }
+        return false;
+    }
+    // Two places that each explain many of the other's differences: the read comes from neither of them, but from a
+    // relative of both.
+    bool conflict(const std::vector<Aln>& pool, size_t from) const {
+        size_t w = from;
+        for (size_t i = from; i < pool.size(); ++i)
+            if (pool[i].S > pool[w].S) w = i;
+        const Aln& x = pool[w];
+        for (size_t i = from; i < pool.size(); ++i)
+            if (i != w) {
+                const Aln& y = pool[i];
+                const i32 lo = std::max(x.q0, y.q0), hi = std::min(x.q1, y.q1);
+                if (2 * (hi - lo) < x.q1 - x.q0) continue;
+                int a = 0, b = 0;
+                auto p = std::lower_bound(x.ev.begin(), x.ev.end(), lo, [](const Ev& e, i32 q) { return e.q < q; }),
+                     q = std::lower_bound(y.ev.begin(), y.ev.end(), lo, [](const Ev& e, i32 v) { return e.q < v; });
+                while (p != x.ev.end() && q != y.ev.end() && p->q < hi && q->q < hi) {
+                    if (std::abs(p->q - q->q) <= 2) {
+                        ++p;
+                        ++q;
+                    } else if (p->q < q->q) {
+                        ++b;
+                        ++p;
+                    } else {
+                        ++a;
+                        ++q;
+                    }
+                }  // b: only the best place differs from the read, a: only the other one
+                for (; p != x.ev.end() && p->q < hi; ++p) ++b;
+                for (; q != y.ev.end() && q->q < hi; ++q) ++a;
+                if (b >= 8 && double(a - b) * (a - b) < 9.0 * (a + b)) return true;
+            }
+        return false;
+    }
+    // Sequence of the read that one place lacks may be a copy of another place, at the price of two junctions: it
+    // costs no more than that.
+    void copies(std::vector<Aln>& pool) const {
+        if (pool.size() < 2) return;
+        std::vector<i32> v(pool.size());
+        std::iota(v.begin(), v.end(), 0);
+        std::sort(v.begin(), v.end(), [&](i32 a, i32 b) {
+            return pool[size_t(a)].S != pool[size_t(b)].S ? pool[size_t(a)].S > pool[size_t(b)].S
+                                                          : earlier(pool[size_t(a)], pool[size_t(b)]);
+        });
+        const i32 LEAST = i32(far_) + 1;
+        std::vector<Aln> model;
+        for (size_t i = 0; i < v.size() && i < 8; ++i) model.push_back(pool[size_t(v[i])]);
+        for (Aln& a : pool)
+            for (Ev& e : a.ev)
+                if (e.e - e.q >= LEAST) {
+                    double least = e.bits;
+                    for (const Aln& b : model) {
+                        const i32 lo = std::max(b.q0, e.q), hi = std::min(b.q1, e.e);
+                        if (hi - lo < LEAST) continue;
+                        double x = 2 * far_ + fall(e.q, e.e) - fall(lo, hi);
+                        for (const Ev& y : b.ev)
+                            if (y.q >= lo && y.q < hi) x += y.bits;
+                        least = std::min(least, x);
+                    }
+                    a.S += e.bits - least;
+                    e.bits = least;
+                }
+    }
+    static constexpr i32 OWN = 20;       // bases that a place must add to follow another one
+    static constexpr double LEAST = 30;  // bits that the shortest junctions cost
+    // The pieces of a list as a mosaic, in the order v.
+    void lay(const std::vector<Aln>& p, const std::vector<i32>& v) {
+        const size_t N = v.size();
+        mos_.p.resize(N);
+        mos_.into.assign(N * N, 1e9);
+        for (size_t j = 0; j < N; ++j) {
+            const Aln& b = p[size_t(v[j])];
+            mos_.p[j] = {b.q0, b.q1, b.prior + (b.q0 > 0 ? rate_.clip + fall(0, b.q0) : 0),
+                         b.q1 < Q_.n ? rate_.clip + fall(b.q1, Q_.n) : 0, &b.ev};
+            // A change of place has to explain bases that the first place cannot align. Two places that both align
+            // the same stretch and differ in a few bases are copies between which sequence has been exchanged: the
+            // molecule still lies at one of them. The pieces of one chain do follow each other: the gap between them
+            // is an ordinary insertion or deletion, even if each of them can be carried on to the ends of the read.
+            for (size_t k = 0; k < N; ++k)
+                if (const Aln& a = p[size_t(v[k])]; k != j && ((b.q0 - a.q0 >= OWN && b.q1 - a.q1 >= OWN) ||
+                                                               (a.line >> 8 == b.line >> 8 && a.line < b.line)))
+                    mos_.into[j * N + k] = jump(a, b) + b.prior + (b.q0 > a.q1 ? fall(a.q1, b.q0) : 0);
+        }
+    }
+    // The best explanation of the read by the places of a list; steps refer to the list. `bits`: what it is worth.
+    std::vector<Mosaic::Step> explain(const std::vector<Aln>& p, double* bits = nullptr) {
+        STADIA_CLOCK(explain);
+        std::vector<Mosaic::Step> way;
+        if (p.empty()) return way;
+        const auto v = by_read(p);
+        lay(p, v);
+        const double t = mos_.best(way);
+        if (bits) *bits = fall(0, Q_.n) + t;
+        for (auto& w : way) w.piece = v[size_t(w.piece)];
+        return way;
+    }
+    // Where to change from a to b on read [lo,hi]: the range of equally good positions. Of several such ranges the
+    // one that leaves most to the place that comes first on the reference is taken, so that every read shows the
+    // junction in the same way.
+    Span change(const Aln& a, const Aln& b, i32 lo, i32 hi) const {
+        std::vector<std::pair<i32, double>> turn;
+        double cost =
+            0;  // changing at c costs the differences of a that begin before c and those of b that end behind c
+        for (const Ev& e : a.ev)
+            if (e.q >= lo && e.q < hi) turn.push_back({e.q + 1, e.bits});
+        for (const Ev& e : b.ev)
+            if (e.e > lo && e.q < hi) {
+                cost += e.bits;
+                if (e.e <= hi) turn.push_back({e.e, -e.bits});
+            }
+        std::sort(turn.begin(), turn.end());
+        auto at = [&](const Aln& p) {
+            return std::pair<u64, i64>{u64(g_.ctg[p.txt >> 1].rank), turned(p.txt) ? text_len(p.txt) - p.o1 : p.o0};
+        };
+        struct Part {
+            i32 from, to;
+            double cost;
+        };
+        std::vector<Part> w;
+        i32 from = lo;
+        double least = 1e300;
+        for (size_t i = 0;;) {
+            const i32 to = i < turn.size() ? turn[i].first - 1 : hi;
+            if (to >= from) {
+                if (!w.empty() && w.back().to == from - 1 && std::abs(w.back().cost - cost) < 1e-6) w.back().to = to;
+                else w.push_back({from, to, cost});
+                least = std::min(least, cost);
+            }
+            if (i >= turn.size()) break;
+            from = turn[i].first;
+            while (i < turn.size() && turn[i].first == from) cost += turn[i++].second;
+        }
+        if (at(a) < at(b)) std::reverse(w.begin(), w.end());
+        for (const Part& x : w)
+            if (x.cost < least + 1e-6) return {x.from, x.to};
+        return {lo, hi};
+    }
+    std::vector<i32> by_read(const std::vector<Aln>& p) const {
+        std::vector<i32> v(p.size());
+        std::iota(v.begin(), v.end(), 0);
+        std::sort(v.begin(), v.end(), [&](i32 a, i32 b) {
+            const Aln &x = p[size_t(a)], &y = p[size_t(b)];
+            return x.q0 != y.q0 ? x.q0 < y.q0 : x.q1 != y.q1 ? x.q1 < y.q1 : a < b;
+        });
+        return v;
+    }
+
+public:
+    bool earlier(const Aln& a,
+                 const Aln& b) const {  // a fixed order of places that survives every symmetry of the input
+        const u32 ra = g_.ctg[a.txt >> 1].rank, rb = g_.ctg[b.txt >> 1].rank;
+        if (ra != rb) return ra < rb;
+        return a.o0 != b.o0 ? a.o0 < b.o0 : a.q0 != b.q0 ? a.q0 < b.q0 : a.o1 != b.o1 ? a.o1 < b.o1 : a.txt < b.txt;
+    }
+    static bool same_place(const Aln& a, const Aln& b) {
+        return a.txt == b.txt && ((a.o0 == b.o0 && a.q0 == b.q0) || (a.o1 == b.o1 && a.q1 == b.q1));
+    }
+    void order(std::vector<Aln>& p)
+        const {  // best first, each place once; equals are drawn by lot, the lot being the read itself
+        std::sort(p.begin(), p.end(),
+                  [&](const Aln& a, const Aln& b) { return a.S != b.S ? a.S > b.S : earlier(a, b); });
+        std::vector<Aln> u;
+        for (auto& a : p) {
+            bool dup = false;
+            for (auto& b : u) dup |= same_place(a, b);
+            if (!dup) u.push_back(std::move(a));
+        }
+        for (size_t i = 0; i < u.size();) {
+            size_t j = i;
+            while (j < u.size() && u[j].S > u[i].S - 1e-6) ++j;
+            if (j - i > 1) {
+                std::sort(u.begin() + i64(i), u.begin() + i64(j),
+                          [&](const Aln& a, const Aln& b) { return earlier(a, b); });
+                std::rotate(u.begin() + i64(i), u.begin() + i64(i + Q_.hash % (j - i)), u.begin() + i64(j));
+            }
+            i = j;
+        }
+        p.swap(u);
+    }
+
+    int edits(const Aln& A) const {  // mismatches and gap bases
+        const u64 T = text_begin(A.txt);
+        i32 q = A.q0;
+        i64 o = A.o0;
+        int m = 0;
+        for (const auto& e : A.ops) {
+            if (e.c == 'M') {
+                const bool clean = !Q_.has_n && inside(T + u64(o), T + u64(o) + e.n);
+                for (u32 b = 0; b < e.n; b += 32) {
+                    u64 d = mism_bits(get32(Q_.f(), q + i64(b)) ^ g_.text32(i64(T) + o + b));
+                    if (!clean) {
+                        if (Q_.has_n) d |= get32(Q_.NF.data() + Query::PADW, q + i64(b)) & ODD;
+                        d |= g_.nmask32(i64(T) + o + b, T, T + u64(text_len(A.txt)));
+                    }
+                    m += std::popcount(d & low_bases(int(std::min<u32>(32, e.n - b))));
+                }
+            } else m += int(e.n);
+            if (e.c != 'D') q += i32(e.n);
+            if (e.c != 'I') o += e.n;
+        }
+        return m;
+    }
+    // Places that no seed has listed. Disjoint stretches of the read must each hold a difference from them, which
+    // bounds the bits that one can have. A seed lists its longest matches, so the places left out are no better than
+    // the listed ones other than the best.
+    Unlisted unseen(i32 q0, i32 q1, const std::vector<Aln>& p) {
+        std::sort(cert_.begin(), cert_.end(),
+                  [](const Cert& x, const Cert& y) { return x.b != y.b ? x.b < y.b : x.a < y.a; });
+        i32 last = q0;
+        int err = 0;
+        u64 left = std::max(over_, u64(crowd_));
+        for (auto& x : cert_) {
+            if (x.a < q0 || x.b > q1) continue;
+            left = std::max(left, x.left);
+            if (x.a >= last) {
+                ++err;
+                last = x.b;
+            }
+        }
+        if (!left) return {-1e9, -1e9, 0};
+        double top = -1e9;
+        for (const Aln& x : p)
+            if (2 * (std::min(q1, x.q1) - std::max(q0, x.q0)) > q1 - q0) top = std::max(top, x.S);
+        double sum = listed_;
+        bool best = true;
+        for (const Aln& x : p)
+            if (2 * (std::min(q1, x.q1) - std::max(q0, x.q0)) > q1 - q0) {
+                if (best && x.S == top) best = false;
+                else sum += std::exp2(x.S - top + 60);
+            }
+        return {fall(q0, q1) - err * (rate_.hit[255] - rate_.miss[255]), top - 60 + std::log2(sum / listed_),
+                double(left)};
+    }
+
+    // Where a molecule lies is another question than which places its sequence is closest to. Copies exchange
+    // sequence, so a stretch that is some differences closer to another place weighs as much as such an exchange is
+    // rare (see Trust::PASS), and not as much as so many errors of the sequencer. Several steps of a path are given
+    // up for one place that can align the same bases if the changes of place cost more than that. Large events keep
+    // their price. Marks the steps that were put in.
+    void settle_down(const std::vector<Aln>& p, const std::vector<i32>& v, std::vector<Mosaic::Step>& way,
+                     std::vector<u8>& put) const {
+        const size_t N = v.size();
+        put.assign(way.size(), 0);
+        auto cost = [&](size_t k, i32 a, i32 b, double& few, double& large) {
+            for (const Ev& e : p[size_t(v[k])].ev)
+                if (e.q >= a && e.q < b) {
+                    if (e.bits > 40) large += e.bits;
+                    else ++few;
+                }
+        };
+        while (way.size() > 1) {
+            const size_t W = way.size();
+            double most = 0;
+            size_t bi = 0, bj = 0;
+            std::vector<i32> best;
+            std::vector<double> few(W, 0.0), large(W, 0.0);
+            for (size_t i = 0; i < W; ++i) cost(size_t(way[i].piece), way[i].from, way[i].to, few[i], large[i]);
+            for (size_t i = 0; i < W; ++i) {
+                double n = few[i],
+                       old = large[i] + (i ? mos_.into[size_t(way[i].piece) * N + size_t(way[i - 1].piece)]
+                                           : mos_.p[size_t(way[i].piece)].head);
+                for (size_t j = i + 1; j < W; ++j) {
+                    n += few[j];
+                    old += large[j] + mos_.into[size_t(way[j].piece) * N + size_t(way[j - 1].piece)];
+                    const i32 a = way[i].from, b = way[j].to;
+                    const double off = j + 1 < W ? mos_.into[size_t(way[j + 1].piece) * N + size_t(way[j].piece)]
+                                                 : mos_.p[size_t(way[j].piece)].tail;
+                    for (size_t c = 0; c < N; ++c) {
+                        const Mosaic::Piece& x = mos_.p[c];
+                        if (x.q0 > a + OWN || x.q1 < b - OWN) continue;
+                        const double in2 = i ? mos_.into[c * N + size_t(way[i - 1].piece)] : x.head,
+                                     off2 = j + 1 < W ? mos_.into[size_t(way[j + 1].piece) * N + c] : x.tail;
+                        if (in2 > 1e8 || off2 > 1e8) continue;
+                        double m = 0, big = 0;
+                        cost(c, a, b, m, big);
+                        const double gain =
+                            old + off - in2 - off2 - big -
+                            std::max(0.0, m - n) / (scale_.unit * std::max(1, b - a)) / Trust::PASS * 1.4427;
+                        if (gain > most + 1e-6) {
+                            most = gain;
+                            bi = i;
+                            bj = j;
+                            best.assign(1, i32(c));
+                        } else if (gain > most - 1e-6 && most > 0 && i == bi && j == bj) best.push_back(i32(c));
+                    }
+                }
+            }
+            if (best.empty()) return;
+            std::sort(best.begin(), best.end(),
+                      [&](i32 a, i32 b) { return earlier(p[size_t(v[size_t(a)])], p[size_t(v[size_t(b)])]); });
+            way[bi] = {best[Q_.hash % best.size()], way[bi].from, way[bj].to};
+            put[bi] = 1;
+            way.erase(way.begin() + i64(bi) + 1, way.begin() + i64(bj) + 1);
+            put.erase(put.begin() + i64(bi) + 1, put.begin() + i64(bj) + 1);
+        }
+    }
+    // The read as a path through its places (see mosaic.hpp), and how sure each step of it is. With an anchor, the
+    // reported path is the best one through that place.
+    std::vector<Segment> resolve(const std::vector<Aln>& p, i32 anchor = -1) {
+        STADIA_CLOCK(resolve);
+        std::vector<Segment> out;
+        if (p.empty()) return out;
+        auto v = by_read(p);
+        i32 mark = -1;
+        if (anchor >= 0) {  // the read can only gain from another place what this one leaves unexplained
+            const Aln& a = p[size_t(anchor)];
+            const double lost = fall(0, Q_.n) - a.S;
+            std::erase_if(v, [&](i32 i) {
+                return i != anchor &&
+                       (lost < Law::GERM || std::min(jump(a, p[size_t(i)]), jump(p[size_t(i)], a)) >= lost);
+            });
+            mark = i32(std::find(v.begin(), v.end(), anchor) - v.begin());
+        }
+        const size_t N = v.size();
+        std::vector<Mosaic::Step> way;
+        const double base = fall(0, Q_.n) - place_;
+        lay(p, v);
+        const double most = base + mos_.best(way, mark);
+        if (anchor < 0 && most <= 0) return out;  // the read is as well explained without the reference
+        std::vector<u8> put(way.size(), 0);
+        if (single_ && anchor < 0 && way.size() > 1) settle_down(p, v, way, put);
+#ifdef STADIA_DEBUG  // STADIA_DEBUG_WAY
+        for (size_t k = 0; k < N; ++k) {
+            const Aln& x = p[size_t(v[k])];
+            std::fprintf(stderr,
+                         "  piece %zu line %u.%u %s%c q %d-%d fwd %lld-%lld S %.0f prior %.0f similar %.0f "
+                         "differences %zu worth %.0f\n",
+                         k, x.line >> 8, x.line & 255, g_.ctg[x.txt >> 1].name.c_str(), x.txt & 1 ? '-' : '+', x.q0,
+                         x.q1, (long long)(x.txt & 1 ? text_len(x.txt) - x.o1 : x.o0),
+                         (long long)(x.txt & 1 ? text_len(x.txt) - x.o0 : x.o1), x.S, x.prior, x.similar(),
+                         x.ev.size(), [&] {
+                             double t = 0;
+                             for (auto& e : x.ev) t += e.bits;
+                             return t;
+                         }());
+        }
+        for (auto& w : way) std::fprintf(stderr, "  way: piece %d for read %d-%d\n", w.piece, w.from, w.to);
+#endif
+        mos_.sum(way);
+        const double sum = base + mos_.Z - (way.empty() ? 0 : broken(way.front().from, way.back().to)),
+                     Z = Mosaic::add(sum, 0);  // 0: the read is not from this reference
+        std::vector<Span> keep;
+        for (const auto& w : way) keep.push_back({w.from, w.to});
+        auto piece = [&](size_t s) -> const Aln& { return p[size_t(v[size_t(way[s].piece)])]; };
+        for (size_t s = 0; s + 1 < way.size(); ++s) {
+            const i32 lo = std::max(piece(s + 1).q0, keep[s].first), hi = std::min(piece(s).q1, keep[s + 1].second);
+            if (hi >= lo) {
+                const Span c = change(piece(s), piece(s + 1), lo, hi);
+                keep[s].second = c.second;
+                keep[s + 1].first = c.first;
+            }
+        }
+        size_t main = way.size();
+        for (size_t s = 0; s < way.size(); ++s) {
+            const Aln& a = piece(s);
+            const i32 j = way[s].piece, t = mos_.when[s];
+            const auto& share = mos_.share[s];
+            Segment S;
+            double here = 0, there = 0;
+            const Aln* next = nullptr;
+            S.a = keep[s].first <= a.q0 && keep[s].second >= a.q1 ? a : part(a, keep[s].first, keep[s].second);
+            if (S.a.ops.empty()) continue;
+            for (size_t k = 0; k < N;
+                 ++k) {  // here: the read lies at this place; there: it lies on the reference, wherever that is
+                const Aln& x = p[size_t(v[k])];
+                const bool same = i32(k) == j || (share[k] > 0 && x.txt == a.txt && std::abs(x.at(t) - a.at(t)) <= 8);
+                there += share[k];
+                if (same) here += share[k];
+                else if (2 * (std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (!next || x.S > next->S))
+                    next = &x;
+            }
+            const double lost = way.size() > 1 ? 2 * far_ : 0,
+                         un = unseen(a.q0, a.q1, p).log2() - a.S + std::log2(std::max(1e-300, here)) + sum - lost,
+                         all = Mosaic::add(Z, un), scale = std::exp2(sum - all);
+            S.err = put[s] ? 0 : std::clamp(1 - here * scale, 0.0, 1.0);
+            S.doubt = there * scale + std::exp2(un - all) < 0.5;
+            S.second = next ? double(path_score(*next)) : 0;
+            if (S.a.ops != a.ops) score(S.a);
+            if (anchor >= 0 ? j == mark && (main == way.size() || S.a.S > out[main].a.S)
+                            : main == way.size() || S.a.S > out[main].a.S)
+                main = out.size();
+            out.push_back(std::move(S));
+        }
+        if (out.empty()) return out;
+        out[main < out.size() ? main : 0].main = true;
+        std::erase_if(out, [](const Segment& s) { return !s.main && s.doubt; });
+        for (size_t i = 0;
+             i + 1 < out.size();) {  // one molecule, one record: neighbours on one text; the two sides of an
+                                     // insertion that was copied from elsewhere, or of an inversion
+            if (join(out[i], out[i + 1])) {
+                out.erase(out.begin() + i64(i) + 1);
+                continue;
+            }
+            bool done = false;
+            double cost = jump(out[i].a, out[i + 1].a), told = 0,
+                   bits = 0;  // of the places in between: the bases that they explain, and what that is worth
+            for (size_t k = i + 2; k < out.size() && !done; ++k) {
+                {
+                    const Aln& z = out[k - 1].a;
+                    told += matched(z);
+                    bits += z.S + (z.q0 > 0 ? rate_.clip : 0) + (z.q1 < Q_.n ? rate_.clip : 0);
+                }
+                cost += jump(out[k - 1].a, out[k].a);
+                const Aln &a = out[i].a, &c = out[k].a;
+                if (a.txt != c.txt) continue;
+                const double dq = c.q0 - a.q1, dt = double(c.o0 - a.o1);
+                const Aln& b = out[i + 1].a;
+                const bool turned =
+                    k == i + 2 && b.txt == (a.txt ^ 1) && b.q1 - b.q0 <= (a.q1 - a.q0) + (c.q1 - c.q0);
+                if (!turned) {
+                    if (dq <= 0) continue;
+                    if (bits - (cost - jump(a, c)) >= place_) {  // the places in between are no accident
+                        const double price = dt < 0
+                                                 ? Law::gap(Law::GERM, dq - dt)
+                                                 : Law::gap(Law::GERM, dq) + (dt > 0 ? Law::gap(Law::GERM, dt) : 0);
+                        if (price + place_ >= cost) continue;  // not cheaper as one insertion
+                        if (dt >= LARGE && 2 * told > dq)
+                            continue;  // sequence in the place of other sequence: not one insertion
+                    }
+                }
+                if (!join(out[i], out[k])) continue;
+                done = true;
+                out.erase(out.begin() + i64(k));
+                auto shown = [&](const Aln& m) {
+                    i64 n = 0;
+                    i32 q = out[i].a.q0;
+                    for (const auto& e : out[i].a.ops) {
+                        if (e.c == 'M') n += std::max(0, std::min(q + i32(e.n), m.q1) - std::max(q, m.q0));
+                        if (e.c != 'D') q += i32(e.n);
+                    }
+                    return 2 * n > m.q1 - m.q0;
+                };
+                for (size_t z = k; --z > i;)
+                    if (!out[z].main && (!turned || shown(out[z].a)))
+                        out.erase(
+                            out.begin() +
+                            i64(z));  // an insertion is shown once, and what the record aligns needs no second one
+            }
+            if (!done) ++i;
+        }
+        for (Segment& s : out)
+            if (s.joined) {
+                polish(s.a, s.a.q0, s.a.q1);
+                score(s.a);
+            }
+        if (out.size() >
+            1) {  // inside a tandem repeat there is one alignment: pieces of the same repeat beside it say nothing
+            std::vector<u8> gone(out.size(), 0);
+            for (size_t i = 0; i < out.size(); ++i)
+                for (size_t j = 0; j < out.size() && !out[i].main && !gone[i]; ++j)
+                    if (i != j && !gone[j] && out[i].a.txt == out[j].a.txt) {
+                        const auto [a, b] = repeat_of(out[i].a);
+                        gone[i] = b > a && out[j].a.o0 < b && out[j].a.o1 > a;
+                    }
+            size_t n = 0;
+            for (size_t i = 0; i < out.size(); ++i)
+                if (!gone[i]) {
+                    if (n != i) out[n] = std::move(out[i]);
+                    ++n;
+                }
+            out.resize(n);
+        }
+        if (single_ && anchor < 0) {  // junctions and what no place explains count against all of them, unless the
+                                      // qualities announce noise
+            double extra = Doubt::BREAK * double(out.size() - 1);
+            i32 at = 0;
+            auto gap = [&](i32 a, i32 b) {
+                if (b - a >= 100) extra += Doubt::clean(noise(a, b)) * (Doubt::BREAK + Doubt::BASE * (b - a));
+            };
+            for (const Segment& s : out) {
+                gap(at, s.a.q0);
+                at = std::max(at, s.a.q1);
+                for (const auto& e : s.a.odd)
+                    if (e.llr <= 0) gap(e.qa, e.qb);
+            }
+            gap(at, Q_.n);
+            extra = scale_.spread(extra, Q_.n);
+            for (Segment& s : out) {
+                const double e = s.err;
+                s.trust = misplaced(s.a, extra, p, s.main);
+                s.trust.elsewhere = e;
+                s.err = s.trust.odds() / (1 + s.trust.odds());
+                s.odds = s.trust.mapq_odds();
+            }
+        }
+        return out;
+    }
+
+private:
+    double leap(u32 ta, i32 aq1, i64 ao0, i64 ao1, u32 tb, i32 bq0, i64 bo0,
+                i64 bo1) const {  // bits paid to go from the end of chain a to the start of chain b
+        const i64 ov = std::max(0, aq1 - bq0), dq = std::max(0, bq0 - aq1);
+        if (ta == tb) return std::min(far_, Law::gap(Law::GERM, double(1 + std::max(dq, std::abs(bo0 + ov - ao1)))));
+        if (ta == (tb ^ 1)) {
+            const i64 L = text_len(ta), e = L - ao1;
+            return std::min(
+                far_, Law::gap(Law::GERM + 4, double(1 + std::min(std::abs(bo0 - e), std::abs(bo1 - (L - ao0))))));
+        }
+        return far_;
+    }
+    // Between two alignments the distance is taken where they meet: in the middle of the bases that both cover, or
+    // between the end of a and the start of b.
+    double jump(const Aln& a, const Aln& b) const {
+        if ((a.txt >> 1) != (b.txt >> 1)) return far_;
+        const i32 lo = std::max(a.q0, b.q0), hi = std::min(a.q1, b.q1), qa = lo < hi ? (lo + hi) / 2 : a.q1 - 1,
+                  qb = lo < hi ? qa : b.q0;
+        const i64 x = a.at(qa), y = b.at(qb), dq = std::max(0, qb - qa - 1);
+        if (a.txt == b.txt)
+            return std::min(far_, Law::gap(Law::GERM, double(1 + std::max(dq, std::abs(y - x - (qb > qa ? 1 : 0))))));
+        const i64 L = text_len(a.txt), z = L - 1 - y;
+        return std::min(far_,
+                        Law::gap(Law::GERM + 4, double(1 + std::min({std::abs(x - z), std::abs(x - (L - 1 - b.o0)),
+                                                                     std::abs(x - (L - b.o1)), std::abs(a.o0 - z),
+                                                                     std::abs(a.o1 - 1 - z)}))));
+    }
+    static double matched(const Aln& a) {
+        double n = 0;
+        for (const auto& e : a.ops)
+            if (e.c == 'M') n += e.n;
+        return n;
+    }
+    // Two segments that follow each other on the same text become one record with a gap between them, if both sides
+    // keep an anchor of their own. A deletion longer than the read stays a junction between two records.
+    bool join(Segment& A, Segment& B) {
+        Aln x = A.a, y = B.a;
+        if (x.txt != y.txt || y.o0 <= x.o0 || y.o1 <= x.o1 || y.q0 <= x.q0 || y.q1 <= x.q1 ||
+            std::abs((y.o0 - x.o1) - i64(y.q0 - x.q1)) > std::min<i64>(LONGGAP, Q_.n) ||
+            std::min<i64>(y.o0 - x.o1, y.q0 - x.q1) > LONGGAP)
+            return false;
+        meet(x, y);
+        if (x.ops.empty() || y.ops.empty()) return false;
+        if (y.q0 < x.q1 || y.o0 < x.o1) return false;
+        for (Aln* z : {&x, &y}) {  // a base that was cut off was worth 2 bits at most
+            const Aln& w = z == &x ? A.a : B.a;
+            if (w.S - 2.0 * ((w.q1 - w.q0) - (z->q1 - z->q0)) - 2 * rate_.clip >= far_) continue;
+            if (score(*z) + (z->q0 > 0 ? rate_.clip : 0) + (z->q1 < Q_.n ? rate_.clip : 0) < far_) return false;
+        }
+        bridge(x, x.q1, x.o1, y.q0, y.o0);
+        for (auto& e : y.ops) push(x.ops, e.c, e.n);  // what is left between them, if anything
+        x.q1 = y.q1;
+        x.o1 = y.o1;
+        for (auto& e : y.odd) x.odd.push_back(e);
+        score(x);
+        A.joined = true;
+        if (B.main || (!A.main && B.a.S > A.a.S)) {
+            A.err = B.err;
+            A.second = B.second;
+        }
+        A.main |= B.main;
+        A.a = std::move(x);
+        return true;
+    }
+
+public:
+    // Every read shows the same gap at the same place. A gap joins two diagonals; it is moved to the place at which
+    // the two together have the fewest mismatches (among places that are equal but not neighbours, the first one in
+    // the direction of the contig), and then to the left end of its repeat.
+    void settle(Aln& A) const {
+        STADIA_CLOCK(settle);
+        const bool late = against(A.txt);
+        const u64 T = text_begin(A.txt);
+        const i64 L = text_len(A.txt);
+        const bool clean = !Q_.has_n && inside(T + u64(A.o0), T + u64(A.o1));
+        auto word = [&](i64 q, i64 o) {  // mismatches of 32 bases; outside of the text everything is one
+            u64 d = mism_bits(get32(Q_.f(), q) ^ g_.text32(i64(T) + o));
+            if (Q_.has_n) d |= get32(Q_.NF.data() + Query::PADW, q) & ODD;
+            if (!clean || o < A.o0 || o + 32 > A.o1) d |= g_.nmask32(i64(T) + o, T, T + u64(L));
+            return d;
+        };
+        i64 q = A.q0, o = A.o0;
+        for (size_t i = 0; i < A.ops.size(); ++i) {
+            const char c = A.ops[i].c;
+            const i64 n = A.ops[i].n;
+            if (c == 'M' || !i || i + 1 >= A.ops.size() || A.ops[i - 1].c != 'M' || A.ops[i + 1].c != 'M') {
+                if (c != 'D') q += n;
+                if (c != 'I') o += n;
+                continue;
+            }
+            const int BARRIER = n > 4 ? 30 : 3;
+            const i64 dq = c == 'I' ? n : 0, dt = c == 'D' ? n : 0;
+            i64 best = 0, at = 0, sum = 0, top = 0, most0 = A.ops[i - 1].n, most1 = A.ops[i + 1].n;
+            bool in = false;
+            for (const auto& e : A.odd) {
+                if (e.qa <= q + dq && e.qb >= q && e.oa <= o + dt && e.ob >= o) in = true;
+                else if (e.qb <= q) most0 = std::min<i64>(most0, q - e.qb);
+                else if (e.qa >= q + dq) most1 = std::min<i64>(most1, e.qa - q - dq);
+            }
+            if (in) {
+                q += dq;
+                o += dt;
+                continue;
+            }
+            u64 x = 0, y = 0;
+            for (i64 s = 1; s < most0; ++s) {  // the last s bases before the gap go to its other side
+                if (((s - 1) & 31) == 0) {
+                    x = word(q + dq - s - 31, o + dt - s - 31);
+                    y = word(q - s - 31, o - s - 31);
+                }
+                sum += int(x >> 62 & 1) - int(y >> 62 & 1);
+                x <<= 2;
+                y <<= 2;
+                if (sum < best || (sum == best && !late)) {
+                    best = sum;
+                    at = -s;
+                    top = std::min(top, best);
+                } else if (sum > top + BARRIER) break;
+            }
+            sum = 0;
+            top = std::min<i64>(0, best);
+            for (i64 s = 0; s + 1 < most1; ++s) {
+                if ((s & 31) == 0) {
+                    x = word(q + s, o + s);
+                    y = word(q + dq + s, o + dt + s);
+                }
+                sum += int(x & 1) - int(y & 1);
+                x >>= 2;
+                y >>= 2;
+                if (sum < best || (sum == best && late)) {
+                    best = sum;
+                    at = s + 1;
+                    top = std::min(top, best);
+                } else if (sum > top + BARRIER) break;
+            }
+            if (at) {
+                A.ops[i - 1].n = u32(i64(A.ops[i - 1].n) + at);
+                A.ops[i + 1].n = u32(i64(A.ops[i + 1].n) - at);
+                q += at;
+                o += at;
+            }
+            const bool rt = A.txt & 1;
+            const i64 room =
+                rt ? std::min<i64>(most1 - at, A.ops[i + 1].n) - 1 : std::min<i64>(most0 + at, A.ops[i - 1].n) - 1;
+            if (const int k = room > 0 ? slide(A, c, i32(q), o, i32(n), int(std::min<i64>(room, 1 << 20)), !rt) : 0) {
+                const i64 by = rt ? k : -k;
+                A.ops[i - 1].n = u32(i64(A.ops[i - 1].n) + by);
+                A.ops[i + 1].n = u32(i64(A.ops[i + 1].n) - by);
+                q += by;
+                o += by;
+            }
+            q += dq;
+            o += dt;
+        }
+        A.q1 = i32(q);
+        A.o1 = o;
+    }
+};
+}  // namespace stadia

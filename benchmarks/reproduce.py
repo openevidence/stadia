@@ -299,7 +299,7 @@ def run_quick(threads: int, out_json: pathlib.Path | None) -> dict:
         fp1 = sum(1 for r in parse_sam(nsam) if (r["flag"] & 0x904) == 0 and r["mapq"] >= 20)
         report["null_classes"]["class1_negative_controls"] = {"false_calls_mapq_ge20": fp1, "pass": fp1 == 0}
 
-        # Class 2: Exact RC(ref) symmetry + bit-exact 1t == Nt BAM & BAI SHA-256
+        # Class 2: reads and reference turned around; same BAM and BAI, byte for byte, with 1 and with many threads
         ref_rc = tdp / "ref_rc.fa"
         ref_rc.write_text(f">chr1\n{revcomp(c1)}\n>chr2\n{revcomp(c2)}\n>chr3\n{revcomp(c3)}\n", encoding="utf-8")
         s_fwd, s_rc = tdp / "sym_f.sam", tdp / "sym_r.sam"
@@ -307,12 +307,30 @@ def run_quick(threads: int, out_json: pathlib.Path | None) -> dict:
         run_timed([stadia_bin, "align", str(ref_rc), str(hifi_fq), "-o", str(s_rc), "-t", "1"])
         rf = {r["qname"]: r for r in parse_sam(s_fwd) if (r["flag"] & 0x900) == 0}
         rr = {r["qname"]: r for r in parse_sam(s_rc) if (r["flag"] & 0x900) == 0}
-        rc_diffs = sum(1 for k in rf if rr[k]["cigar"] != rev_cigar(rf[k]["cigar"]) or rr[k]["mapq"] != rf[k]["mapq"])
+        # A read turned around gives the same record. On a mirrored reference the place, the confidence and the score
+        # are the same; a gap inside a repeat is written at its left end, as SAM and VCF ask, which is the other end there.
+        size = {"chr1": len(c1), "chr2": len(c2), "chr3": len(c3)}
+
+        def summary(r: dict) -> tuple:
+            ops = [(int(n), op) for n, op in CIG_RE.findall(r["cigar"])]
+            return (r["mapq"], r["tags"]["AS"], r["tags"]["NM"], sum(n for n, op in ops if op == "X"), sorted(x for x in ops if x[1] in "ID"), sorted(x for x in ops if x[1] in "SH"))
+
+        def end(r: dict) -> int:
+            return r["pos"] - 1 + sum(int(n) for n, op in CIG_RE.findall(r["cigar"]) if op in "MDN=X")
+
+        rc_diffs = sum(1 for k in rf if summary(rr[k]) != summary(rf[k]) or rr[k]["rname"] != rf[k]["rname"] or rr[k]["pos"] - 1 != size[rf[k]["rname"]] - end(rf[k]) or not (rr[k]["flag"] ^ rf[k]["flag"]) & 16)
+        lines = hifi_fq.read_text().split("\n")
+        turned = tdp / "turned.fq"
+        turned.write_text("".join(f"{lines[i]}\n{revcomp(lines[i + 1])}\n+\n{lines[i + 3][::-1]}\n" for i in range(0, len(lines) - 3, 4)))
+        s_turn = tdp / "turned.sam"
+        run_timed([stadia_bin, "align", str(ref), str(turned), "-o", str(s_turn), "-t", "1"])
+        rt = {r["qname"]: r for r in parse_sam(s_turn) if (r["flag"] & 0x900) == 0}
+        rc_read_diffs = sum(1 for k in rf if any(rt[k][x] != rf[k][x] for x in ("rname", "pos", "mapq", "cigar")) or not (rt[k]["flag"] ^ rf[k]["flag"]) & 16)
         b1, bt = tdp / "det1.bam", tdp / "dett.bam"
         run_timed([stadia_bin, "align", str(sti), str(ill1_fq), str(ill2_fq), "-o", str(b1), "-t", "1"])
         run_timed([stadia_bin, "align", str(sti), str(ill1_fq), str(ill2_fq), "-o", str(bt), "-t", str(max(2, threads))])
         det_ok = (sha256_file(b1) == sha256_file(bt)) and (sha256_file(pathlib.Path(str(b1) + ".bai")) == sha256_file(pathlib.Path(str(bt) + ".bai")))
-        report["null_classes"]["class2_symmetry_and_determinism"] = {"rc_ref_diffs": rc_diffs, "bam_bai_1t_eq_nt": det_ok, "pass": rc_diffs == 0 and det_ok}
+        report["null_classes"]["class2_symmetry_and_determinism"] = {"rc_ref_diffs": rc_diffs, "rc_read_diffs": rc_read_diffs, "bam_bai_1t_eq_nt": det_ok, "pass": rc_diffs == 0 and rc_read_diffs == 0 and det_ok}
 
         # Class 3: 5-run stability
         shas = []

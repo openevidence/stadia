@@ -1,39 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 226" width="860" height="226">
-  <rect width="860" height="226" fill="#f8fafc" rx="10"/>
-  <text x="430" y="34" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="17" font-weight="700" fill="#0f172a">STADIA: Unified Zero-Preset Genomic DNA Alignment Core</text>
-
-  <rect x="16" y="56" width="190" height="126" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
-  <text x="111" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#1e3a8a">1. Open-Syncmer .sti</text>
-  <text x="111" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Nested (19,15,7) mix30</text>
-  <text x="111" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">6 B/posting mmap SoA</text>
-  <text x="111" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">2.10 GiB on GRCh38</text>
-
-  <line x1="206" y1="119" x2="220" y2="119" stroke="#475569" stroke-width="2"/>
-  <polygon points="220,114 228,119 220,124" fill="#475569"/>
-
-  <rect x="228" y="56" width="190" height="126" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
-  <text x="323" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#115e59">2. Self-Calibration</text>
-  <text x="323" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Global min-hash sketch</text>
-  <text x="323" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Error &amp; MAPQ fit</text>
-  <text x="323" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Paired-end insert fit</text>
-
-  <line x1="418" y1="119" x2="432" y2="119" stroke="#475569" stroke-width="2"/>
-  <polygon points="432,114 440,119 432,124" fill="#475569"/>
-
-  <rect x="440" y="56" width="190" height="126" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
-  <text x="535" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#4c1d95">3. WFA + SIMD DP</text>
-  <text x="535" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">2-piece convex affine</text>
-  <text x="535" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">AVX-512/AVX2 + pthread</text>
-  <text x="535" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Exact RC symmetry</text>
-
-  <line x1="630" y1="119" x2="644" y2="119" stroke="#475569" stroke-width="2"/>
-  <polygon points="644,114 652,119 644,124" fill="#475569"/>
-
-  <rect x="652" y="56" width="192" height="126" rx="8" fill="#ffffff" stroke="#ea580c" stroke-width="2"/>
-  <text x="748" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#9a3412">4. MAPQ &amp; BAM</text>
-  <text x="748" y="110" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Per-segment Bayesian</text>
-  <text x="748" y="132" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">BGZF BAM + O(1) BAI</text>
-  <text x="748" y="154" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">uBAM MM/ML &amp; CG:B:I</text>
-
-  <text x="430" y="208" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#475569">PacBio HiFi  ·  Oxford Nanopore R10.4.1  ·  Illumina PE/SE  ·  Assembly Liftover</text>
-</svg>
+<title>How STADIA works: index, learn, align, decide and write</title>
+<rect width="860" height="226" fill="#f8fafc" rx="10"/>
+<text x="430" y="34" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="17" font-weight="700" fill="#0f172a">One method for every kind of read, with nothing to choose</text>
+<rect x="16" y="56" width="192" height="126" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="2"/><text x="112" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#1e3a8a">1. Index</text>
+<text x="112" y="112" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Seeds grow longer</text>
+<text x="112" y="135" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">until they are rare</text>
+<text x="112" y="158" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">3.7 GB for a human</text>
+<line x1="208" y1="119" x2="220" y2="119" stroke="#475569" stroke-width="2"/><polygon points="219,114 227,119 219,124" fill="#475569"/>
+<rect x="228" y="56" width="192" height="126" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="2"/><text x="324" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#115e59">2. Learn</text>
+<text x="324" y="112" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">From the first reads:</text>
+<text x="324" y="135" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">fragment lengths and</text>
+<text x="324" y="158" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">distance to the reference</text>
+<line x1="420" y1="119" x2="432" y2="119" stroke="#475569" stroke-width="2"/><polygon points="431,114 439,119 431,124" fill="#475569"/>
+<rect x="440" y="56" width="192" height="126" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/><text x="536" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#4c1d95">3. Align</text>
+<text x="536" y="112" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">Chain exact matches,</text>
+<text x="536" y="135" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">then find the cheapest</text>
+<text x="536" y="158" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">path for every base</text>
+<line x1="632" y1="119" x2="644" y2="119" stroke="#475569" stroke-width="2"/><polygon points="643,114 651,119 643,124" fill="#475569"/>
+<rect x="652" y="56" width="192" height="126" rx="8" fill="#ffffff" stroke="#c2410c" stroke-width="2"/><text x="748" y="84" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#7c2d12">4. Decide and write</text>
+<text x="748" y="112" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">How far is the next place?</text>
+<text x="748" y="135" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">That gives the MAPQ;</text>
+<text x="748" y="158" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#334155">BAM is sorted on the way</text>
+<text x="430" y="207" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#64748b">FASTQ, FASTA or unaligned BAM in; sorted and indexed BAM, SAM or PAF out</text></svg>

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0] (2026-12-30)
+A new alignment core, index and input/output code. Indexes made by earlier versions have to be built again.
+
+- **Repeats:** a seed that occurs too often is lengthened until it is rare, instead of being skipped. How many places it lists follows the read: more where a noisy read fits worse than its base qualities promise. Contigs of any length are aligned to their ends, repeats included.
+- **Large genomes:** coordinates have as many bits as the genome needs, so genomes beyond 17 billion bases and contigs beyond 2 billion work. BAM cannot hold contigs of 2^31 bases or more; those need SAM or PAF output.
+- **Mapping quality:** MAPQ says how far away the next-best place is. Of two equal places one is right half of the time, which is MAPQ 3, not 0 as in some other aligners. The chance that a read is misplaced for any reason, such as sequence that the reference lacks, is in the tag `zp`. Reads that match only by chance do not get high values.
+- **Gaps** are written at the left end of the repeat they lie in, on both strands. A long tandem duplication may be shown as one insertion.
+- **Speed:** all threads share reading, alignment, sorting and writing. Wheels contain libdeflate.
+- **Reproducible output:** the BAM file and its index are the same for any number of threads, any memory limit and any processor.
+- **Damaged input:** files cut between two records, and gzip files whose later parts are damaged, are now errors as well. BGZF and BAM files without their end mark are refused.
+- **Memory for output has a limit:** SAM and PAF text that waits for a slow reader behind a pipe, and finished parts of a sorted BAM file, stay within what `-m` gives.
+- **PAF** records carry `tp:A:P` or `tp:A:S`. `-m` sets the memory for sorting. `stadia --version` works.
+- **Needs more than before:** the index of a human genome takes 3.7 GB instead of 2.3 GB on disk, and alignment about 4 to 10 GB of memory instead of 4 to 5 GB on 16 threads.
+- **Known limits:** Illumina reads from centromeres and other long repeats are slow. A contig of several million bases with a nearly identical copy elsewhere gets a low MAPQ although it is placed correctly.
+
 ## [0.1.1] (2026-12-30)
 - **Strict input integrity validation (`StrictStreamReader`):** replaced permissive `gzFile` reads in `StadiaIndex::build_from_fasta` and `FastxReader` (Pass-0 min-hash calibration and main alignment loop) with strict raw `zlib` `inflateInit2(16 + MAX_WBITS)` member validation. Every gzip/BGZF member must now reach `Z_STREAM_END` (verifying CRC32 and ISIZE), and BGZF streams must end with the 28-byte BGZF EOF marker.
 - **Fail loudly on all truncated or corrupted inputs:** truncated `.fastq.gz`/`.fa.gz`/`.bam` (mid-block, mid-trailer, or BGZF block boundary), mid-file zeroed/corrupted bytes (including multi-member header boundary corruption and trailing non-gzip garbage), and truncated plain FASTQ records (missing `+` separator or `QUAL` length != `SEQ` length) now emit a diagnostic to `stderr`, leave no partial `.bam`/`.bai`/`.sam`/`.paf`/`.sti` files behind (without clobbering pre-existing output files), and exit non-zero.

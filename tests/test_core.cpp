@@ -1,0 +1,355 @@
+// Parts of the program that are hard to reach from outside: coordinates beyond 2^34, and sorting in little memory.
+#include "../src/stadia/pipeline.hpp"
+#include <random>
+using namespace stadia;
+
+static int failed = 0;
+#define CHECK(x) \
+    do { \
+        if (!(x)) { \
+            std::printf("FAILED line %d: %s\n", __LINE__, #x); \
+            ++failed; \
+        } \
+    } while (0)
+
+using Rng = std::mt19937_64;
+static std::string dna(Rng& r, size_t n) {
+    std::string s(n, 'A');
+    for (char& c : s) c = "ACGT"[r() & 3];
+    return s;
+}
+static std::string turned(std::string s) {
+    std::reverse(s.begin(), s.end());
+    for (char& c : s) c = bam::comp(c);
+    return s;
+}
+
+// A genome of 39 Gb with contigs of 3 Gb, nearly all of it N: every coordinate has to survive 32 and 34 bits.
+static void wide_coordinates() {
+    Rng r(1);
+    Reference ref;
+    Genome& g = ref.g;
+    constexpr u64 LEN = 3000000000ULL;
+    struct Island {
+        u32 ctg;
+        u64 at;
+        std::string s;
+    };
+    std::vector<Island> isle;
+    for (u32 c = 0; c < 13; ++c) {
+        g.ctg.push_back({"chr" + std::to_string(c + 1), g.G, LEN, 0});
+        g.G += LEN;
+        for (const u64 at : {u64(1000), u64((1ULL << 31) + 12345), u64(LEN - 60000)}) isle.push_back({c, at, dna(r, 50000)});
+    }
+    isle[38].s = isle[1].s;  // a second copy on the last contig, 2 % different
+    for (size_t i = 25; i < isle[38].s.size(); i += 50) isle[38].s[i] = isle[38].s[i] == 'A' ? 'C' : 'A';
+    g.pac.create(g.words());
+    for (const auto& x : isle) {
+        const u64 o = g.ctg[x.ctg].off + x.at;
+        for (size_t i = 0; i < x.s.size(); ++i) g.set(o + i, code_table()[u8(x.s[i])]);
+        g.seg.push_back({o, o + x.s.size(), x.ctg});
+    }
+    g.finish();
+    Team team(4);
+    ref.ix.build(g, team);
+    ref.td.build(g, team);
+    ref.cx.build(g, team);
+    CHECK(g.G > 1ULL << 35);
+    CHECK(ref.ix.tb == 37 && 2 * ref.ix.kb + ref.ix.tb <= 64);
+    Aligner al(g, ref.ix, ref.td, ref.cx);
+    for (int k = 0; k < 300; ++k) {
+        const auto& x = isle[size_t(k) % isle.size()];
+        const size_t n = k % 3 ? 5000 : 150, at = r() % (x.s.size() - n);
+        std::string q = x.s.substr(at, n);
+        q[n / 2] = q[n / 2] == 'G' ? 'T' : 'G';
+        const bool rev = r() & 1;
+        const auto seg = al.single(rev ? turned(q) : q, "");
+        CHECK(seg.size() == 1);
+        if (seg.size() != 1) continue;
+        const Placed p = place(al, g, al.query(), seg[0]);
+        CHECK(p.ctg == x.ctg && p.pos == i64(x.at + at) && p.end == p.pos + i64(n) && p.rev == rev && p.nm <= 1);
+        CHECK(p.mapq >= 20);
+    }
+}
+
+// Records of all sizes, some much larger than a block, many at one place, through memory and through the temporary file.
+static std::string file(const std::string& p) {
+    std::string s;
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return "missing";
+    char b[1 << 16];
+    for (size_t n; (n = std::fread(b, 1, sizeof b, f));) s.append(b, n);
+    std::fclose(f);
+    return s;
+}
+static void sorting() {
+    Rng r(2);
+    Genome g;
+    for (u32 c = 0; c < 40; ++c) {
+        const u64 n = c < 3 ? 100000000 : 1000 + 500 * c;
+        g.ctg.push_back({"c" + std::to_string(c), g.G, n, 0});
+        g.G += n;
+    }
+    std::vector<Bytes> rec;
+    Writer w(g, "");
+    std::vector<Placed> none;
+    size_t total = 0;
+    for (int i = 0; i < 30000; ++i) {
+        const size_t n = i % 5000 == 77 ? 3000000 : i % 100 == 3 ? 70000 + r() % 60000 : r() % 3000;
+        const std::string s = dna(r, n), q(n, 'I'), name = "read" + std::to_string(i);
+        Placed p;
+        p.main = true;
+        p.ctg = u32(r() % 40);
+        p.pos = i % 7 == 0 ? 500 : i64(r() % (g.ctg[p.ctg].len - 1));
+        if (i % 7 == 0) p.ctg = 1;
+        p.end = p.pos + i64(n);
+        p.rev = r() & 1;
+        push(p.cigar, '=', i64(n));
+        const Rec x{name, s, q, {}};
+        Bytes b;
+        w.bam(b, i % 11 == 0 ? Row{&x, 4, nullptr, nullptr, &none} : Row{&x, p.rev ? 16 : 0, &p, nullptr, &none});
+        total += b.n;
+        rec.push_back(std::move(b));
+    }
+    const std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "."), path = dir + "/sorted.bam";
+    std::string want, index;
+    for (const auto& [threads, budget] : {std::pair<int, size_t>{1, 1ULL << 40}, {4, 1ULL << 40}, {1, 40 << 20}, {3, 60 << 20}, {5, 1 << 20}}) {
+        {
+            Team team(threads);
+            Sorter s(g, team, path, budget);
+            std::vector<size_t> v(rec.size());
+            std::iota(v.begin(), v.end(), size_t(0));
+            std::shuffle(v.begin(), v.end(), r);
+            std::atomic<size_t> next{0};
+            int runs = 0;
+            while (next < v.size()) {
+                team.run([&](int t) {
+                    for (size_t i; !s.full() && (i = next.fetch_add(1)) < v.size();) s.add(t, rec[v[i]].data(), rec[v[i]].n);
+                });
+                if (next < v.size()) {
+                    s.spill();
+                    ++runs;
+                }
+            }
+            CHECK((budget > total) == (runs == 0));
+            s.finish("@HD\tVN:1.6\tSO:coordinate\n");
+        }
+        const std::string b = file(path), i = file(path + ".bai");
+        if (want.empty()) {
+            want = b;
+            index = i;
+            CHECK(b.size() > total / 8 && i.size() > 1000);
+        }
+        CHECK(b == want);
+        CHECK(i == index);
+    }
+    ::rename(path.c_str(), (dir + "/check.bam").c_str());  // for tests with other programs
+    ::rename((path + ".bai").c_str(), (dir + "/check.bam.bai").c_str());
+}
+
+// The vector kernels against the plain recurrences.
+static std::vector<u64> packed(const std::string& s) {
+    std::vector<u64> v(s.size() / 32 + 4, 0);
+    for (size_t i = 0; i < s.size(); ++i) v[i / 32] |= u64(code_table()[u8(s[i])]) << (2 * (i % 32));
+    return v;
+}
+static int gap(const Pen& P, int n) { return n ? std::min(P.o1 + P.e1 * n, P.o2 + P.e2 * n) : 0; }
+static int cost(const Pen& P, const std::string& q, const std::string& t, const Ops& ops, size_t& i, size_t& j) {
+    int c = 0;
+    i = j = 0;
+    for (const auto& e : ops) {
+        if (e.c == 'M')
+            for (u32 k = 0; k < e.n; ++k) c += q[i++] == t[j++] ? 0 : P.x;
+        else {
+            c += gap(P, int(e.n));
+            (e.c == 'I' ? i : j) += e.n;
+        }
+    }
+    return c;
+}
+static void kernels() {
+    Rng r(3);
+    Grid grid;
+    Reach reach;
+    const Pen two{10, 12, 5, 52, 3}, one{10, 12, 5, 1 << 28, 1};
+    for (int round = 0; round < 3000; ++round) {
+        const std::string t = dna(r, 1 + r() % (round % 10 ? 120 : 700));
+        std::string q;
+        for (size_t i = 0; i < t.size(); ++i) {
+            const u64 x = r() % 100;
+            if (x < 4) q += "ACGT"[r() & 3];
+            else if (x < 6) q += dna(r, 1 + r() % (x == 4 ? 60 : 3));
+            else if (x < 8) i += r() % (x == 6 ? 60 : 3);
+            else q += t[i];
+        }
+        if (q.empty()) q = "A";
+        const int n = int(q.size()), m = int(t.size()), INF = 1 << 28;
+        const auto Q = packed(q), T = packed(t);
+        const View v{Q.data(), n, T.data(), m};
+        // end to end, both kinds of gaps
+        std::vector<std::vector<int>> H(size_t(n) + 1, std::vector<int>(size_t(m) + 1, INF)), I1 = H, I2 = H, D1 = H, D2 = H;
+        for (int i = 0; i <= n; ++i)
+            for (int j = 0; j <= m; ++j) {
+                const size_t a = size_t(i), b = size_t(j);
+                if (i) {
+                    I1[a][b] = std::min(H[a - 1][b] + two.o1, I1[a - 1][b]) + two.e1;
+                    I2[a][b] = std::min(H[a - 1][b] + two.o2, I2[a - 1][b]) + two.e2;
+                }
+                if (j) {
+                    D1[a][b] = std::min(H[a][b - 1] + two.o1, D1[a][b - 1]) + two.e1;
+                    D2[a][b] = std::min(H[a][b - 1] + two.o2, D2[a][b - 1]) + two.e2;
+                }
+                H[a][b] = std::min({i || j ? INF : 0, i && j ? H[a - 1][b - 1] + (q[a - 1] == t[b - 1] ? 0 : two.x) : INF, I1[a][b], I2[a][b], D1[a][b], D2[a][b]});
+            }
+        const int best = H[size_t(n)][size_t(m)];
+        Ops ops;
+        const int got = grid.global(v, two, best + 1 + int(r() % 200), ops);
+        size_t i = 0, j = 0;
+        CHECK(got == best);
+        CHECK(cost(two, q, t, ops, i, j) == best && i == q.size() && j == t.size());
+        // from one corner on, to the end of the query or to anywhere
+        std::vector<std::vector<int>> S(size_t(n) + 1, std::vector<int>(size_t(m) + 1, -INF)), E = S, F = S;
+        int top = 0, end = -INF;
+        const int o = one.o1, e = one.e1 - 1;
+        for (int a = 0; a <= n; ++a)
+            for (int b = 0; b <= m; ++b) {
+                const size_t x = size_t(a), y = size_t(b);
+                if (a) E[x][y] = std::max(S[x - 1][y] - o, E[x - 1][y]) - e;
+                if (b) F[x][y] = std::max(S[x][y - 1] - o, F[x][y - 1]) - e;
+                S[x][y] = std::max({a || b ? -INF : 0, a && b ? S[x - 1][y - 1] + (q[x - 1] == t[y - 1] ? 2 : 2 - one.x) : -INF, E[x][y], F[x][y]});
+                top = std::max(top, S[x][y]);
+                if (a == n) end = std::max(end, S[x][y]);
+            }
+        const int clip = 10;
+        ops.clear();
+        const auto ext = reach.extend(v, one, clip, 1 << 13, 0, ops);
+        const int want = std::max(end, top - clip);
+        if (want > 0) {
+            CHECK(ext.score == (end >= top - clip ? end : top));
+            size_t i2 = 0, j2 = 0;
+            const int c = cost(one, q, t, ops, i2, j2);
+            CHECK(i64(i2) == ext.v && i64(j2) == ext.h && int(i2 + j2) - c == ext.score);
+        }
+    }
+}
+
+// Damage to the temporary file, or a file that lost its end, stops the program; the records are not silently fewer.
+#ifdef __linux__
+#include <sys/wait.h>
+static void damaged_runs() {
+    Rng r(4);
+    Genome g;
+    g.ctg.push_back({"c", 0, 50000000, 0});
+    g.G = 50000000;
+    Writer w(g, "");
+    std::vector<Placed> none;
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/damaged.bam";
+    for (int mode = 0; mode < 3; ++mode) {  // 0: untouched, 1: overwritten, 2: cut
+        std::fflush(nullptr);
+        const pid_t child = ::fork();
+        if (!child) {
+            if (!std::freopen("/dev/null", "w", stderr)) ::_exit(9);
+            {
+                Team team(2);
+                Sorter s(g, team, path, 1 << 20);
+                for (int turn = 0; turn < 3; ++turn) {
+                    for (int i = 0; i < 300; ++i) {
+                        const std::string b = dna(r, 5000), q(5000, 'I'), name = "r" + std::to_string(turn * 1000 + i);
+                        Placed p;
+                        p.main = true;
+                        p.pos = i64(r() % 40000000);
+                        p.end = p.pos + 5000;
+                        push(p.cigar, '=', 5000);
+                        const Rec x{name, b, q, {}};
+                        Bytes z;
+                        w.bam(z, Row{&x, 0, &p, nullptr, &none});
+                        s.add(0, z.data(), z.n);
+                    }
+                    s.spill();
+                }
+                bool found = false;
+                for (int fd = 3; fd < 64; ++fd) {
+                    char to[4096];
+                    const ssize_t n = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), to, sizeof to);
+                    if (n <= 0 || std::string(to, size_t(n)).find("damaged.bam.tmp") == std::string::npos || std::string(to, size_t(n)).find(".run") == std::string::npos) continue;
+                    found = true;
+                    struct stat st {};
+                    if (::fstat(fd, &st) || st.st_size < 1000) ::_exit(8);
+                    const std::string junk(64, 'x');
+                    if (mode == 1 && ::pwrite(fd, junk.data(), junk.size(), st.st_size / 2) != 64) ::_exit(7);
+                    if (mode == 2 && ::ftruncate(fd, st.st_size / 2)) ::_exit(7);
+                }
+                if (!found) ::_exit(6);
+                s.finish("@HD\tVN:1.6\tSO:coordinate\n");
+            }
+            ::_exit(0);
+        }
+        int state = 0;
+        ::waitpid(child, &state, 0);
+        CHECK(WIFEXITED(state));
+        CHECK(mode ? WEXITSTATUS(state) == 2 && ::access(path.c_str(), F_OK) : WEXITSTATUS(state) == 0 && !::access(path.c_str(), F_OK));
+        ::unlink(path.c_str());
+        ::unlink((path + ".bai").c_str());
+    }
+}
+
+// Finished parts of the file wait for the one before them. However they are spread over the genome, together they take no more
+// than the memory that the sorter was given.
+#include <sys/resource.h>
+static void waiting_output() {
+    std::fflush(nullptr);
+    const pid_t child = ::fork();
+    if (!child) {
+        {
+            constexpr size_t BUDGET = 64 << 20, BASES = 6000, RECORDS = 60000;
+            Rng r(5);
+            Genome g;
+            g.ctg.push_back({"c", 0, 200000000, 0});
+            g.G = 200000000;
+            Writer w(g, "");
+            std::vector<Placed> none;
+            Team team(4);
+            Sorter s(g, team, std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam", BUDGET);
+            for (size_t i = 0; i < RECORDS; ++i) {
+                std::string b = dna(r, BASES), q(BASES, '!');
+                for (char& c : q) c = char('!' + r() % 60);
+                Placed p;
+                p.main = true;
+                p.pos = i64(i % 3 ? r() % 190000000 : r() % 1000000);  // a third of all lies in the first megabase
+                p.end = p.pos + i64(BASES);
+                push(p.cigar, '=', i64(BASES));
+                const std::string name = std::to_string(i);
+                const Rec x{name, b, q, {}};
+                Bytes z;
+                w.bam(z, Row{&x, 0, &p, nullptr, &none});
+                s.add(0, z.data(), z.n);
+                if (s.full()) s.spill();
+            }
+            s.finish("@HD\tVN:1.6\tSO:coordinate\n");
+        }
+        struct rusage u {};
+        ::getrusage(RUSAGE_SELF, &u);
+        std::printf("most memory while sorting 550 MB with 64: %ld MB\n", u.ru_maxrss >> 10);
+        std::fflush(stdout);
+        ::_exit(u.ru_maxrss >> 10 < 200 ? 0 : 1);  // without the limit about 350
+    }
+    int state = 0;
+    ::waitpid(child, &state, 0);
+    CHECK(WIFEXITED(state) && !WEXITSTATUS(state));
+    ::unlink((std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam").c_str());
+    ::unlink((std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam.bai").c_str());
+}
+#else
+static void damaged_runs() {}
+static void waiting_output() {}
+#endif
+
+int main() {
+    damaged_runs();  // first: they fork, and there are no threads yet
+    waiting_output();
+    kernels();
+    sorting();
+    wide_coordinates();
+    std::printf(failed ? "%d checks failed\n" : "all checks passed\n", failed);
+    return failed != 0;
+}

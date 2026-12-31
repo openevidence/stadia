@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "STADIA: Universal Zero-Tuning Genomic DNA Read Aligner"
 message: "If you use STADIA in your work, please cite this software."
 type: software
-version: "0.1.1"
+version: "0.2.0"
 date-released: "2026-12-30"
 license: MIT
 repository-code: "https://github.com/openevidence/stadia"

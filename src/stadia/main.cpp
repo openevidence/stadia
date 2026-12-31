@@ -1,118 +1,133 @@
-#include "io_bam.hpp"
-#include <iostream>
-
+// The command line.
+#include "pipeline.hpp"
+#ifdef __linux__
+#include <malloc.h>
+#include <sched.h>
+#endif
+#include <sys/resource.h>
 using namespace stadia;
 
-static void print_usage() {
-    std::cout << "STADIA v0.1.1 — Universal Zero-Tuning Genomic DNA Read Aligner\n"
-              << "Usage:\n"
-              << "  stadia align <ref.fa|ref.sti> <reads1.fq> [reads2.fq] -o <out.bam|out.sam|out.paf> [-t <threads>]\n"
-              << "  stadia index <ref.fa> [-o <ref.fa.sti>] [-t <threads>]\n";
+static const char* const USAGE =
+    "STADIA " STADIA_VERSION ": one aligner for genomic DNA reads of any length and accuracy, and for assemblies.\n\n"
+    "  stadia align <reference> <reads> [mates] -o <out.bam|out.sam|out.paf> [-t threads]\n"
+    "  stadia index <reference.fa> [-o reference.fa.sti] [-t threads]\n\n"
+    "  <reference>    FASTA, plain or gzip, or the index made from it\n"
+    "  <reads>        FASTQ, FASTA or unaligned BAM, plain or compressed; - reads standard input\n"
+    "  [mates]        second mates of read pairs, in the same order\n"
+    "  -o <file>      the ending says what is written: BAM (sorted, with an index), SAM or PAF; - is SAM to standard output\n"
+    "  -t <threads>   default: all processors; the result does not depend on it\n"
+    "  -m <GB>        memory for output that is being sorted or waits for a slow reader, on top of the 6 GB that a\n                 human genome takes; the result does not depend on it\n"
+    "  -R <line>      read group header line, such as '@RG\\tID:a\\tSM:b'\n";
+
+#ifdef __APPLE__
+static constexpr double PER_GB = 1073741824;  // ru_maxrss is in bytes there
+#else
+static constexpr double PER_GB = 1048576;
+#endif
+
+static int processors() {
+#ifdef __linux__
+    cpu_set_t s;
+    if (!sched_getaffinity(0, sizeof s, &s)) return std::max(1, CPU_COUNT(&s));
+#endif
+    return std::max(1, int(std::thread::hardware_concurrency()));
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        print_usage();
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(__i386__))
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi2")) {
+        std::fputs("stadia: this build needs a processor with AVX2; build it from source with STADIA_PORTABLE=1\n", stderr);
         return 2;
     }
-    std::string sub = argv[1];
-    if (sub == "-h" || sub == "--help" || sub == "help") {
-        print_usage();
+#endif
+    const std::vector<std::string> a(argv + 1, argv + argc);
+    std::vector<std::string> file;
+    Job job;
+    job.command = "stadia";
+    for (size_t i = 0; i < a.size(); ++i) {
+        const std::string& x = a[i];
+        if (i && (x == "-o" || x == "-t" || x == "-m")) {  // these leave no trace in the result, so the header does not tell
+            ++i;
+            continue;
+        }
+        job.command += ' ';
+        for (const char c : x) {
+            if (c == '\t') job.command += "\\t";
+            else if (c == '\n') job.command += "\\n";
+            else job.command += c;
+        }
+    }
+    int threads = processors();
+    bool out = false;
+    if (a.empty()) {
+        std::fputs(USAGE, stderr);
+        return 2;
+    }
+    for (const auto& x : a) {
+        if (x == "-h" || x == "--help" || (x == "help" && &x == &a[0])) return std::fputs(USAGE, stdout), 0;
+        if ((x == "--version" || x == "-V") && &x == &a[0]) return std::puts("stadia " STADIA_VERSION), 0;
+    }
+    if (a[0] != "align" && a[0] != "index") {
+        std::fprintf(stderr, "stadia: unknown command %s\n\n%s", a[0].c_str(), USAGE);
+        return 2;
+    }
+    const bool align = a[0] == "align";
+    for (size_t i = 1; i < a.size(); ++i) {
+        const auto value = [&]() -> const std::string& {
+            if (i + 1 == a.size()) die(a[i] + " needs a value");
+            return a[++i];
+        };
+        const auto number = [&](double least) {
+            const std::string o = a[i], &v = value();
+            char* e = nullptr;
+            const double x = std::strtod(v.c_str(), &e);
+            if (v.empty() || *e || !(x >= least) || x > 1e6) die(o + ": not a possible number: " + v);
+            return x;
+        };
+        if (a[i] == "-o") {
+            job.out = value();
+            out = true;
+        } else if (a[i] == "-t") threads = int(number(1));
+        else if (a[i] == "-m" && align) job.memory = number(0.1);
+        else if (a[i] == "-R" && align) job.group = value();
+        else if (a[i] == "--eqx") continue;  // CIGARs always tell matches from mismatches
+        else if (a[i].size() > 1 && a[i][0] == '-') die("unknown option " + a[i] + ": there are no presets, and nothing to be tuned");
+        else file.push_back(a[i]);
+    }
+    if (align ? file.size() < 2 || file.size() > 3 : file.size() != 1) {
+        std::fputs(USAGE, stderr);
+        return 2;
+    }
+#ifdef M_MMAP_THRESHOLD
+    ::mallopt(M_MMAP_THRESHOLD, 256 << 20);  // buffers go from thread to thread: giving each back to the system costs more than keeping it
+    ::mallopt(M_TRIM_THRESHOLD, 512 << 20);
+#endif
+    const double t0 = seconds();
+    Team team(threads);
+    Reference ref;
+    if (!align) {
+        ref.build(file[0], team);
+        ref.save(out ? job.out : file[0] + ".sti", team);
+        std::fprintf(stderr, "stadia: index of %llu bases in %.2f s\n", (unsigned long long)ref.g.G, seconds() - t0);
         return 0;
     }
-    if (sub == "--version" || sub == "-V") {
-        std::cout << "stadia 0.1.1\n";
-        return 0;
-    }
-
-    if (sub == "index") {
-        std::string ref_path, out_sti;
-        int threads = 4;
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "-h" || a == "--help") { print_usage(); return 0; }
-            if (a == "-o" && i + 1 < argc) { out_sti = argv[++i]; }
-            else if (a == "-t" && i + 1 < argc) { threads = std::max(1, std::atoi(argv[++i])); }
-            else if (!a.empty() && a[0] != '-' && ref_path.empty()) { ref_path = a; }
-            else { std::cerr << "Unknown or invalid argument: " << a << "\n"; return 2; }
-        }
-        if (ref_path.empty()) { print_usage(); return 2; }
-        if (out_sti.empty()) out_sti = ref_path + ".sti";
-
-        StadiaIndex idx;
-        if (!idx.build_from_fasta(ref_path, threads)) {
-            std::cerr << "Error: failed to build index from " << ref_path << "\n";
-            return 2;
-        }
-        if (!idx.save_sti(out_sti)) {
-            std::cerr << "Error: failed to write index to " << out_sti << "\n";
-            return 2;
-        }
-        return 0;
-    }
-
-    if (sub == "align") {
-        std::vector<std::string> pos_args;
-        std::string out_path = "-", rg_raw;
-        int threads = 4;
-        bool verbose_stats = false;
-
-        for (int i = 2; i < argc; ++i) {
-            std::string a = argv[i];
-            if (a == "-h" || a == "--help") { print_usage(); return 0; }
-            if (a == "-o" && i + 1 < argc) { out_path = argv[++i]; }
-            else if (a == "-t" && i + 1 < argc) { threads = std::max(1, std::atoi(argv[++i])); }
-            else if (a == "-R" && i + 1 < argc) { rg_raw = argv[++i]; }
-            else if (a == "--stats") { verbose_stats = true; }
-            else if (a == "--eqx") { /* =/X extended CIGAR enabled natively */ }
-            else if (!a.empty() && a[0] == '-' && a != "-") {
-                std::cerr << "Error: unsupported option '" << a << "' (STADIA is zero-knob and forbids chemistry/mode flags).\n";
-                return 2;
-            } else {
-                pos_args.push_back(a);
-            }
-        }
-        if (pos_args.size() < 2 || pos_args.size() > 3) {
-            print_usage();
-            return 2;
-        }
-        const std::string& ref_path = pos_args[0];
-        const std::string& q1_path  = pos_args[1];
-        const std::string q2_path   = (pos_args.size() == 3) ? pos_args[2] : "";
-
-        StadiaIndex idx;
-        bool loaded = false;
-        if (ref_path.size() >= 4 && ref_path.substr(ref_path.size() - 4) == ".sti") {
-            loaded = idx.load_sti_mmap(ref_path);
-        } else {
-            // Check if pre-built <ref_path>.sti exists alongside ref
-            std::string cand_sti = ref_path + ".sti";
-            struct stat st_fa{}, st_sti{};
-            if (::stat(ref_path.c_str(), &st_fa) == 0 && ::stat(cand_sti.c_str(), &st_sti) == 0 &&
-                st_sti.st_mtime >= st_fa.st_mtime) {
-                loaded = idx.load_sti_mmap(cand_sti);
-            }
-            if (!loaded) {
-                loaded = idx.build_from_fasta(ref_path, threads);
-            }
-        }
-        if (!loaded) {
-            std::cerr << "Error: failed to load or index reference " << ref_path << "\n";
-            return 2;
-        }
-
-        if (!run_alignment_pipeline(idx, q1_path, q2_path, out_path, threads, rg_raw)) {
-            std::cerr << "Error: alignment pipeline failed\n";
-            return 2;
-        }
-        if (verbose_stats) {
-            std::cerr << "[stadia] bases=" << idx.total_bases << " seeds=" << idx.num_seeds
-                      << " VmHWM_KiB=" << read_vmhwm_kib() << "\n";
-        }
-        return 0;
-    }
-
-    std::cerr << "Error: unknown subcommand '" << sub << "'\n";
-    print_usage();
-    return 2;
+    const std::string beside = file[0] + ".sti";
+    struct stat f {}, s {};
+    if (Reference::is_index(file[0])) ref.load(file[0], team);
+    else if (!::stat(file[0].c_str(), &f) && !::stat(beside.c_str(), &s) && s.st_mtime >= f.st_mtime && Reference::is_index(beside)) ref.load(beside, team);
+    else if (file[0].size() > 4 && !file[0].compare(file[0].size() - 4, 4, ".sti")) die(file[0] + " is not an index of this version: build it again with 'stadia index'");
+    else ref.build(file[0], team);
+    std::fprintf(stderr, "stadia: reference of %zu contigs, %llu bases in %.2f s\n", ref.g.ctg.size(), (unsigned long long)ref.g.G, seconds() - t0);
+    job.reads = file[1];
+    if (file.size() == 3) job.mates = file[2];
+    Pipeline(ref, team, job).run();
+#ifdef STADIA_PROFILE
+    Clock::report();
+#endif
+    struct rusage u {};
+    ::getrusage(RUSAGE_SELF, &u);
+    std::fprintf(stderr, "stadia: %.2f s, %.2f s of processor time, %.2f GB of memory at most\n", seconds() - t0,
+                 double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + 1e-6 * double(u.ru_utime.tv_usec + u.ru_stime.tv_usec), double(u.ru_maxrss) / PER_GB);
+    std::fflush(stderr);
+    ::_exit(0);  // the tables need not be given back one by one
 }

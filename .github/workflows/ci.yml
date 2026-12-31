@@ -16,18 +16,21 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ zlib1g-dev
+          sudo apt-get install -y g++ zlib1g-dev libdeflate-dev
           python -m pip install --upgrade pip "setuptools>=77.0.0" build twine pytest
       - name: Build sdist and wheel
         run: |
           python -W error -m build --no-isolation
           twine check --strict dist/*
           pip install --no-deps dist/*.whl
-      - name: Run Python test suite
-        run: pytest -v tests/test_basic.py
-      - name: Run C++ spill-sort and WFA twin regression tests
+      - name: Python tests, with libdeflate
+        run: pytest -q tests
+      - name: Python tests, with zlib only
         run: |
-          g++ -O2 -std=c++20 -pthread -mavx2 -mbmi2 -Wall -Wextra -I src/stadia tests/test_bam_spill_1200.cpp -o /tmp/test_spill -lz
-          (ulimit -n 256 && /tmp/test_spill /tmp/spill_ci.bam)
-          g++ -O2 -std=c++20 -pthread -mavx2 -mbmi2 -Wall -Wextra -I src/stadia tests/test_r1_blockers.cpp -o /tmp/test_r1 -lz
-          /tmp/test_r1
+          STADIA_LIBDEFLATE=0 pip install --no-deps --no-build-isolation --force-reinstall .
+          pytest -q tests/test_formats.py tests/test_damage.py
+      - name: C++ tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          g++ -O2 -std=c++20 -pthread -ffp-contract=off -mavx2 -mbmi2 -Wall -Wextra -Wno-psabi tests/test_core.cpp -o "$RUNNER_TEMP/core" -lz
+          TMPDIR="$RUNNER_TEMP/t" "$RUNNER_TEMP/core"

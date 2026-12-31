@@ -1,8 +1,11 @@
 import os
 import pathlib
 import platform
+import shlex
 import subprocess
-from setuptools import setup, find_packages
+import tempfile
+
+from setuptools import find_packages, setup
 from setuptools.command.build_py import build_py as _build_py
 from setuptools.dist import Distribution
 
@@ -15,28 +18,48 @@ class BinaryDistribution(Distribution):
 
 
 class build_py(_build_py):
+    """Compiles the stadia program. CXX, CPPFLAGS and LDFLAGS are respected.
+
+    libdeflate makes reading and writing compressed files faster and is used if the compiler finds it
+    (STADIA_LIBDEFLATE=1 insists on it, STADIA_LIBDEFLATE=0 does without). The result is the same with both.
+    STADIA_PORTABLE=1 builds for processors without AVX2; the program is then about four times slower.
+    """
+
     def run(self):
         self._compile_native()
         super().run()
 
     def _compile_native(self):
-        cxx = os.environ.get("CXX", "g++")
-        src = ROOT / "src" / "stadia" / "main.cpp"
-        bin_dir = ROOT / "python" / "stadia" / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        out_bin = bin_dir / "stadia-bin"
-        is_x86 = platform.machine().lower() in ("x86_64", "amd64")
-        portable = os.environ.get("STADIA_PORTABLE", "0") == "1"
-        arch_flags = ["-mavx2", "-mbmi2"] if (is_x86 and not portable) else []
-        cmd = [
-            cxx, "-O3", "-std=c++20", "-pthread", "-Wall", "-Wextra",
-            *arch_flags,
-            "-I", str(ROOT / "src" / "stadia"),
-            str(src), "-o", str(out_bin), "-lz",
-        ]
-        print("Building native STADIA binary:", " ".join(cmd), flush=True)
+        cxx = shlex.split(os.environ.get("CXX", "c++" if platform.system() == "Darwin" else "g++"))
+        before, after = (shlex.split(os.environ.get(k, "")) for k in ("CPPFLAGS", "LDFLAGS"))
+        out = ROOT / "python" / "stadia" / "bin" / "stadia-bin"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        flags = ["-O3", "-std=c++20", "-pthread", "-ffp-contract=off", "-Wall", "-Wextra"]
+        if platform.machine().lower() in ("x86_64", "amd64") and os.environ.get("STADIA_PORTABLE", "0") != "1":
+            flags += ["-mavx2", "-mbmi2"]
+        if subprocess.run([*cxx, "-Wno-psabi", "-x", "c++", "-fsyntax-only", "-Werror", os.devnull], capture_output=True).returncode == 0:
+            flags += ["-Wno-psabi"]
+        libs = ["-lz"]
+        wish = os.environ.get("STADIA_LIBDEFLATE", "")
+        if wish != "0":
+            if self._links(cxx, before, after):
+                flags += ["-DSTADIA_LIBDEFLATE"]
+                libs = ["-ldeflate", "-lz"]
+            elif wish == "1":
+                raise RuntimeError("STADIA_LIBDEFLATE=1, but the compiler does not find libdeflate")
+            else:
+                print("libdeflate not found: using zlib, which is slower on compressed files", flush=True)
+        cmd = [*cxx, *flags, *before, str(ROOT / "src" / "stadia" / "main.cpp"), "-o", str(out), *after, *libs]
+        print("Building the stadia program:", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
-        os.chmod(out_bin, 0o755)
+        out.chmod(0o755)
+
+    @staticmethod
+    def _links(cxx, before, after):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "t.cpp"
+            src.write_text("#include <libdeflate.h>\nint main() { libdeflate_free_compressor(libdeflate_alloc_compressor(1)); }\n")
+            return subprocess.run([*cxx, *before, str(src), "-o", str(pathlib.Path(d) / "t"), *after, "-ldeflate"], capture_output=True).returncode == 0
 
 
 setup(
