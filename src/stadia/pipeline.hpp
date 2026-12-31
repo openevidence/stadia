@@ -51,7 +51,7 @@ class Pipeline {
     int fetching_ = 0;
     bool enough_ = false;  // the blocks of the sample are there
     u64 weight_ = 0, sampled_ = 0;  // of the blocks so far, up to SAMPLE; how many blocks that takes
-    Stream* missing_ = nullptr;  // the stream whose next piece the parser waits for
+    Stream* missing_ = nullptr;  // the stream whose next piece the parser waits for, if it does
     std::map<u64, Bytes> late_;  // text of blocks that were finished before their turn
     u64 waiting_ = 0;            // bytes of it: whoever reads the output may be slower than all threads together
     u64 written_ = 0;
@@ -77,8 +77,10 @@ class Pipeline {
         s.join(std::move(p));
         return true;
     }
-    // Cuts what is there into blocks. Returns the stream that has to deliver a piece before it can go on.
-    Stream* parse(std::vector<std::unique_ptr<Block>>& out, bool& over) {
+    // Cuts what is there into blocks, `most` of them at a time: files can be unpacked faster than their reads are cut
+    // apart, and this would otherwise not end before the file does. Returns the stream that has to deliver a piece before
+    // it can go on, if any.
+    Stream* parse(std::vector<std::unique_ptr<Block>>& out, size_t most, bool& over) {
         constexpr size_t ALL = ~size_t(0);
         const char* const differ = "the two files of read pairs differ in the number of reads";
         const auto push = [&] {
@@ -90,7 +92,7 @@ class Pipeline {
             out.push_back(std::move(cur_));
             side_ = 0;
         };
-        for (;;) {
+        while (out.size() < most) {
             if (!cur_) cur_ = std::make_unique<Block>();
             Block& c = *cur_;
             if (!side_) {
@@ -112,6 +114,7 @@ class Pipeline {
             if (!n) return over = true, nullptr;
             push();
         }
+        return nullptr;
     }
     // Memory for records on their way out: BAM that is being sorted, or text whose turn has not come. In bytes.
     size_t room() const { return size_t((job_.memory > 0 ? job_.memory : 1.2 * std::max(1.0, team_.size() / 16.0)) * double(1 << 30)); }
@@ -127,12 +130,13 @@ class Pipeline {
                 if (a_.open(ahead)) s = &a_;
                 if (b_ && b_->open(ahead) && (!s || b_->claimed() < a_.claimed())) s = b_.get();
             }
-            if (!parsing_ && !over_ && missing_->ready()) {
+            const bool more = sampling_ ? !enough_ : ready_.size() <= T;  // blocks are wanted
+            if (!parsing_ && !over_ && more && (!missing_ || missing_->ready())) {
                 parsing_ = true;
                 l.unlock();
                 std::vector<std::unique_ptr<Block>> v;
                 bool over = false;
-                Stream* const next = parse(v, over);
+                Stream* const next = parse(v, T, over);
                 l.lock();
                 for (auto& x : v) ready_.push_back(std::move(x));
                 missing_ = next;
@@ -140,7 +144,7 @@ class Pipeline {
                 enough_ = weight_ >= SAMPLE;
                 parsing_ = false;
                 news_.notify_all();
-            } else if (s && (sampling_ || ready_.size() <= T)) {
+            } else if (s && more) {
                 const u64 no = s->claim();
                 ++fetching_;
                 l.unlock();
@@ -391,7 +395,7 @@ public:
         worker_.resize(size_t(T));
         team_.run([&](int t) { worker_[size_t(t)] = std::make_unique<Worker>(ref_); });
         std::vector<std::unique_ptr<Block>> none;
-        missing_ = parse(none, over_);  // says what is needed first
+        missing_ = parse(none, 1, over_);  // says what is needed first
         sampling_ = true;
         team_.run([&](int t) { work(t); });
         sampling_ = false;
@@ -427,8 +431,9 @@ public:
         else {
             if (std::fflush(text_)) die("cannot write " + job_.out);
             if (!half.empty()) {
+                if (std::fclose(text_)) die("cannot write " + job_.out);
                 ::unlink(job_.out.c_str());
-                if (std::fclose(text_) || ::rename(half.c_str(), job_.out.c_str())) die("cannot write " + job_.out);
+                if (::rename(half.c_str(), job_.out.c_str())) die("cannot write " + job_.out);
                 Temporary::keep(half);
             }
         }

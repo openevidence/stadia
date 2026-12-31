@@ -58,3 +58,16 @@ def test_real_reads_with_a_foreign_end_stay_sure(world, tmp_path):
     for r in R:
         _, p, n = r[0].split("_")
         assert not int(r[1]) & 4 and int(r[4]) >= 40 and abs(int(r[3]) - 1 - int(p)) <= 3, r[:6]
+
+
+@pytest.mark.parametrize("name, genome", [("no bases", "N" * 5000), ("one base", "A" * 5000), ("a short repeat", "ACGT" * 1000), ("too short", "ACGTTGCA")])
+def test_a_reference_without_seeds(tmp_path, name, genome):
+    (tmp_path / "r.fa").write_text(f">c\n{genome}\n")
+    rng = random.Random(2)
+    q = ["".join(rng.choices("ACGT", k=k)) for k in (1, 20, 150, 5000)] + ["A" * 200, "ACGT" * 50]
+    (tmp_path / "q.fq").write_text("".join(f"@{i}\n{s}\n+\n{'I' * len(s)}\n" for i, s in enumerate(q)))
+    r = subprocess.run([str(stadia.binary_path()), "align", str(tmp_path / "r.fa"), str(tmp_path / "q.fq"), "-o", "-"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    rows = [l.split("\t") for l in r.stdout.splitlines() if l[0] != "@"]
+    assert [x[0] for x in rows] == list("012345") and not any(int(x[4]) >= 20 for x in rows)
+    assert not any("nan" in x or "inf" in x for l in rows for x in l[11:])

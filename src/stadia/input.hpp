@@ -347,7 +347,7 @@ public:
             if (cur_ && cur_->n - at_ >= need_) n = bam_ || (!known_ && looks_bam()) ? stored(it) : text(it, out);
             if (!n) {
                 if (whole_) {
-                    if (cur_ && !blank()) die("incomplete record at the end of " + path_);
+                    if (cur_ && (bam_ ? at_ < cur_->n : !blank())) die("incomplete record at the end of " + path_);
                     ended_ = true;
                     continue;
                 }

@@ -66,6 +66,7 @@ struct Reference {
             if (at + n > u64(st.st_size) || ::pread(fd, to, n, off_t(at)) != ssize_t(n)) damaged();
         };
         pull(f.data(), 20, 0);
+        if (std::memcmp(f.data(), MAGIC, 8)) damaged();
         const u64 n = bgzf::get<u64>(f.data() + 8);
         const u32 sum = bgzf::get<u32>(f.data() + 16);
         if (n > u64(st.st_size) || n < sizeof(Sizes)) damaged();
@@ -78,7 +79,8 @@ struct Reference {
         size_t i = sizeof z;
         u64 off = 0;
         for (auto& c : g.ctg) {
-            const u32 k = bgzf::get<u32>(f.data() + i);
+            const u64 k = i + 12 <= n ? bgzf::get<u32>(f.data() + i) : n;
+            if (i + 12 + k > n) damaged();
             c.name.assign(f.data() + i + 4, k);
             c.len = bgzf::get<u64>(f.data() + i + 4 + k);
             c.off = off;

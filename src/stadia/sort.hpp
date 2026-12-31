@@ -466,8 +466,9 @@ public:
         if (fi < 0) die("cannot write " + name);
         put(fi, b.data(), b.n, 0);
         // An earlier file of this name goes first: replacing it in one step makes ext4 write all of the new one to disk at once.
+        if (::close(fi)) die("cannot write " + name);
         for (const char* const e : {"", ".bai", ".csi"}) ::unlink((path_ + e).c_str());
-        if (::close(fi) || ::rename(tmp_.c_str(), path_.c_str()) || ::rename(half.c_str(), name.c_str())) die("cannot write " + path_);
+        if (::rename(tmp_.c_str(), path_.c_str()) || ::rename(half.c_str(), name.c_str())) die("cannot write " + path_);
         Temporary::keep(tmp_);
         Temporary::keep(half);
     }

@@ -42,11 +42,13 @@ struct Genome {
         pac[p >> 5] |= b << (2 * (p & 31));
     }
 
+    // The stretch that holds position t of the text; if that is an N, the next one of the genome, or an empty one behind all.
     Place locate(u64 t) const {
         const bool rev = t >= G;
         const u64 g = rev ? 2 * G - 1 - t : t;
         u32 s = blk[g >> BLK];
-        while (seg[s].end <= g) ++s;
+        while (s < seg.size() && seg[s].end <= g) ++s;
+        if (s == seg.size()) return {s, u32(ctg.size()), rev, G, G, G, G};  // nothing but N from here to the end of the genome
         const auto& S = seg[s];
         const auto& C = ctg[S.ctg];
         if (!rev) return {s, S.ctg, false, S.beg, S.end, C.off, C.off + C.len};

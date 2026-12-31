@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1] (2026-12-30)
+- **Crash fixed:** 0.2.0 could stop with a segmentation fault when the last sequence of the reference ends in N, as chrY does, or chromosome 20 alone. Whether it did depended on the number of threads. Runs that finished have right results, and they are the same with this version.
+- **Memory for input has a limit:** reads are taken from a file or pipe only as fast as they are aligned. Before, a compressed file could end up in memory as a whole.
+- **BAM and very long pieces:** a clip, match or span of 2^28 bases or more, which BAM cannot hold, is refused with a message. Before, its length came out wrong.
+- **Damaged BAM input:** up to three stray bytes at the end that look like white space are an error, too.
+- **References without a single seed** (all N, or one short repeat) give unaligned reads in every build.
+- **Python:** `align(memory=...)` sets the memory for output.
+
 ## [0.2.0] (2026-12-30)
 A new alignment core, index and input/output code. Indexes made by earlier versions have to be built again.
 

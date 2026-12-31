@@ -181,6 +181,10 @@ public:
             default: return 8;
         }
     }
+    static u32 op(size_t n, const Rec& r) {  // a length in a CIGAR of BAM has 28 bits
+        if (n >> 28) die("the alignment of " + std::string(r.name) + " has a part of " + std::to_string(n) + " bases, which BAM cannot hold: write SAM or PAF");
+        return u32(n);
+    }
     // Bin of an interval in a hierarchy of windows of 2^14, 2^17, ... bases.
     static u32 bin(i64 beg, i64 end, int depth = 5) {
         --end;
@@ -215,10 +219,10 @@ public:
         o.put(name ? r.name.data() : "*", name ? name : 1);
         o.pod('\0');
         if (many) {
-            o.pod(u32(x.n << 4 | 4));
-            o.pod(u32(u64(w.p->end - w.p->pos) << 4 | 3));
+            o.pod(op(x.n, r) << 4 | 4);
+            o.pod(op(size_t(w.p->end - w.p->pos), r) << 4 | 3);
         } else if (w.p)
-            for (const auto& e : w.p->cigar) o.pod(u32(e.n << 4 | code(e.c)));
+            for (const auto& e : w.p->cigar) o.pod(op(e.n, r) << 4 | code(e.c));
         pack(r.seq.data() + x.from, x.n, x.rev, reinterpret_cast<u8*>(o.room((x.n + 1) / 2)));
         o.n += (x.n + 1) / 2;
         u8* const q = reinterpret_cast<u8*>(o.room(x.n));
@@ -265,7 +269,7 @@ public:
         if (many) {
             o.put("CGBI", 4);
             o.pod(u32(ops));
-            for (const auto& e : w.p->cigar) o.pod(u32(e.n << 4 | code(e.c)));
+            for (const auto& e : w.p->cigar) o.pod(op(e.n, r) << 4 | code(e.c));
         }
         const size_t size = o.n - start - 4;
         if (size >> 31) die("record too long for BAM: " + std::string(r.name));

@@ -90,7 +90,7 @@ def test_se_pe_sti_sam_bam_paf_and_rg(tmp_path: pathlib.Path):
     out_bam = tmp_path / "pe.bam"
     out_paf = tmp_path / "pe.paf"
     stadia.align(sti, r1_fq, r2_fq, output=out_sam, threads=2, read_group=rg)
-    stadia.align(sti, r1_fq, r2_fq, output=out_bam, threads=2, read_group=rg)
+    stadia.align(sti, r1_fq, r2_fq, output=out_bam, threads=2, read_group=rg, memory=0.5)
     stadia.align(sti, r1_fq, output=out_paf, threads=2)
 
     assert out_bam.exists() and (tmp_path / "pe.bam.bai").exists()

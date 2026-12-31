@@ -69,6 +69,7 @@ def cases(x):
     yield "bam cut between blocks", "a.bam", zbam[: zbam.index(b"\x1f\x8b\x08\x04", len(zbam) // 2)]
     yield "bam without its end mark", "a.bam", zbam[: -len(BGZF_END)]
     yield "bam with 40 zeros", "a.bam", zero(zbam, len(zbam) // 2)
+    yield "bam with the first bytes of one more record", "a.bam", zbam[: -len(BGZF_END)] + bgzf(b"\n\t ", rng)  # they look like white space
 
 
 NAMES = [n for n, _, _ in cases({"fq": "".join(f"@r{i}\n{'ACGT' * 100}\n+\n{'I' * 400}\n" for i in range(N)).encode(), "fa": b">r\nACGT\n" * 2000, "bam": ubam([("r", "ACGT" * 100, "I" * 400)] * 50)})]

@@ -404,7 +404,7 @@ public:
                                       // the bases); gaps, and stretches replaced by other sequence, inside a record
     static constexpr int LOOK = 32, CAP = 32, DEEP = 512;
     Aligner(const Genome& g, const Index& ix, const Tandem& td, const Context& cx)
-        : g_(g), ix_(ix), td_(td), cx_(cx), place_(std::log2(2.0 * double(g.known))), far_(Law::JUNCTION + place_) {
+        : g_(g), ix_(ix), td_(td), cx_(cx), place_(std::log2(2.0 * double(std::max<u64>(g.known, 1)))), far_(Law::JUNCTION + place_) {
         slots_.resize(1024);
     }
 
@@ -654,8 +654,7 @@ public:
     }
     bool inside(u64 a, u64 b) const {
         if (a >= b) return true;
-        const auto P = g_.locate(a);
-        return g_.in_segment(a) && b <= P.end;
+        return g_.in_segment(a) && b <= g_.locate(a).end;
     }
     double far_bits() const { return far_; }
 
@@ -823,7 +822,7 @@ private:
                 const u64 x = s.w >> sh;
                 s.lo = ix_.start(x);
                 s.hi = ix_.start(x + 1);
-                __builtin_prefetch(&ix_.ent[s.lo]);
+                if (s.lo < s.hi) __builtin_prefetch(&ix_.ent[s.lo]);
             }
             for (size_t i = a; i < b; ++i)
                 if (later && seed_[i].hi - seed_[i].lo > 512) later->push_back(seed_[i]);

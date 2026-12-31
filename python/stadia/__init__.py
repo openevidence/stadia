@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from typing import Optional, Union
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __all__ = ["align", "index", "binary_path", "__version__"]
 
 
@@ -39,13 +39,19 @@ def align(
     output: Union[str, os.PathLike[str]],
     threads: int = 4,
     read_group: Optional[str] = None,
+    memory: Optional[float] = None,
 ) -> pathlib.Path:
-    """Align DNA reads (FASTQ/FASTA/uBAM) or assemblies against a reference (.fa or .sti)."""
+    """Align DNA reads (FASTQ/FASTA/uBAM) or assemblies against a reference (.fa or .sti).
+
+    memory: GB for output that is being sorted or waits for a slow reader; by default it follows the number of threads.
+    """
     cmd = [str(binary_path()), "align", str(ref), str(reads1)]
     if reads2 is not None:
         cmd.append(str(reads2))
     if read_group:
         cmd.extend(["-R", read_group])
+    if memory is not None:
+        cmd.extend(["-m", str(float(memory))])
     cmd.extend(["-o", str(output), "-t", str(int(threads))])
     subprocess.run(cmd, check=True)
     return pathlib.Path(output)

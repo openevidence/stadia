@@ -113,7 +113,8 @@ public:
     PairResult align(const Rec& r1, const Rec& r2, const Library& L) {
         a_.read(r1.seq, r1.qual);
         b_.read(r2.seq, r2.qual);
-        swapped = b_.query().hash < a_.query().hash;
+        const Query &a = a_.query(), &b = b_.query();
+        swapped = a.hash != b.hash ? b.hash < a.hash : b.qual < a.qual;
         if (swapped) {
             a_.read(r2.seq, r2.qual);
             b_.read(r1.seq, r1.qual);

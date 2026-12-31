@@ -331,7 +331,18 @@ static void waiting_output() {
         ::getrusage(RUSAGE_SELF, &u);
         std::printf("most memory while sorting 550 MB with 64: %ld MB\n", u.ru_maxrss >> 10);
         std::fflush(stdout);
-        ::_exit(u.ru_maxrss >> 10 < 200 ? 0 : 1);  // without the limit about 350
+#if defined(__SANITIZE_ADDRESS__)
+        constexpr long MOST = 1 << 20;  // the sanitizer keeps freed memory for itself
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+        constexpr long MOST = 1 << 20;
+#else
+        constexpr long MOST = 200;
+#endif
+#else
+        constexpr long MOST = 200;  // without the limit about 350
+#endif
+        ::_exit(u.ru_maxrss >> 10 < MOST ? 0 : 1);
     }
     int state = 0;
     ::waitpid(child, &state, 0);
@@ -339,14 +350,46 @@ static void waiting_output() {
     ::unlink((std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam").c_str());
     ::unlink((std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam.bai").c_str());
 }
+
+// BAM has 28 bits for the length of an operation. Longer ones, clips among them, are refused; they do not come out as others.
+static void long_operations() {
+    for (const auto& [n, fits] : {std::pair<i64, bool>{(1 << 28) - 1, true}, {1 << 28, false}}) {
+        std::fflush(nullptr);
+        const pid_t child = ::fork();
+        if (!child) {
+            if (!fits) ::close(2);  // the message
+            Genome g;
+            g.ctg.push_back({"c", 0, 1000, 0});
+            g.G = 1000;
+            const std::string b(size_t(n) + 100, 'A');
+            Placed p;
+            p.end = 100;
+            push(p.cigar, 'H', n);
+            push(p.cigar, '=', 100);
+            Writer w(g, "");
+            const Rec x{"r", b, {}, {}};
+            Bytes z;
+            const std::vector<Placed> none;
+            w.bam(z, Row{&x, 2048, &p, nullptr, &none});
+            u32 first;
+            std::memcpy(&first, z.data() + 4 + 32 + 2, 4);
+            ::_exit(i64(first >> 4) == n && (first & 15) == 5 ? 0 : 3);
+        }
+        int state = 0;
+        ::waitpid(child, &state, 0);
+        CHECK(WIFEXITED(state) && WEXITSTATUS(state) == (fits ? 0 : 2));
+    }
+}
 #else
 static void damaged_runs() {}
 static void waiting_output() {}
+static void long_operations() {}
 #endif
 
 int main() {
     damaged_runs();  // first: they fork, and there are no threads yet
     waiting_output();
+    long_operations();
     kernels();
     sorting();
     wide_coordinates();
