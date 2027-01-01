@@ -280,7 +280,7 @@ public:
     Piece fetch(u64 no, bgzf::Codec& codec) {
         Piece p;
         p.no = no;
-        p.buf = std::make_shared<Bytes>();
+        p.buf = buffer();
         Bytes& b = *p.buf;
         b.n = p.beg = FRONT;
         if (kind_ == GZIP) {
@@ -394,9 +394,30 @@ private:
     std::unique_ptr<Gunzip> zip_;
     u64 size_ = 0, pieces_ = 0, claimed_ = 0, joined_ = 0, next_ = 0;
     bool busy_ = false, done_ = false, ended_ = false, whole_ = false, bam_ = false, known_ = false;
+    std::mutex m_;
+    std::vector<std::unique_ptr<Bytes>> spare_;  // buffers whose reads have been aligned; what holds such a buffer comes after them
     std::map<u64, Piece> wait_;
     std::shared_ptr<Bytes> cur_;
     size_t at_ = 0, need_ = 0;
+
+    // A buffer that has served before, if there is one: getting megabytes from the system and giving them back stops all
+    // threads for a moment.
+    std::shared_ptr<Bytes> buffer() {
+        std::unique_ptr<Bytes> b;
+        {
+            const std::lock_guard<std::mutex> l(m_);
+            if (!spare_.empty()) {
+                b = std::move(spare_.back());
+                spare_.pop_back();
+            }
+        }
+        if (!b) b = std::make_unique<Bytes>();
+        return {b.release(), [this](Bytes* x) {
+                    if (x->capacity() > 8 * PLAIN) return delete x;  // it has held a chromosome
+                    const std::lock_guard<std::mutex> l(m_);
+                    spare_.emplace_back(x);
+                }};
+    }
 
     u64 step() const { return kind_ == BGZF ? PACKED : PLAIN; }
     void pull(char* to, size_t n, u64 at) const {

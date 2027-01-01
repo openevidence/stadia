@@ -21,8 +21,8 @@ inline void num(std::string& o, i64 v) {
     o.append(b, size_t(r.ptr - b));
 }
 inline int to_mapq(double odds) {
-    return odds >= 1e9 ? 0 : std::clamp(int(-10 * std::log10(std::max(1e-9, odds / (1 + odds))) + 1e-9), 0, 60);
-}  // as SAM defines it: one of two equal places is right half of the time, which is 3. The chance of being misplaced for any reason is in the tag zp
+    return std::clamp(int(std::lround(-10 * std::log10(std::clamp(odds / (1 + odds), 1e-9, 1.0)))), 0, 60);
+}  // as SAM defines it: 3 where two places fit equally well, 0 where many do. The chance of being misplaced for any reason is in the tag zp
 inline void put_cigar(std::string& o, const Ops& c) {
     for (const auto& e : c) {
         num(o, e.n);
@@ -32,7 +32,13 @@ inline void put_cigar(std::string& o, const Ops& c) {
 
 // From the frame of the read to the forward strand of the reference and the orientation of the read as sequenced.
 inline Placed place(const Aligner& al, const Genome& g, const Query& Q, const Segment& s) {
-    const Aln& A = s.a;
+    Aln written;
+    const bool move = al.against(s.a.txt) != bool(s.a.txt & 1);
+    if (move) {
+        al.settle(written = s.a, true);
+        written.nm = al.edits(written);  // a gap may have found a place with fewer mismatches
+    }
+    const Aln& A = move ? written : s.a;
     Placed p;
     p.ctg = A.txt >> 1;
     p.main = s.main;
@@ -387,7 +393,7 @@ public:
             o += '\t';
             num(o, v);
         }
-        o += p.main ? "\ttp:A:P\tNM:i:" : "\ttp:A:S\tNM:i:";
+        o += "\ttp:A:P\tNM:i:";  // the parts of a read share no base: none is an alternative to another
         num(o, p.nm);
         o += "\tAS:i:";
         num(o, p.as);

@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <sys/mman.h>
@@ -64,8 +65,8 @@ struct Temporary {
     ::_exit(2);  // other threads may still be at work: nothing is torn down under them
 }
 
-// Large tables that are read at random: 2 MB pages save most of the cost of finding a page. New elements are zero, and
-// memory is not touched before it is written, so long stretches of N cost nothing.
+// Large tables that are read at random: 2 MB pages save most of the cost of finding a page. New elements are zero,
+// and memory is not touched before it is written, so long stretches of N cost nothing.
 template <class T>
 class Table {
     static_assert(std::is_trivially_copyable_v<T>);
@@ -87,7 +88,8 @@ public:
         clear();
         if (!n) return;
         const size_t want = (n * sizeof(T) + PAGE - 1) & ~(PAGE - 1), all = want + PAGE;
-        char* const m = static_cast<char*>(::mmap(nullptr, all, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        char* const m =
+            static_cast<char*>(::mmap(nullptr, all, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         if (m == static_cast<char*>(MAP_FAILED)) die("not enough memory: " + std::to_string(want >> 20) + " MB");
         char* const at = m + (PAGE - reinterpret_cast<uintptr_t>(m) % PAGE) % PAGE;
         if (at > m) ::munmap(m, size_t(at - m));
@@ -181,6 +183,9 @@ struct Clock {
         sum[id].fetch_add(__rdtsc() - t, std::memory_order_relaxed);
         calls[id].fetch_add(1, std::memory_order_relaxed);
     }
+    static void restart() {
+        for (int i = 0; i < MAX; ++i) sum[i] = calls[i] = 0;
+    }
     static void report() {
         for (int i = 0; i < n; ++i)
             std::fprintf(stderr, "  %-14s %10.2f Gcycles %12llu calls\n", names[i], double(sum[i]) / 1e9,
@@ -259,4 +264,32 @@ public:
         });
     }
 };
+// An array that is wiped at no cost: every entry remembers in which round it was written.
+template <class T>
+class Slate {
+    std::vector<std::pair<T, u32>> v_;
+    u32 round_ = 0;
+
+public:
+    void clear(size_t n) {
+        if (!++round_) {
+            v_.clear();
+            round_ = 1;
+        }
+        if (v_.size() < n) v_.resize(n);
+    }
+    T get(size_t i) const { return v_[i].second == round_ ? v_[i].first : T(-1); }
+    void set(size_t i, T x) { v_[i] = {x, round_}; }
+    std::vector<std::pair<T, u32>>& table() { return v_; }
+};
+
+// Tables that have grown for one hard read go back to the system. Every thread meets such reads now and then, and would
+// otherwise keep the largest of each table to the end. Those of ordinary size stay for the next read.
+template <class... V>
+void give_back(V&... v) {
+    const auto one = [](auto& x) {
+        if (x.capacity() * sizeof(x[0]) > size_t(1) << 20) std::remove_reference_t<decltype(x)>().swap(x);
+    };
+    (one(v), ...);
+}
 }  // namespace stadia

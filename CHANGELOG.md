@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0] (2027-01-01)
+Indexes made by earlier versions have to be built again.
+
+- **Speed:** Illumina pairs take less than half of the time, long reads about two thirds. BAM files are compressed by an encoder of our own; those of long reads get up to 4% smaller, Illumina files about 10% larger. With many cores, no thread waits for another, and every thread writes its own part of the file. When there are enough cores, the program keeps to one thread per core.
+- **Memory:** no thread keeps the tables that a hard read needed, and what waits for a slow disk stays within the memory given. A HiFi genome of 99 billion bases with 60 threads takes 17 GB instead of 52.
+- **Assemblies:** sequence across centromeres is now aligned, copy by copy, and long satellites no longer take minutes. A whole human genome assembly takes 69 s with 16 threads.
+- **MAPQ in repeats:** two copies that differ in a few bases can be told apart with fewer differences than before. More reads in duplications get MAPQ 60, and more of those are wrong: 4 to 5 of 1,000 long reads over the whole genome instead of 2. Variant callers make fewer errors with it.
+- **Sequence that the reference lacks:** the chance that a read comes from it was far too low for short reads. Reads with many differences now lose MAPQ. Some real, very different haplotypes lose it too, most of all at HLA-DQA1 and HLA-DQB1.
+- **Noise is learned:** how far reads are from the reference, and how much more often they are wrong than their qualities say, is learned from the first 64 MB or so of the input. In larger files of long reads, the order of the reads therefore has a small effect.
+- **Single short reads:** a place that no list of seeds has shown is now looked for, and MAPQ takes into account the chance that it was missed. Of 1.5 million simulated reads, 29 lie in the wrong place with MAPQ 20 or more, instead of 429.
+- **Short reads over a junction:** the two parts of a read that spans a deletion or lies in two places no longer count as rivals of each other. Such reads, single or in pairs, keep the MAPQ of their place.
+- **Noisy long reads:** a burst of sequencing errors is no longer taken for foreign sequence, which cost one Nanopore read in 20 a false insertion and deletion.
+- **Mirrored reference:** a reference and its reverse complement now give the same places and MAPQ. About 1 in 1,000 Nanopore reads still has another `NM` and `AS`, since a gap is written at the left end of its repeat, and 1 in 200,000 paired reads another end. Before, about 1 in 400 single and 1 in 160 paired reads differed, mostly by a unit of MAPQ. The table of tandem repeats no longer joins the end of one contig with the start of the next.
+- **Tags:** read pairs have the score of the second-best place in `XS`; it was always 0. Every part of a split read has `tp:A:P` in PAF. Before, all but one had `tp:A:S`, as if they were alternatives.
+
 ## [0.2.1] (2026-12-30)
 - **Crash fixed:** 0.2.0 could stop with a segmentation fault when the last sequence of the reference ends in N, as chrY does, or chromosome 20 alone. Whether it did depended on the number of threads. Runs that finished have right results, and they are the same with this version.
 - **Memory for input has a limit:** reads are taken from a file or pipe only as fast as they are aligned. Before, a compressed file could end up in memory as a whole.

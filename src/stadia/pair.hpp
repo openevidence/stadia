@@ -9,7 +9,7 @@ struct Library {  // signed fragment length: 5' end of the reverse mate - 5' end
     std::vector<i64> d;
     double apart = 0.5;
     i64 lo = 1, hi = 0;
-    double log2_2G = 0;
+    double log2_2G = 0, peak = 0;  // peak: the most that lying as mates do is worth
     void learn(
         std::vector<i64> len, size_t pairs,
         double places) {  // len: mates on opposite strands of one contig, out of `pairs` pairs placed beyond doubt
@@ -27,13 +27,23 @@ struct Library {  // signed fragment length: 5' end of the reverse mate - 5' end
         hi = std::min(hi, mid + 40 * iqr);  // a few distant pairs do not widen the window in which mates are searched
         near_.resize(size_t(2 * NEAR + 1));
         for (i64 x = -NEAR; x <= NEAR; ++x) near_[size_t(x + NEAR)] = gain(x);
+        for (int s = 0; s < 2; ++s) {
+            far_[s].resize(size_t(OCTAVES * STEPS + 1));
+            for (int i = 0; i <= OCTAVES * STEPS; ++i) {
+                const i64 x = (i64(STEPS) + i % STEPS) * ((NEAR / STEPS) << (i / STEPS));
+                far_[s][size_t(i)] = gain(s ? -x : x);
+            }
+        }
+        peak = *std::max_element(near_.begin(), near_.end());
     }
-    // log2 of the density of a fragment length: nearest-neighbour estimate, sharp where the library is dense and
-    // falling as 1/distance outside
+    // log2 of the density of a fragment length. Where the library is dense, it follows from how far the next lengths are. Away
+    // from there it is counted half as far around as the library is away: the few distant pairs of a library, chimeras and
+    // the like, must not be joined with its body, or mates a deletion or a duplication apart would look ordinary.
     double density(i64 x) const {
         const double prior = -std::log2(2.0 * (std::abs(double(x)) + 300.0) * 16.0);
         if (d.empty()) return prior;
         const size_t N = d.size(), k = std::max<size_t>(1, std::min(N, size_t(std::lround(std::sqrt(double(N))))));
+        const i64 most = std::abs(x - d[N / 2]) / 2 + (d[std::min(N - 1, 3 * N / 4)] - d[N / 4]) + 1;
         size_t b = size_t(std::lower_bound(d.begin(), d.end(), x) - d.begin()),
                a = b;  // the k lengths nearest to x: d[a,b)
         if (b == N) a = N - k;  // beyond all of them
@@ -44,18 +54,30 @@ struct Library {  // signed fragment length: 5' end of the reverse mate - 5' end
             else if (double(x) - double(d[a - 1]) <= double(d[b]) - double(x)) --a;
             else ++b;
         }
-        const double r = std::max({double(x) - double(d[a]), double(d[b - 1]) - double(x), 0.0}) + 0.5;
-        const double f = double(k) / (double(N) * 2.0 * r);
-        return std::log2((double(N) * f + std::exp2(prior)) / double(N + 1));
+        double r = std::max({double(x) - double(d[a]), double(d[b - 1]) - double(x), 0.0}) + 0.5, n = double(k);
+        if (r > double(most)) {
+            r = double(most);
+            n = double(std::upper_bound(d.begin(), d.end(), x + most) - std::lower_bound(d.begin(), d.end(), x - most));
+        }
+        return std::log2((n / (2.0 * r) + std::exp2(prior)) / double(N + 1));
     }
     // bits gained by two places that lie as mates do, against two unrelated ones
-    double together(i64 x) const { return !near_.empty() && std::abs(x) <= NEAR ? near_[size_t(x + NEAR)] : gain(x); }
+    double together(i64 x) const {
+        const i64 a = std::abs(x);
+        if (near_.empty() || a >= NEAR << OCTAVES) return gain(x);
+        if (a <= NEAR) return near_[size_t(x + NEAR)];
+        const int o = std::bit_width(u64(a)) - std::bit_width(u64(NEAR));  // further away steps are a 64th of the distance
+        const i64 step = (NEAR / STEPS) << o, i = a / step;
+        const double* const t = far_[x < 0].data() + o * STEPS + (i - STEPS);
+        return t[0] + (t[1] - t[0]) * double(a - i * step) / double(step);
+    }
     double unrelated() const { return std::log2(apart); }
     bool proper(i64 x) const { return x >= lo && x <= hi; }
 
 private:
-    static constexpr i64 NEAR = 1 << 15;
-    std::vector<double> near_;  // of the lengths that come up all the time
+    static constexpr i64 NEAR = 1 << 12, STEPS = 64;
+    static constexpr int OCTAVES = 17;
+    std::vector<double> near_, far_[2];  // of the lengths that come up all the time, and of longer ones in growing steps
     double gain(i64 x) const { return std::log2(std::exp2(log2_2G + density(x)) * (1 - apart) + apart); }
 };
 
@@ -91,12 +113,16 @@ inline bool facing(const End5& a, const End5& b, i64& x) {
 class Pairer {
     Aligner a_, b_;
     const double place_;
-    static u64 fix(double bits) {
-        return bits < -62 ? 0 : u64(std::ldexp(std::exp2(bits), 62) / 16384.0);
-    }  // sums of integers do not depend on their order
+    static constexpr double UNIT = double(1ULL << 48);
+    static u64 fix(double bits) { return bits < -48 ? 0 : u64(std::exp2(bits) * UNIT); }  // sums of integers do not depend on their order
 public:
     Pairer(const Genome& g, const Index& ix, const Tandem& td, const Context& cx)
         : a_(g, ix, td, cx), b_(g, ix, td, cx), place_(a_.place_bits()) {}
+    void slim() {
+        a_.slim();
+        b_.slim();
+        give_back(facing_, by_end_, more_[0], more_[1], ties_, weight_[0], weight_[1]);
+    }
     Aligner& mate(int i) { return i ? b_ : a_; }
     bool swapped = false;  // mate(0) holds read 2
 
@@ -115,10 +141,25 @@ public:
         b_.read(r2.seq, r2.qual);
         const Query &a = a_.query(), &b = b_.query();
         swapped = a.hash != b.hash ? b.hash < a.hash : b.qual < a.qual;
-        if (swapped) {
-            a_.read(r2.seq, r2.qual);
-            b_.read(r1.seq, r1.qual);
-        }
+        if (swapped) a_.swap(b_);
+        return search(L);
+    }
+    // A read of its own. A short one is a mate whose partner is missing.
+    std::vector<Segment> single(const Rec& r) {
+        swapped = false;
+        if (r.seq.size() > size_t(Glance::MOST)) return a_.single(r.seq, r.qual);
+        static const Library ALONE = [] {
+            Library l;
+            l.apart = 1;
+            return l;
+        }();
+        a_.read(r.seq, r.qual);
+        b_.read({}, {});
+        return std::move(search(ALONE).m[0].seg);
+    }
+
+private:
+    PairResult search(const Library& L) {
         PairResult R;
         bool open = false;
         if (!pass(R, L, Aligner::CAP, open) && open && (a_.deeper(Aligner::DEEP) || b_.deeper(Aligner::DEEP))) {
@@ -127,42 +168,67 @@ public:
         }
         return R;
     }
-
-private:
-    // An end that one place does not align hides at least one difference, and more the longer it is.
-    static double hidden(i32 x) { return x > 0 ? 1 + 0.1 * x : 0; }
-    // How many differences more x has than y. Both are compared on the bases that both align: noise in the read
-    // counts for both. Bases that only one of them aligns speak for it.
-    static double more(const Aln& x, const Aln& y) {
-        const i32 a = std::max(x.q0, y.q0), b = std::min(x.q1, y.q1);
-        if (a >= b) return hidden(y.q1 - y.q0) - hidden(x.q1 - x.q0);
-        double c = hidden(a - y.q0) + hidden(y.q1 - b) - hidden(a - x.q0) - hidden(x.q1 - b);
-        for (const Ev& e : x.ev) c += e.q >= a && e.q < b;
-        for (const Ev& e : y.ev) c -= e.q >= a && e.q < b;
-        return c;
+    // Differences of a read from place a. An end that the place does not align hides at least one, and more the longer it is.
+    // If the read is split, or joined across a large gap, what its segments align hides nothing: one difference is the junction.
+    static double unlike(const Aligner& al, const Aln& a, const std::vector<Segment>& seg) {
+        const auto open = [&](i32 from, i32 to) {  // the bases of an end that no segment holds
+            i32 n = 0;
+            for (const Segment& s : seg) {  // in the order of the read
+                n += std::max(0, std::min(s.a.q0, to) - from);
+                from = std::max(from, std::min(s.a.q1, to));
+            }
+            return n + std::max(0, to - from);
+        };
+        const i32 n = al.query().n;
+        return al.real(a) + (a.q0 > 0 ? 1 + 0.1 * open(0, a.q0) : 0) + (a.q1 < n ? 1 + 0.1 * open(a.q1, n) : 0);
+    }
+    // Pairs of places on opposite strands of one contig, and what lying like that is worth. All other pairs are worth
+    // the same (`off`), so their sums and their best ones follow from those of the single places.
+    struct Facing {
+        i32 i, j;
+        double l;
+    };
+    std::vector<Facing> facing_;
+    std::vector<i32> by_end_;
+    void face(const std::vector<End5> (&E)[2], const Library& L) {
+        facing_.clear();
+        auto& v = by_end_;
+        v.resize(E[1].size());
+        std::iota(v.begin(), v.end(), 0);
+        const auto key = [&](const End5& e) { return u64(e.ctg) << 1 | u64(e.rev); };
+        std::sort(v.begin(), v.end(), [&](i32 a, i32 b) {
+            const u64 x = key(E[1][size_t(a)]), y = key(E[1][size_t(b)]);
+            return x != y ? x < y : a < b;
+        });
+        for (size_t i = 0; i < E[0].size(); ++i) {
+            const u64 k = key(E[0][i]) ^ 1;
+            for (auto z = std::lower_bound(v.begin(), v.end(), k, [&](i32 a, u64 x) { return key(E[1][size_t(a)]) < x; });
+                 z != v.end() && key(E[1][size_t(*z)]) == k; ++z) {
+                i64 d = 0;
+                facing(E[0][i], E[1][size_t(*z)], d);
+                facing_.push_back({i32(i), *z, L.together(d)});
+            }
+        }
     }
     // The strongest rival of the chosen pair of places in which mate m lies elsewhere: how many differences more it
     // has, on how many thousand bases, and how much less likely it is as a pair. A place that aligns another part of
     // the read is no rival: a read may lie at both.
-    Rival rival(const std::vector<Aln> (&C)[2], const std::vector<End5> (&E)[2], const i32 (&sel)[2], int m,
-                const Library& L, double off) {
+    Rival rival(const std::vector<Aln> (&C)[2], const i32 (&sel)[2], int m, double off, const double (&worth)[2], double own0) {
         const int o = 1 - m;
         Aligner* al[2] = {&a_, &b_};
         const i32 n[2] = {a_.query().n, b_.query().n};
         const Aln& a = C[m][size_t(sel[m])];
         Rival best;
         const bool both = sel[o] >= 0;
-        i64 d = 0;
         const Aln* const y = both ? &C[o][size_t(sel[o])] : nullptr;
-        const double l0 = both && facing(E[m][size_t(sel[m])], E[o][size_t(sel[o])], d) ? L.together(d) : off,
-                     bits = 1.4427 / (1000 * a_.scale().unit * Trust::PASS);
-        best.own = al[m]->real(a) + hidden(a.q0) + hidden(n[m] - a.q1) +
-                   (both ? al[o]->real(*y) + hidden(y->q0) + hidden(n[o] - y->q1) : 0);
+        const double bits = 1.4427 / (1000 * a_.scale().unit * Trust::PASS);
+        double l0 = off;
+        best.own = own0;
         best.kb0 = 1e-3 * (n[m] + (both ? n[o] : 0));
-        auto same = [&](const Aln& u, const Aln& v, i32 len) {
-            return u.txt == v.txt && std::abs((u.o0 - u.q0) - (v.o0 - v.q0)) < len;
+        const auto over = [](const Aln& x, const Aln& z) {  // does x cover the same part of the read as z?
+            return 2 * (std::min(x.q1, z.q1) - std::max(x.q0, z.q0)) >= z.q1 - z.q0;
         };
-        auto put = [&](double c, double kb, double less) {
+        const auto put = [&](double c, double kb, double less) {
             const double t = c / kb * bits + less;
             if (t < best.t) {
                 best.t = t;
@@ -171,48 +237,71 @@ private:
                 best.less = less;
             }
         };
-        std::vector<double> mate;
-        if (both)
-            for (const Aln& z : C[o]) mate.push_back(more(z, *y));
+        constexpr double NONE = 1e300;
+        auto& c = more_[0];  // of the places of this mate that differ from the chosen one, and of all places of the other
+        auto& mate = more_[1];
+        c.assign(C[m].size(), NONE);
         for (size_t i = 0; i < C[m].size(); ++i) {
             const Aln& x = C[m][i];
-            if (i32(i) == sel[m] || same(x, a, n[m]) ||
-                2 * (std::min(x.q1, a.q1) - std::max(x.q0, a.q0)) < a.q1 - a.q0)
-                continue;
-            const double c = more(x, a);
-            if (!both) {
-                put(c, 1e-3 * n[m], 0);
-                continue;
+            const bool same = x.txt == a.txt && std::abs((x.o0 - x.q0) - (a.o0 - a.q0)) < n[m];
+            if (i32(i) != sel[m] && !same && over(x, a)) c[i] = (worth[m] - x.S) / al[m]->difference();
+        }
+        const double here = 1e-3 * n[m], pair = 1e-3 * (n[m] + n[o]);
+        if (!both) {
+            for (const double x : c)
+                if (x < NONE) put(x, here, 0);
+            return best;
+        }
+        double least = NONE;
+        mate.assign(C[o].size(), NONE);
+        for (size_t j = 0; j < C[o].size(); ++j)
+            if (i32(j) != sel[o] && over(C[o][j], *y)) least = std::min(least, mate[j] = (worth[o] - C[o][j].S) / al[o]->difference());
+        const auto own = [&](const Facing& f) { return m ? f.j : f.i; };
+        const auto its = [&](const Facing& f) { return m ? f.i : f.j; };
+        for (const Facing& f : facing_)
+            if (own(f) == sel[m] && its(f) == sel[o]) l0 = f.l;
+        for (const double x : c)
+            if (x < NONE) {
+                put(x, here, l0 - off);
+                if (least < NONE) put(x + least, pair, l0 - off);
             }
-            for (size_t j = 0; j < C[o].size(); ++j) {
-                const double l = facing(E[m][i], E[o][j], d) ? L.together(d) : off;
-                const bool stay = i32(j) == sel[o];
-                if (!stay && 2 * (std::min(C[o][j].q1, y->q1) - std::max(C[o][j].q0, y->q0)) < y->q1 - y->q0)
-                    continue;
-                put(c + (stay ? 0 : mate[j]), 1e-3 * (n[m] + (stay ? 0 : n[o])), l0 - l);
-            }
+        for (const Facing& f : facing_) {
+            const double x = c[size_t(own(f))];
+            if (x == NONE) continue;
+            if (its(f) == sel[o]) put(x, here, l0 - f.l);
+            else if (const double z = mate[size_t(its(f))]; z < NONE) put(x + z, pair, l0 - f.l);
         }
         return best;
     }
+    std::vector<double> more_[2];
+
     // One search with `cap` places per seed. Returns true if no place outside the lists can matter.
     bool pass(PairResult& R, const Library& L, int cap, bool& open) {
         Aligner* al[2] = {&a_, &b_};
+        const bool last = cap == Aligner::DEEP;
         std::vector<Aln> C[2] = {a_.places(cap), b_.places(cap)};
         std::vector<End5> E[2];
-        auto ends = [&](int m) {
+        const auto ends = [&](int m) {
             E[m].clear();
             for (auto& a : C[m]) E[m].push_back(end5(*al[m], a));
         };
         ends(0);
         ends(1);
         if (C[0].empty() && C[1].empty()) return true;
-        // look for the mate beside every good place that has none
-        const double beside = L.together((L.lo + L.hi) / 2), off = L.unrelated(), reach = beside - off;
+        const double beside = L.together((L.lo + L.hi) / 2), off = L.unrelated();
         std::vector<double> dark;
+        face(E, L);
+        Sums z;
+        // more places per seed, if those that the lists leave out can matter: this mostly shows before any window is searched
+        weigh(z, C, dark, beside, off, cap);
+        if (!last && (a_.deeper(Aligner::DEEP) || b_.deeper(Aligner::DEEP)))
+            if (open = z.out > OPEN * z.all; open) return false;
+        // look for the mate beside every good place that has none
+        bool more = false;
         for (int m = 0; m < 2; ++m) {
             const int o = 1 - m;
-            const double top = C[m].empty() ? 0 : C[m][0].S, best = std::max(place_, C[o].empty() ? 0 : C[o][0].S);
-            constexpr int WINDOWS = 8;  // those that are not looked into count as doubt below
+            const double top = C[m].empty() ? 0 : C[m][0].S;
+            constexpr int WINDOWS = 8;  // that show something; those that are not looked into count as doubt below
             std::vector<Aln> found;
             std::vector<double> beyond;
             int tries = 0;
@@ -221,14 +310,16 @@ private:
                 if (C[m][i].S < top - 20 || C[m][i].S < place_ || L.hi < L.lo) break;
                 const End5 c = E[m][i];
                 bool has = false;
-                i64 d;
+                i64 d = 0;
                 for (auto& e : E[o]) has |= facing(c, e, d) && L.proper(d);
-                if (has || 2.0 * n + reach < best) continue;
+                // Which place of the mate would matter: one that makes a pair about as good as the best one so far. The next
+                // place counts for MAPQ up to some 5 differences more, or 60 bits.
+                const double floor = z.top - 60 - (C[m][i].S - place_) - L.peak + place_;
+                if (has || 2.0 * n < floor) continue;
                 if (tries == WINDOWS) {
                     beyond.push_back(C[m][i].S);
                     continue;
                 }
-                ++tries;
                 const i64 len = al[o]->text_len(c.ctg * 2);
                 i64 s, e;
                 bool rev;
@@ -244,10 +335,9 @@ private:
                 const u32 txt = c.ctg * 2 + u32(rev != al[o]->query().flip);
                 s -= 16;
                 e += 16;
-                // what is far less likely than the best places of both mates by themselves cannot matter
-                const double floor = best + (top - C[m][i].S) - reach - 40;
-                for (auto& A : txt & 1 ? al[o]->nearby(txt, len - e, len - s, floor) : al[o]->nearby(txt, s, e, floor))
-                    found.push_back(std::move(A));
+                auto here = txt & 1 ? al[o]->nearby(txt, len - e, len - s, floor) : al[o]->nearby(txt, s, e, floor);
+                tries += !here.empty();
+                for (auto& A : here) found.push_back(std::move(A));
             }
             if (found.empty()) continue;
             double good = 0;  // the windows that were not looked into may hold the mate as well as those that were
@@ -256,98 +346,62 @@ private:
             for (auto& A : found) C[o].push_back(std::move(A));
             al[o]->order(C[o]);
             ends(o);
+            more = true;
         }
-        // all pairs of places, and each mate alone; bits against "neither belongs to this reference"
-        struct State {
-            double t;
-            i32 i, j;
-        };
-        std::vector<State> st;
-        st.push_back({0, -1, -1});
-        const double alone[2] = {C[0].empty() ? 0 : std::max(0.0, C[0][0].S - place_),
-                                 C[1].empty() ? 0 : std::max(0.0, C[1][0].S - place_)};
-        const i32 lone[2] = {alone[0] > 0 ? 0 : -1, alone[1] > 0 ? 0 : -1};
+        if (more) {
+            face(E, L);
+            weigh(z, C, dark, beside, off, cap);
+        }
+        open = z.out > OPEN * z.all;
+        if (open && !last && (a_.deeper(Aligner::DEEP) || b_.deeper(Aligner::DEEP))) return false;
+        const auto& sel = z.sel;
+        double worth[2] = {0, 0};  // of the chosen places, measured like the others
         for (int m = 0; m < 2; ++m)
-            for (size_t i = 0; i < C[m].size(); ++i)
-                st.push_back({C[m][i].S - place_ + off, m ? -1 : i32(i), m ? i32(i) : -1});
-        for (size_t i = 0; i < C[0].size(); ++i)
-            for (size_t j = 0; j < C[1].size(); ++j) {
-                i64 d;
-                const double l = facing(E[0][i], E[1][j], d) ? L.together(d) : off;
-                st.push_back({C[0][i].S + C[1][j].S - 2 * place_ + l, i32(i), i32(j)});
+            if (sel[m] >= 0) {
+                worth[m] = C[m][size_t(sel[m])].S;
+                al[m]->flesh_out(C[m], sel[m]);
             }
-        double top = -1e300;
-        for (auto& s : st) top = std::max(top, s.t);
-        std::vector<State> tie;
-        for (auto& s : st)
-            if (s.t > top - 1e-6) tie.push_back(s);
-        auto key = [&](const State& s, const State& t) {
-            if (s.i != t.i && s.i >= 0 && t.i >= 0) return a_.earlier(C[0][size_t(s.i)], C[0][size_t(t.i)]);
-            if (s.j != t.j && s.j >= 0 && t.j >= 0) return b_.earlier(C[1][size_t(s.j)], C[1][size_t(t.j)]);
-            return s.i != t.i ? s.i > t.i : s.j > t.j;
-        };
-        std::sort(tie.begin(), tie.end(), key);
-        const State pick = tie[(a_.query().hash ^ b_.query().hash) % tie.size()];
-        const i32 sel[2] = {pick.i, pick.j};
-        // what the lists leave out: both mates unlisted side by side, or one of them unlisted far from every listed
-        // place of the other
-        const Aligner::Unlisted U[2] = {a_.unlisted(C[0]), b_.unlisted(C[1])};
-        double like = cap;
-        bool first = true;  // pairs left out are no better than the listed ones other than the best
-        for (auto& s : st)
-            if (s.i >= 0 && s.j >= 0) {
-                if (first && s.t == top) first = false;
-                else like += std::exp2(s.t - top + 60);
-            }
-        const double both = U[0].count > 0 && U[1].count > 0 ? std::min(U[0].most + U[1].most - 2 * place_ + beside,
-                                                                        top - 60 + std::log2(like / cap)) +
-                                                                   std::log2(std::min(U[0].count, U[1].count))
-                                                             : -1e9;
-        const double one[2] = {U[0].log2() - place_ + off + alone[1], U[1].log2() - place_ + off + alone[0]};
-        // A mate that is chosen but fits only in part is weighed against having no place at all.
-        const double part[2] = {sel[0] < 0 ? 0 : a_.broken(C[0][size_t(sel[0])].q0, C[0][size_t(sel[0])].q1),
-                                sel[1] < 0 ? 0 : b_.broken(C[1][size_t(sel[1])].q0, C[1][size_t(sel[1])].q1)};
-        for (auto& s : st) s.t += (s.i < 0 ? part[0] : 0) + (s.j < 0 ? part[1] : 0);
-        double most = std::max({both, one[0], one[1]});
-        for (auto& s : st) most = std::max(most, s.t);
-        u64 all = fix(both - most), same[2] = {0, 0}, out = all;
-        for (int m = 0; m < 2; ++m) {
-            const u64 w = fix(one[m] - most);
-            all += w;
-            out += w;
-            if (lone[1 - m] == sel[1 - m]) same[1 - m] += w;
-        }
-        for (auto& s : st) {
-            const u64 w = fix(s.t - most);
-            all += w;
-            if (s.i == sel[0]) same[0] += w;
-            if (s.j == sel[1]) same[1] += w;
-        }
-        for (const double t : dark) all += fix(std::min(t, top) - most);
-        open = double(out) > 1e-6 * double(all);
-        if (open && cap != Aligner::DEEP && (a_.deeper(Aligner::DEEP) || b_.deeper(Aligner::DEEP))) return false;
-        i64 d;
+        i64 d = 0;
         R.proper = sel[0] >= 0 && sel[1] >= 0 && facing(E[0][size_t(sel[0])], E[1][size_t(sel[1])], d) && L.proper(d);
+        std::vector<Segment> segs[2];
+        double unlikes = 0;  // differences of the whole pair from where it lies
+        for (int m = 0; m < 2; ++m)
+            if (sel[m] >= 0) {
+                segs[m] = al[m]->resolve(C[m], sel[m]);
+                unlikes += unlike(*al[m], C[m][size_t(sel[m])], segs[m]);
+            }
         for (int m = 0; m < 2; ++m) {
             if (sel[m] < 0) continue;
-            const Rival v = rival(C, E, sel, m, L, off);
-            auto seg = al[m]->resolve(C[m], sel[m]);
+            const Rival v = rival(C, sel, m, off, worth, unlikes);
+            auto seg = std::move(segs[m]);
+            const double gone = Doubt::missing(al[m]->scale(), v.own, v.kb0, 0), same = z.same[m] + besides(z, C, m, off, seg);
             for (auto& s : seg)
                 if (s.main) {
                     // Within this reference the pair of places is certain up to `here`; how much a person's genome
                     // leaves of that is the same law as for long reads (see Doubt and Trust).
-                    const double here = double(all - same[m]) / double(all),
-                                 odds = double(all - same[m]) / std::max(1.0, double(same[m]));
+                    const double rest = std::max(0.0, z.all - same), here = rest / z.all, odds = rest / std::max(1.0, same);
                     s.trust.pair = v;
                     s.trust.elsewhere = here;
                     const Scale& sc = al[m]->scale();
                     s.trust.gap = v.t < 1e9 ? std::max(0.0, v.more) / (1000 * v.kb * sc.unit) +
                                                   std::max(0.0, v.less) * 0.6931 * Trust::PASS
                                             : 1e3;
+                    s.trust.span = 1000 * v.kb0 * sc.unit;
+                    s.trust.far = std::max(0.0, v.own / s.trust.span - sc.base / sc.unit);
                     s.trust.kin = std::max(
                         odds,
                         v.t < 1e9 ? Doubt::ratio(sc, v.own, v.more, v.kb0) * std::exp2(-std::max(0.0, v.less)) : 0.0);
-                    s.trust.gone = Doubt::missing(sc, v.own, v.kb0, 0);
+                    s.trust.gone = gone;
+                    if (!al[1 - m]->query().n) {  // the mate would have told
+                        const double h = al[m]->hidden(s.a, C[m]);
+                        s.trust.hidden = h / (1 + h);
+                    }
+                    s.err = s.trust.odds() / (1 + s.trust.odds());
+                    s.odds = s.trust.mapq_odds();
+                } else {  // another part of the read: the whole read tells whether it belongs here at all
+                    s.trust.elsewhere = s.err;
+                    s.trust.kin = s.err < 1 ? s.err / (1 - s.err) : 1e9;
+                    s.trust.gone = gone;
                     s.err = s.trust.odds() / (1 + s.trust.odds());
                     s.odds = s.trust.mapq_odds();
                 }
@@ -355,6 +409,150 @@ private:
         }
         return !open;
     }
+
+    // The posterior over all pairs of places, each mate alone, and "neither belongs to this reference".
+    static constexpr double OPEN = 1e-6;
+    struct Sums {
+        i32 sel[2] = {-1, -1};          // the chosen pair of places
+        double top = 0, all = 0, same[2] = {0, 0}, out = 0;  // top: bits of the best state; weights: of everything, of what agrees with the choice for each mate, of places outside the lists
+        double most = 0, scale = 1, cross = 0, sum[2] = {0, 0}, part[2] = {0, 0}, left[2] = {0, 0};  // see share
+    };
+    // The weight of all states in which mate m lies at its place i.
+    double share(const Sums& z, const std::vector<Aln> (&C)[2], int m, i32 i, double off) const {
+        const auto bits = [&](int k, i32 j) { return C[k][size_t(j)].S - place_; };
+        u64 with = 0;
+        for (const Facing& f : facing_)
+            if ((m ? f.j : f.i) == i) {
+                const double t = bits(0, f.i) + bits(1, f.j) - z.top;
+                with += fix(t + f.l) - std::min(fix(t + f.l), fix(t + off));
+            }
+        return (double(with) + double(weight_[m][size_t(i)]) * z.sum[1 - m] * z.cross) * z.scale + (!i && bits(m, 0) > 0 ? z.left[1 - m] : 0) +
+               double(fix(bits(m, i) + off + z.part[1 - m] - z.most));
+    }
+    // A read that is split lies at several places at once. The states in which mate m lies at one of the others do not speak
+    // against the chosen place, if what they align is what the other segments of the read hold.
+    double besides(const Sums& z, const std::vector<Aln> (&C)[2], int m, double off, const std::vector<Segment>& seg) const {
+        const Aln& a = C[m][size_t(z.sel[m])];
+        if (seg.size() == 1 && !seg[0].joined) return 0;
+        double w = 0;
+        for (size_t i = 0; i < C[m].size(); ++i) {
+            const Aln& x = C[m][i];
+            if (i32(i) == z.sel[m] || 2 * (std::min(x.q1, a.q1) - std::max(x.q0, a.q0)) >= std::min(x.q1 - x.q0, a.q1 - a.q0)) continue;
+            i32 held = 0;
+            for (const Segment& s : seg) held += std::max(0, std::min({s.a.q1, x.q1, a.q0}) - std::max(s.a.q0, x.q0)) + std::max(0, std::min(s.a.q1, x.q1) - std::max({s.a.q0, x.q0, a.q1}));
+            if (2 * held >= x.q1 - x.q0) w += share(z, C, m, i32(i), off);
+        }
+        return w;
+    }
+    void weigh(Sums& z, const std::vector<Aln> (&C)[2], const std::vector<double>& dark, double beside, double off, int cap) {
+        const size_t N[2] = {C[0].size(), C[1].size()};
+        const double best[2] = {N[0] ? C[0][0].S - place_ : -1e9, N[1] ? C[1][0].S - place_ : -1e9};  // the lists are in the order of S
+        const auto bits = [&](int m, i32 i) { return C[m][size_t(i)].S - place_; };
+        // the best state; of equally good ones one is drawn by lot
+        double top = std::max({0.0, best[0] + off, best[1] + off, best[0] + best[1] + off});
+        for (const Facing& f : facing_) top = std::max(top, bits(0, f.i) + bits(1, f.j) + f.l);
+        const double tie = top - 1e-6;
+        z.top = top;
+        auto& ties = ties_;
+        ties.clear();
+        if (0 > tie) ties.push_back({0, -1, -1});
+        for (int m = 0; m < 2; ++m)
+            for (size_t i = 0; i < N[m] && bits(m, i32(i)) + off > tie; ++i)
+                ties.push_back({bits(m, i32(i)) + off, m ? -1 : i32(i), m ? i32(i) : -1});
+        for (const Facing& f : facing_)
+            if (const double t = bits(0, f.i) + bits(1, f.j) + f.l; t > tie) ties.push_back({t, f.i, f.j});
+        if (best[0] + best[1] + off > tie)
+            for (size_t i = 0; i < N[0] && bits(0, i32(i)) + best[1] + off > tie; ++i)
+                for (size_t j = 0; j < N[1] && bits(0, i32(i)) + bits(1, i32(j)) + off > tie; ++j)
+                    if (std::none_of(facing_.begin(), facing_.end(), [&](const Facing& f) { return f.i == i32(i) && f.j == i32(j); }))
+                        ties.push_back({bits(0, i32(i)) + bits(1, i32(j)) + off, i32(i), i32(j)});
+        std::sort(ties.begin(), ties.end(), [&](const Tie& s, const Tie& t) {
+            if (s.i != t.i && s.i >= 0 && t.i >= 0) return a_.earlier(C[0][size_t(s.i)], C[0][size_t(t.i)]);
+            if (s.j != t.j && s.j >= 0 && t.j >= 0) return b_.earlier(C[1][size_t(s.j)], C[1][size_t(t.j)]);
+            return s.i != t.i ? s.i > t.i : s.j > t.j;
+        });
+        const Tie pick = ties[(a_.query().hash ^ b_.query().hash) % ties.size()];
+        const auto& sel = z.sel;
+        z.sel[0] = pick.i;
+        z.sel[1] = pick.j;
+        // sums over the pairs, in units of 2^-48 of the best state; integers, so that their order does not matter
+        u64 sum[2] = {0, 0}, one[2] = {0, 0}, near = 0, with[2] = {0, 0};
+        for (int m = 0; m < 2; ++m) {
+            auto& w = weight_[m];
+            w.resize(N[m]);
+            for (size_t i = 0; i < N[m]; ++i) sum[m] += w[i] = fix(C[m][i].S - C[m][0].S);
+            if (sel[m] >= 0) one[m] = w[size_t(sel[m])];
+        }
+        const double cross = N[0] && N[1] ? std::exp2(best[0] + best[1] + off - top) / UNIT : 0;  // of a pair far apart
+        for (const Facing& f : facing_) {
+            const double t = bits(0, f.i) + bits(1, f.j) - top;
+            const u64 w = fix(t + f.l) - std::min(fix(t + f.l), fix(t + off));  // what it is worth beyond one far apart
+            near += w;
+            if (f.i == sel[0]) with[0] += w;
+            if (f.j == sel[1]) with[1] += w;
+        }
+        const double pairs = double(near) + double(sum[0]) * double(sum[1]) * cross;
+        double same[2] = {sel[0] < 0 ? 0 : double(with[0]) + double(one[0]) * double(sum[1]) * cross,
+                          sel[1] < 0 ? 0 : double(with[1]) + double(sum[0]) * double(one[1]) * cross};
+        // What the lists leave out: both mates unlisted side by side, or one of them unlisted far from every listed place
+        // of the other. Pairs left out are no better than the listed ones in which both mates lie elsewhere.
+        const Aligner::Unlisted U[2] = {a_.unlisted(C[0]), b_.unlisted(C[1])};
+        double chosen = 0;  // the weight of the chosen pair
+        if (sel[0] >= 0 && sel[1] >= 0) {
+            chosen = double(one[0]) * double(one[1]) * cross;
+            for (const Facing& f : facing_)
+                if (f.i == sel[0] && f.j == sel[1]) {
+                    const double t = bits(0, f.i) + bits(1, f.j) - top;
+                    chosen += double(fix(t + f.l) - std::min(fix(t + f.l), fix(t + off)));
+                }
+        }
+        const double others = std::max(0.0, pairs - same[0] - same[1] + chosen) / UNIT;  // both mates elsewhere
+        const double alone[2] = {std::max(0.0, best[0]), std::max(0.0, best[1])};
+        const double full = U[0].most + U[1].most - 2 * place_ + beside,
+                     both = U[0].count > 0 && U[1].count > 0
+                                ? Mosaic::add(std::min(full, top + std::log2(std::exp2(-60) + others / cap)) + std::log2(std::min(U[0].count, U[1].count)),
+                                              std::min(full, top + Aligner::Unlisted::LACKING) + std::min(U[0].fit, U[1].fit))
+                                : -1e9;
+        const double left[2] = {U[0].log2() - place_ + off + alone[1], U[1].log2() - place_ + off + alone[0]};
+        // A mate that is chosen but fits only in part is weighed against having no place at all.
+        const double part[2] = {sel[0] < 0 ? 0 : a_.broken(C[0][size_t(sel[0])].q0, C[0][size_t(sel[0])].q1),
+                                sel[1] < 0 ? 0 : b_.broken(C[1][size_t(sel[1])].q0, C[1][size_t(sel[1])].q1)};
+        const double none = part[0] + part[1] + a_.scale().strange;
+        double most = std::max({top, both, left[0], left[1], none, best[0] + off + part[1], best[1] + off + part[0]});
+        const double scale = std::exp2(top - most);
+        z.out = double(fix(both - most)) + double(fix(left[0] - most)) + double(fix(left[1] - most));
+        z.all = pairs * scale + z.out + double(fix(none - most));
+        same[0] = same[0] * scale + (sel[0] < 0 ? double(fix(none - most)) : 0);
+        same[1] = same[1] * scale + (sel[1] < 0 ? double(fix(none - most)) : 0);
+        for (int m = 0; m < 2; ++m)  // one mate alone, the other one unlisted
+            if (sel[1 - m] == (alone[1 - m] > 0 ? 0 : -1)) same[1 - m] += double(fix(left[m] - most));
+        for (int m = 0; m < 2; ++m) {
+            u64 lone = 0;
+            for (size_t i = 0; i < N[m]; ++i) lone += fix(bits(m, i32(i)) + off + part[1 - m] - most);
+            z.all += double(lone);
+            if (sel[m] >= 0) same[m] += double(fix(bits(m, sel[m]) + off + part[1 - m] - most));
+            if (sel[1 - m] < 0) same[1 - m] += double(lone);
+        }
+        u64 shade = 0;
+        for (const double t : dark) shade += fix(std::min(t, top) - most);
+        z.all += double(shade);
+        z.same[0] = same[0];
+        z.same[1] = same[1];
+        z.most = most;
+        z.scale = scale;
+        z.cross = cross;
+        for (int m = 0; m < 2; ++m) {
+            z.sum[m] = double(sum[m]);
+            z.part[m] = part[m];
+            z.left[m] = double(fix(left[m] - most));
+        }
+    }
+    struct Tie {
+        double t;
+        i32 i, j;
+    };
+    std::vector<Tie> ties_;
+    std::vector<u64> weight_[2];
 
 public:
     Aligner& read(int i) { return mate(swapped ? 1 - i : i); }

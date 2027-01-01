@@ -3,6 +3,9 @@
 // them to a temporary file as a sorted run, and the runs are merged at the end. The order of the records and the
 // borders of the compressed blocks depend on the records alone, so the file is the same, byte for byte, whatever the
 // number of threads and whatever went through the temporary file.
+// A long record is compressed by the thread that has just made it and gets blocks of its own. Such records take a third of
+// the memory, and in the end they are only put in their place. Repeats between neighbouring reads are lost to them, which
+// makes the file about 1 % larger.
 #pragma once
 #include "record.hpp"
 namespace stadia {
@@ -14,6 +17,7 @@ struct Entry {  // a record and what its place in the file depends on
     u32 size;
     i32 end;
     u16 flag;
+    bool packed = false;  // p holds finished blocks
     bool operator<(const Entry& o) const {
         if (key != o.key) return key < o.key;
         if (tie != o.tie) return tie < o.tie;
@@ -39,6 +43,8 @@ class FileIndex {
         std::map<u32, std::vector<Chunk>> bins;
         std::vector<u64> first;  // offset of the first record of each 16 kb
         u64 beg = ~0ULL, end = 0, placed = 0, other = 0;
+        u32 last_bin = ~0u;
+        std::vector<Chunk>* last_v = nullptr;
     };
     std::vector<Ref> ref_;
     u64 nowhere_ = 0;
@@ -67,7 +73,12 @@ public:
         r.beg = std::min(r.beg, m.beg);
         r.end = std::max(r.end, m.fin);
         const i64 end = std::max(m.pos + 1, m.end);
-        auto& v = r.bins[Writer::bin(m.pos, end, depth_)];
+        const u32 bn = Writer::bin(m.pos, end, depth_);
+        if (bn != r.last_bin) {
+            r.last_bin = bn;
+            r.last_v = &r.bins[bn];
+        }
+        auto& v = *r.last_v;
         if (!v.empty() && v.back().end >> 16 >= m.beg >> 16) v.back().end = m.fin;
         else v.push_back({m.beg, m.fin});
         const size_t a = size_t(m.pos >> 14), z = size_t((end - 1) >> 14);
@@ -124,9 +135,10 @@ public:
 };
 
 // Cuts a stream of records into blocks. A block ends when it is full and wherever the records enter another window of
-// the reference, so that the windows can be written independently of each other.
+// the reference, so that the windows can be written independently of each other, and before and behind a packed record.
 struct Cutter {
     static constexpr int WINDOW = 20;
+    static constexpr size_t LONG = 8192;  // bytes from which on a record has blocks of its own
     static u64 window(const Entry& e) { return e.contig() < 0 ? 1ULL << 62 | e.tie >> 56 : e.at >> WINDOW; }
 };
 
@@ -141,6 +153,7 @@ class Sorter {
     std::mutex m_;
     std::atomic<size_t> used_{0};
     std::vector<bgzf::Codec> codec_;
+    std::vector<Bytes> packed_;
     // the temporary file
     struct Lump {
         u64 window, at;
@@ -150,8 +163,8 @@ class Sorter {
         u64 key, tie, at;
         u32 size;
         i32 end;
-        u16 flag, pad = 0;
-        u32 pad2 = 0;
+        u16 flag, packed;
+        u32 pad = 0;
     };
     std::vector<std::vector<Lump>> run_;
     int spill_ = -1;
@@ -182,18 +195,22 @@ class Sorter {
         if (!s.e.empty()) full_.push_back(std::move(s));
         s = Slab();
     }
-    // All collected records in their final order, sorted by all threads.
-    std::vector<Entry> collect() {
+    // All collected records in their final order, sorted by all threads. The table is not cleared first: one thread would do that.
+    void collect(Table<Entry>& all) {
         for (Slab& s : open_) close_slab(s);
         size_t n = 0;
         for (const Slab& s : full_) n += s.e.size();
+        all.create(n);
+        if (!n) return;
         const size_t parts = team_.size() > 1 ? std::max<size_t>(1, std::min<size_t>(n / 1024, size_t(team_.size()) * 8)) : 1;
-        std::vector<Entry> all(n);
         if (parts == 1) {
             size_t i = 0;
-            for (const Slab& s : full_) i = size_t(std::copy(s.e.begin(), s.e.end(), all.begin() + i64(i)) - all.begin());
-            std::sort(all.begin(), all.end());
-            return all;
+            for (const Slab& s : full_) {
+                if (!s.e.empty()) std::memcpy(all.data() + i, s.e.data(), s.e.size() * sizeof(Entry));
+                i += s.e.size();
+            }
+            std::sort(all.data(), all.data() + n);
+            return;
         }
         std::vector<Entry> pick;  // borders between the parts, from a sample
         const size_t step = std::max<size_t>(1, n / (parts * 32));
@@ -203,29 +220,47 @@ class Sorter {
                 if (k++ % step == 0) pick.push_back(e);
         std::sort(pick.begin(), pick.end());
         std::vector<Entry> border;
+        border.reserve(parts - 1);
         for (size_t i = 1; i < parts; ++i) border.push_back(pick[i * pick.size() / parts]);
-        std::vector<std::vector<u32>> where(full_.size());
-        std::vector<std::vector<size_t>> count(full_.size(), std::vector<size_t>(parts + 1, 0));
-        team_.each(full_.size(), [&](size_t s, int) {
-            where[s].reserve(full_[s].e.size());
-            for (const Entry& e : full_[s].e) {
-                const size_t b = size_t(std::upper_bound(border.begin(), border.end(), e) - border.begin());
-                where[s].push_back(u32(b));
-                ++count[s][b];
+
+        // Slabs are counted in groups, so that the table of counts stays small.
+        const size_t n_slabs = full_.size();
+        const size_t G = std::max<size_t>(1, std::min<size_t>(n_slabs, size_t(team_.size()) * 2));
+        std::vector<std::vector<u32>> where(n_slabs);
+        std::vector<size_t> count_bm(parts * G, 0);  // records of group g in part b: count_bm[b * G + g]
+        team_.each(G, [&](size_t g, int) {
+            const size_t s0 = n_slabs * g / G, s1 = n_slabs * (g + 1) / G;
+            std::vector<size_t> loc(parts, 0);
+            for (size_t s = s0; s < s1; ++s) {
+                auto& w = where[s];
+                w.resize(full_[s].e.size());
+                for (size_t i = 0; i < full_[s].e.size(); ++i) {
+                    const size_t b = size_t(std::upper_bound(border.begin(), border.end(), full_[s].e[i]) - border.begin());
+                    w[i] = u32(b);
+                    ++loc[b];
+                }
             }
+            for (size_t b = 0; b < parts; ++b) count_bm[b * G + g] = loc[b];
         });
         std::vector<size_t> start(parts + 1, 0);
         size_t at = 0;
         for (size_t b = 0; b < parts; ++b) {
             start[b] = at;
-            for (auto& c : count) at += std::exchange(c[b], at);
+            size_t* row = count_bm.data() + b * G;
+            for (size_t g = 0; g < G; ++g) at += std::exchange(row[g], at);
         }
         start[parts] = at;
-        team_.each(full_.size(), [&](size_t s, int) {
-            for (size_t i = 0; i < where[s].size(); ++i) all[count[s][where[s][i]]++] = full_[s].e[i];
+        team_.each(G, [&](size_t g, int) {
+            const size_t s0 = n_slabs * g / G, s1 = n_slabs * (g + 1) / G;
+            std::vector<size_t> dst(parts);
+            for (size_t b = 0; b < parts; ++b) dst[b] = count_bm[b * G + g];
+            for (size_t s = s0; s < s1; ++s) {
+                const auto& w = where[s];
+                const auto& es = full_[s].e;
+                for (size_t i = 0; i < w.size(); ++i) all[dst[w[i]]++] = es[i];
+            }
         });
-        team_.each(parts, [&](size_t b, int) { std::sort(all.begin() + i64(start[b]), all.begin() + i64(start[b + 1])); });
-        return all;
+        team_.each(parts, [&](size_t b, int) { std::sort(all.data() + start[b], all.data() + start[b + 1]); });
     }
     void release() {
         team_.each(full_.size(), [&](size_t i, int) {
@@ -257,6 +292,13 @@ class Sorter {
             raw_.n = 0;
         }
         void add(const Entry& e, const char* p) {
+            if (e.packed) {
+                flush();
+                const u64 beg = u64(out.z.n) << 16;
+                out.z.put(p, e.size);
+                out.mark.push_back({e.contig(), i32(e.pos()), e.end, e.flag, beg, u64(out.z.n) << 16});
+                return;
+            }
             if (raw_.n && raw_.n + e.size > bgzf::FILL) flush();
             const u64 beg = u64(out.z.n) << 16 | raw_.n;
             for (size_t i = 0; i < e.size;) {
@@ -284,6 +326,34 @@ class Sorter {
         std::vector<Slot> slot_;
         size_t next_ = 0, held_ = 0;
         int asleep_ = 0;
+        std::vector<Bytes> spare_;  // memory of pieces that have been written, where it is asked for
+        size_t reuse_ = 0;
+        struct Ready {
+            Bytes z;
+            u64 to;
+            size_t size;
+        };
+        void write(std::vector<Ready>& go) {  // they count as waiting until they are written: a disk may be slower than all threads
+            for (Ready& x : go) {
+                s_.put(fd_, x.z.data(), x.z.n, x.to);
+                const std::lock_guard<std::mutex> l(m_);
+                held_ -= x.size;
+                if (spare_.size() < reuse_) spare_.push_back(std::move(x.z));
+                else Bytes().swap(x.z);
+                if (asleep_) room_.notify_all();
+            }
+        }
+        void take(std::vector<Ready>& go, auto& placed) {  // the pieces whose place is known now
+            while (slot_[next_ % slot_.size()].ready) {
+                Slot& x = slot_[next_ % slot_.size()];
+                x.ready = false;
+                const size_t size = x.p.memory();
+                placed(next_, x.p, at);
+                go.push_back({std::move(x.p.z), at, size});
+                at += go.back().z.n;
+                ++next_;
+            }
+        }
         void sleep(std::unique_lock<std::mutex>& l, const auto& until) {
             ++asleep_;
             room_.wait(l, until);
@@ -295,7 +365,7 @@ class Sorter {
         Ordered(const Sorter& s, int fd, u64 start) : s_(s), fd_(fd), slot_(size_t(s.team_.size()) * 16 + 16), at(start) {}
         template <class F>
         void put(size_t no, Piece&& p, F&& placed) {  // placed(number, piece, its offset): called in the order of the pieces
-            std::vector<std::pair<Bytes, u64>> go;
+            std::vector<Ready> go;
             {
                 std::unique_lock<std::mutex> l(m_);
                 const size_t size = p.memory();
@@ -304,18 +374,19 @@ class Sorter {
                 mine.p = std::move(p);
                 mine.ready = true;
                 held_ += size;
-                while (slot_[next_ % slot_.size()].ready) {
-                    Slot& x = slot_[next_ % slot_.size()];
-                    x.ready = false;
-                    held_ -= x.p.memory();
-                    placed(next_, x.p, at);
-                    go.emplace_back(std::move(x.p.z), at);
-                    at += go.back().first.n;
-                    ++next_;
-                }
+                take(go, placed);
                 if (asleep_ && !go.empty()) room_.notify_all();
             }
-            for (const auto& [z, to] : go) s_.put(fd_, z.data(), z.n, to);
+            write(go);
+        }
+        Bytes memory() {
+            const std::lock_guard<std::mutex> l(m_);
+            reuse_ = size_t(s_.team_.size());
+            if (spare_.empty()) return {};
+            Bytes z = std::move(spare_.back());
+            spare_.pop_back();
+            z.n = 0;
+            return z;
         }
         // The beginning of piece `no`, which has grown too long to be held as a whole; waits for its turn.
         template <class F>
@@ -336,7 +407,7 @@ class Sorter {
 
 public:
     Sorter(const Genome& g, Team& team, const std::string& path, size_t budget)
-        : g_(g), team_(team), path_(path), tmp_(path + ".tmp." + std::to_string(::getpid())), budget_(budget), open_(size_t(team.size())), codec_(size_t(team.size())) {
+        : g_(g), team_(team), path_(path), tmp_(path + ".tmp." + std::to_string(::getpid())), budget_(budget), open_(size_t(team.size())), codec_(size_t(team.size())), packed_(size_t(team.size())) {
         for (const auto& c : g.ctg)
             if (c.len >> 31) die("contig " + c.name + " is longer than 2^31 - 1 bases, which BAM cannot hold: write SAM or PAF");
     }
@@ -345,7 +416,16 @@ public:
     }
 
     bool full() const { return used_.load(std::memory_order_relaxed) > budget_; }
-    void add(int t, const char* p, size_t n) {  // a record in BAM form
+    void add(int t, const char* const rec, const size_t len) {  // a record in BAM form
+        const char* p = rec;
+        size_t n = len;
+        if (len >= Cutter::LONG) {
+            Bytes& z = packed_[size_t(t)];
+            z.n = 0;
+            for (size_t i = 0; i < len; i += bgzf::FILL) codec_[size_t(t)].block(rec + i, std::min(bgzf::FILL, len - i), z);
+            p = z.data();
+            n = z.n;
+        }
         Slab& s = open_[size_t(t)];
         if (!s.b || s.n + n > s.b->size()) {
             close_slab(s);
@@ -366,10 +446,11 @@ public:
         std::memcpy(to, p, n);
         s.n += n;
         using bgzf::get;
-        const i32 ctg = get<i32>(p + 4), pos = get<i32>(p + 8);
-        const u16 ops = get<u16>(p + 16);
+        const i32 ctg = get<i32>(rec + 4), pos = get<i32>(rec + 8);
+        const u16 ops = get<u16>(rec + 16);
         Entry e;
-        e.flag = get<u16>(p + 18);
+        e.packed = p != rec;
+        e.flag = get<u16>(rec + 18);
         e.key = Entry::NOWHERE;
         e.at = 0;
         i64 end = i64(pos) + 1;
@@ -377,12 +458,12 @@ public:
             e.at = g_.ctg[size_t(ctg)].off + u64(pos);
             e.key = (u64(ctg) + 1) << 33 | u64(pos + 1) << 1 | u64(e.flag >> 4 & 1);
             i64 k = 0;
-            const char* c = p + 36 + u8(p[12]);
+            const char* c = rec + 36 + u8(rec[12]);
             for (u32 i = 0; i < ops; ++i, c += 4)
                 if (const u32 v = get<u32>(c); 0x18Du >> (v & 15) & 1) k += v >> 4;  // M, D, N, = and X
             end = pos + std::max<i64>(k, 1);
         }
-        e.tie = hash(p, n);
+        e.tie = hash(rec, len);
         e.p = to;
         e.size = u32(n);
         e.end = i32(end);
@@ -397,7 +478,8 @@ public:
             if (spill_ < 0) die("cannot write " + p);
             ::unlink(p.c_str());  // it disappears with the program
         }
-        const std::vector<Entry> all = collect();
+        Table<Entry> all;
+        collect(all);
         constexpr size_t LUMP = 256 << 10;
         std::vector<size_t> cut;  // borders of the lumps
         size_t load = 0;
@@ -411,18 +493,29 @@ public:
         std::vector<Lump> L(cut.size());
         cut.push_back(all.size());
         std::atomic<u64> at{spilled_};
-        team_.each(L.size(), [&](size_t k, int t) {
+        // Lumps written at once: a file takes large pieces much faster. All threads together hold a quarter of the memory given.
+        const size_t together = std::clamp<size_t>(budget_ / (4 * LUMP * size_t(team_.size())), 1, 16);
+        team_.each((L.size() + together - 1) / together, [&](size_t g, int t) {
             thread_local Bytes raw, z;
-            raw.n = z.n = 0;
-            for (size_t i = cut[k]; i < cut[k + 1]; ++i) {
-                const Entry& e = all[i];
-                raw.pod(Head{e.key, e.tie, e.at, e.size, e.end, e.flag});
-                raw.put(e.p, e.size);
+            z.n = 0;
+            const size_t from = g * together, to = std::min(L.size(), from + together);
+            for (size_t k = from; k < to; ++k) {
+                const size_t begin = z.n;
+                raw.n = 0;
+                size_t packed = 0;
+                for (size_t i = cut[k]; i < cut[k + 1]; ++i) {
+                    const Entry& e = all[i];
+                    if (e.packed) packed += e.size;
+                    raw.pod(Head{e.key, e.tie, e.at, e.size, e.end, e.flag, e.packed});
+                    raw.put(e.p, e.size);
+                }
+                for (size_t i = 0; i < raw.n; i += bgzf::FILL) codec_[size_t(t)].block(raw.data() + i, std::min(bgzf::FILL, raw.n - i), z, 2 * packed > raw.n);
+                if (raw.n >> 32) die("record too long");
+                L[k] = {Cutter::window(all[cut[k]]), begin, u32(z.n - begin), u32(raw.n), u32(cut[k + 1] - cut[k])};
             }
-            for (size_t i = 0; i < raw.n; i += bgzf::FILL) codec_[size_t(t)].block(raw.data() + i, std::min(bgzf::FILL, raw.n - i), z);
-            if (raw.n >> 32) die("record too long");
-            L[k] = {Cutter::window(all[cut[k]]), at.fetch_add(z.n), u32(z.n), u32(raw.n), u32(cut[k + 1] - cut[k])};
-            put(spill_, z.data(), z.n, L[k].at);
+            const u64 where = at.fetch_add(z.n);
+            for (size_t k = from; k < to; ++k) L[k].at += where;
+            put(spill_, z.data(), z.n, where);
         });
         spilled_ = at;
         records_ += all.size();
@@ -477,33 +570,102 @@ private:
     // Everything is in memory. The borders of all blocks follow from the lengths of the records alone, so any number of
     // threads can work on one deep window.
     u64 from_memory(int fd, u64 start, FileIndex& index) {
-        const std::vector<Entry> all = collect();
+        Table<Entry> all;
+        collect(all);
+        if (!all.size()) {
+            release();
+            return start;
+        }
         struct Start {
             size_t i;      // first record that has a part in the block
-            u32 skip, n;   // bytes of it that lie before the block, bytes in the block
+            u32 skip, n;   // bytes of it that lie before the block, bytes in the block; a packed record: 0, 0
         };
-        std::vector<Start> blk;
-        for (size_t i = 0; i < all.size(); ++i) {
-            const u32 size = all[i].size;
-            if (!i || blk.back().n + size > bgzf::FILL || Cutter::window(all[i]) != Cutter::window(all[i - 1])) blk.push_back({i, 0, 0});
-            for (u32 k = 0; k < size;) {
-                if (blk.back().n == bgzf::FILL) blk.push_back({i, k, 0});
-                const u32 m = u32(std::min<size_t>(size - k, bgzf::FILL - blk.back().n));
-                blk.back().n += m;
-                k += m;
-            }
+        // Stretches of records that begin with a new block, so that all threads can find the borders.
+        const size_t want_chunks = std::min<size_t>(size_t(team_.size()) * 4, all.size());
+        std::vector<size_t> seg{0};
+        for (size_t c = 1; c < want_chunks; ++c) {
+            size_t p = all.size() * c / want_chunks;
+            if (p <= seg.back()) continue;
+            while (p < all.size() && !all[p].packed && Cutter::window(all[p]) == Cutter::window(all[p - 1])) ++p;
+            if (p < all.size()) seg.push_back(p);
         }
-        constexpr size_t GROUP = 32;
-        const size_t groups = (blk.size() + GROUP - 1) / GROUP;
-        std::vector<u64> off(blk.size() + 1, 0);
-        std::atomic<size_t> next{0};
-        Ordered file(*this, fd, start);
+        const size_t n_seg = seg.size();
+        seg.push_back(all.size());
+        std::vector<std::vector<Start>> sub_blk(n_seg);
+        std::vector<u64> sub_load(n_seg, 0);
+        const auto load_of = [&](const Start& b) { return all[b.i].packed ? u64(all[b.i].size) : u64(b.n / 3); };
+        team_.each(n_seg, [&](size_t s, int) {
+            auto& sb = sub_blk[s];
+            const size_t i0 = seg[s], i1 = seg[s + 1];
+            sb.reserve(i1 - i0);
+            u64 ld = 0;
+            for (size_t i = i0; i < i1; ++i) {
+                const u32 size = all[i].size;
+                if (all[i].packed) {
+                    sb.push_back({i, 0, 0});
+                    ld += size;
+                    continue;
+                }
+                if (i == i0 || all[i - 1].packed || sb.back().n + size > bgzf::FILL || Cutter::window(all[i]) != Cutter::window(all[i - 1]))
+                    sb.push_back({i, 0, 0});
+                for (u32 k = 0; k < size;) {
+                    if (sb.back().n == bgzf::FILL) sb.push_back({i, k, 0});
+                    const u32 m = u32(std::min<size_t>(size - k, bgzf::FILL - sb.back().n));
+                    sb.back().n += m;
+                    k += m;
+                }
+            }
+            for (const Start& b : sb)
+                if (!all[b.i].packed) ld += b.n / 3;
+            sub_load[s] = ld;
+        });
+        std::vector<size_t> blk_off(n_seg + 1, 0);
+        u64 total = 0;
+        for (size_t s = 0; s < n_seg; ++s) {
+            blk_off[s + 1] = blk_off[s] + sub_blk[s].size();
+            total += sub_load[s];
+        }
+        Table<Start> blk;
+        blk.create(blk_off[n_seg]);
+        const size_t n_blk = blk_off[n_seg];
+        team_.each(n_seg, [&](size_t s, int) {
+            if (!sub_blk[s].empty()) std::memcpy(blk.data() + blk_off[s], sub_blk[s].data(), sub_blk[s].size() * sizeof(Start));
+            sub_blk[s] = {};
+        });
+
+        // Pieces of the file: large ones, since a file takes its data from one thread at a time, but enough of them for all.
+        const u64 most = std::clamp<u64>(total / (size_t(team_.size()) * 4), 256 << 10, 16 << 20);
+        std::vector<size_t> cut{0};
+        u64 held = 0;
+        for (size_t j = 0; j < n_blk; ++j) {
+            if (held >= most) {
+                cut.push_back(j);
+                held = 0;
+            }
+            held += load_of(blk[j]);
+        }
+        const size_t groups = n_blk ? cut.size() : 0;
+        cut.push_back(n_blk);
+
+        // First what is not packed yet is compressed. Then the length of every piece is known, and so is its place.
+        Table<u64> off;
+        off.create(n_blk + 1);
+        std::vector<Bytes> made_z(groups);
+        std::vector<u64> group_len(groups, 0);
+        std::atomic<size_t> next_comp{0};
         team_.run([&](int t) {
             Bytes raw;
-            for (size_t k; (k = next.fetch_add(1)) < groups;) {
-                const size_t a = k * GROUP, b = std::min(blk.size(), a + GROUP);
-                Piece p;
+            for (size_t k; (k = next_comp.fetch_add(1, std::memory_order_relaxed)) < groups;) {
+                const size_t a = cut[k], b = cut[k + 1];
+                Bytes& pz = made_z[k];
+                u64 n = 0, packed = 0;
                 for (size_t j = a; j < b; ++j) {
+                    off[j] = n;
+                    if (const Entry& e = all[blk[j].i]; e.packed) {
+                        n += e.size;
+                        packed += e.size;
+                        continue;
+                    }
                     raw.n = 0;
                     size_t i = blk[j].i, skip = blk[j].skip;
                     while (raw.n < blk[j].n) {
@@ -512,32 +674,53 @@ private:
                         ++i;
                         skip = 0;
                     }
-                    off[j] = p.z.n;
-                    codec_[size_t(t)].block(raw.data(), raw.n, p.z);
+                    codec_[size_t(t)].block(raw.data(), raw.n, pz);
+                    n = packed + pz.n;
                 }
-                file.put(k, std::move(p), [&](size_t g, const Piece&, u64 at) {
-                    for (size_t j = g * GROUP; j < std::min(blk.size(), (g + 1) * GROUP); ++j) off[j] += at;
-                });
+                group_len[k] = n;
             }
         });
+
+        std::vector<u64> group_at(groups + 1, start);
+        for (size_t k = 0; k < groups; ++k) group_at[k + 1] = group_at[k] + group_len[k];
+        const u64 total_end = group_at[groups];
+        off[n_blk] = total_end;
+        team_.each(groups, [&](size_t k, int) {
+            const u64 base = group_at[k];
+            for (size_t j = cut[k]; j < cut[k + 1]; ++j) off[j] += base;
+        });
+        if (total_end > start) {
+#ifdef __linux__
+            if (::fallocate(fd, 0, off_t(start), off_t(total_end - start)) != 0)
+#endif
+                if (::ftruncate(fd, off_t(total_end))) {}  // only for speed: writing extends the file as well
+        }
+
         // The index, contig by contig.
         std::vector<size_t> part;
         for (size_t i = 0; i < all.size();) {
             part.push_back(i);
             const u64 last = all[i].key == Entry::NOWHERE ? Entry::NOWHERE : (all[i].key >> 33 << 33 | ((1ULL << 33) - 1));
-            i = size_t(std::upper_bound(all.begin() + i64(i), all.end(), last, [](u64 k, const Entry& e) { return k < e.key; }) - all.begin());
+            i = size_t(std::upper_bound(all.data() + i, all.data() + all.size(), last, [](u64 k, const Entry& e) { return k < e.key; }) - all.data());
         }
         part.push_back(all.size());
-        team_.each(part.size() - 1, [&](size_t c, int) {
-            size_t i = part[c], j = size_t(std::upper_bound(blk.begin(), blk.end(), i, [](size_t x, const Start& s) { return x < s.i; }) - blk.begin()) - 1;
-            while (blk[j].i == i && blk[j].skip) --j;  // where the record begins
+        const size_t n_parts = part.size() - 1;
+
+        auto build_part = [&](size_t c) {
+            size_t i = part[c];
+            size_t j = size_t(std::upper_bound(blk.data(), blk.data() + n_blk, i, [](size_t x, const Start& s) { return x < s.i; }) - blk.data()) - 1;
+            while (blk[j].i == i && blk[j].skip) --j;
             u32 in = 0;
             for (size_t r = blk[j].i; r < i; ++r) in += all[r].size - (r == blk[j].i ? blk[j].skip : 0);
             for (; i < part[c + 1]; ++i) {
                 const Entry& e = all[i];
-                if (j + 1 < blk.size() && blk[j + 1].i == i && !blk[j + 1].skip) {
+                if (j + 1 < n_blk && blk[j + 1].i == i && !blk[j + 1].skip) {
                     ++j;
                     in = 0;
+                }
+                if (e.packed) {
+                    index.add({e.contig(), i32(e.pos()), e.end, e.flag, off[j] << 16, (off[j] + e.size) << 16});
+                    continue;
                 }
                 const u64 beg = off[j] << 16 | in;
                 for (u32 k = e.size; k;) {
@@ -551,9 +734,45 @@ private:
                 }
                 index.add({e.contig(), i32(e.pos()), e.end, e.flag, beg, off[j] << 16 | in});
             }
+        };
+
+        // A file takes data three times as fast from the thread's own cache as from memory. So records that are packed already
+        // are brought together at the last moment, by the thread that writes them. Few threads keep the file busy; the others
+        // make the index meanwhile.
+        const int max_writers = int(std::clamp<size_t>(budget_ / (32 << 20), 2, 16));
+        std::atomic<size_t> next_write{0}, next_idx{0};
+        team_.run([&](int t) {
+            if (t >= max_writers) {
+                for (size_t c; (c = next_idx.fetch_add(1, std::memory_order_relaxed)) < n_parts;) build_part(c);
+                return;
+            }
+            Bytes whole;
+            for (size_t k; (k = next_write.fetch_add(1, std::memory_order_relaxed)) < groups;) {
+                const size_t a = cut[k], b = cut[k + 1];
+                const u64 to = group_at[k], n = group_len[k];
+                Bytes& pz = made_z[k];
+                if (pz.n == n) {
+                    put(fd, pz.data(), pz.n, to);
+                    pz = {};
+                    continue;
+                }
+                whole.n = 0;
+                whole.reserve(n);
+                const char* made = pz.data();
+                for (size_t j = a; j < b; ++j)
+                    if (const Entry& e = all[blk[j].i]; e.packed) whole.put(e.p, e.size);
+                    else {
+                        const size_t m = size_t((j + 1 < b ? off[j + 1] : to + n) - off[j]);
+                        whole.put(made, m);
+                        made += m;
+                    }
+                pz = {};
+                put(fd, whole.data(), whole.n, to);
+            }
+            for (size_t c; (c = next_idx.fetch_add(1, std::memory_order_relaxed)) < n_parts;) build_part(c);
         });
         release();
-        return file.at;
+        return total_end;
     }
 
     class Cursor {  // the records of one window of one run, in order
@@ -589,7 +808,7 @@ private:
                 left_ = l.n;
             }
             const Head h = bgzf::get<Head>(raw_.data() + at_);
-            e = {h.key, h.tie, h.at, raw_.data() + at_ + sizeof(Head), h.size, h.end, h.flag};
+            e = {h.key, h.tie, h.at, raw_.data() + at_ + sizeof(Head), h.size, h.end, h.flag, h.packed != 0};
             at_ += sizeof(Head) + h.size;
             --left_;
             return true;
@@ -628,6 +847,7 @@ private:
                 const auto later = [](const auto& a, const auto& b) { return b->e < a->e; };
                 std::make_heap(c.begin(), c.end(), later);
                 Maker made(codec_[size_t(t)]);
+                made.out.z = file.memory();
                 u64 n = 0;
                 for (; !c.empty(); ++n) {
                     std::pop_heap(c.begin(), c.end(), later);

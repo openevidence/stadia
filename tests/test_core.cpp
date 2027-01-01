@@ -4,12 +4,12 @@
 using namespace stadia;
 
 static int failed = 0;
-#define CHECK(x) \
-    do { \
-        if (!(x)) { \
+#define CHECK(x)                                               \
+    do {                                                       \
+        if (!(x)) {                                            \
             std::printf("FAILED line %d: %s\n", __LINE__, #x); \
-            ++failed; \
-        } \
+            ++failed;                                          \
+        }                                                      \
     } while (0)
 
 using Rng = std::mt19937_64;
@@ -39,7 +39,8 @@ static void wide_coordinates() {
     for (u32 c = 0; c < 13; ++c) {
         g.ctg.push_back({"chr" + std::to_string(c + 1), g.G, LEN, 0});
         g.G += LEN;
-        for (const u64 at : {u64(1000), u64((1ULL << 31) + 12345), u64(LEN - 60000)}) isle.push_back({c, at, dna(r, 50000)});
+        for (const u64 at : {u64(1000), u64((1ULL << 31) + 12345), u64(LEN - 60000)})
+            isle.push_back({c, at, dna(r, 50000)});
     }
     isle[38].s = isle[1].s;  // a second copy on the last contig, 2 % different
     for (size_t i = 25; i < isle[38].s.size(); i += 50) isle[38].s[i] = isle[38].s[i] == 'A' ? 'C' : 'A';
@@ -72,7 +73,8 @@ static void wide_coordinates() {
     }
 }
 
-// Records of all sizes, some much larger than a block, many at one place, through memory and through the temporary file.
+// Records of all sizes, some much larger than a block, many at one place, through memory and through the temporary
+// file.
 static std::string file(const std::string& p) {
     std::string s;
     FILE* f = std::fopen(p.c_str(), "rb");
@@ -95,7 +97,7 @@ static void sorting() {
     std::vector<Placed> none;
     size_t total = 0;
     for (int i = 0; i < 30000; ++i) {
-        const size_t n = i % 5000 == 77 ? 3000000 : i % 100 == 3 ? 70000 + r() % 60000 : r() % 3000;
+        const size_t n = i % 5000 == 77 ? 3000000 : i % 100 == 3 ? 70000 + r() % 60000 : i % 9 == 4 ? 4000 + r() % 3000 : r() % 3000;  // around LONG, too
         const std::string s = dna(r, n), q(n, 'I'), name = "read" + std::to_string(i);
         Placed p;
         p.main = true;
@@ -111,9 +113,11 @@ static void sorting() {
         total += b.n;
         rec.push_back(std::move(b));
     }
-    const std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "."), path = dir + "/sorted.bam";
+    const std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "."),
+                      path = dir + "/sorted.bam";
     std::string want, index;
-    for (const auto& [threads, budget] : {std::pair<int, size_t>{1, 1ULL << 40}, {4, 1ULL << 40}, {1, 40 << 20}, {3, 60 << 20}, {5, 1 << 20}}) {
+    for (const auto& [threads, budget] :
+         {std::pair<int, size_t>{1, 1ULL << 40}, {4, 1ULL << 40}, {1, 40 << 20}, {3, 60 << 20}, {5, 1 << 20}}) {
         {
             Team team(threads);
             Sorter s(g, team, path, budget);
@@ -124,7 +128,8 @@ static void sorting() {
             int runs = 0;
             while (next < v.size()) {
                 team.run([&](int t) {
-                    for (size_t i; !s.full() && (i = next.fetch_add(1)) < v.size();) s.add(t, rec[v[i]].data(), rec[v[i]].n);
+                    for (size_t i; !s.full() && (i = next.fetch_add(1)) < v.size();)
+                        s.add(t, rec[v[i]].data(), rec[v[i]].n);
                 });
                 if (next < v.size()) {
                     s.spill();
@@ -187,7 +192,8 @@ static void kernels() {
         const auto Q = packed(q), T = packed(t);
         const View v{Q.data(), n, T.data(), m};
         // end to end, both kinds of gaps
-        std::vector<std::vector<int>> H(size_t(n) + 1, std::vector<int>(size_t(m) + 1, INF)), I1 = H, I2 = H, D1 = H, D2 = H;
+        std::vector<std::vector<int>> H(size_t(n) + 1, std::vector<int>(size_t(m) + 1, INF)), I1 = H, I2 = H, D1 = H,
+                                                                                              D2 = H;
         for (int i = 0; i <= n; ++i)
             for (int j = 0; j <= m; ++j) {
                 const size_t a = size_t(i), b = size_t(j);
@@ -199,7 +205,9 @@ static void kernels() {
                     D1[a][b] = std::min(H[a][b - 1] + two.o1, D1[a][b - 1]) + two.e1;
                     D2[a][b] = std::min(H[a][b - 1] + two.o2, D2[a][b - 1]) + two.e2;
                 }
-                H[a][b] = std::min({i || j ? INF : 0, i && j ? H[a - 1][b - 1] + (q[a - 1] == t[b - 1] ? 0 : two.x) : INF, I1[a][b], I2[a][b], D1[a][b], D2[a][b]});
+                H[a][b] =
+                    std::min({i || j ? INF : 0, i && j ? H[a - 1][b - 1] + (q[a - 1] == t[b - 1] ? 0 : two.x) : INF,
+                              I1[a][b], I2[a][b], D1[a][b], D2[a][b]});
             }
         const int best = H[size_t(n)][size_t(m)];
         Ops ops;
@@ -216,7 +224,9 @@ static void kernels() {
                 const size_t x = size_t(a), y = size_t(b);
                 if (a) E[x][y] = std::max(S[x - 1][y] - o, E[x - 1][y]) - e;
                 if (b) F[x][y] = std::max(S[x][y - 1] - o, F[x][y - 1]) - e;
-                S[x][y] = std::max({a || b ? -INF : 0, a && b ? S[x - 1][y - 1] + (q[x - 1] == t[y - 1] ? 2 : 2 - one.x) : -INF, E[x][y], F[x][y]});
+                S[x][y] = std::max({a || b ? -INF : 0,
+                                    a && b ? S[x - 1][y - 1] + (q[x - 1] == t[y - 1] ? 2 : 2 - one.x) : -INF, E[x][y],
+                                    F[x][y]});
                 top = std::max(top, S[x][y]);
                 if (a == n) end = std::max(end, S[x][y]);
             }
@@ -254,7 +264,8 @@ static void damaged_runs() {
                 Sorter s(g, team, path, 1 << 20);
                 for (int turn = 0; turn < 3; ++turn) {
                     for (int i = 0; i < 300; ++i) {
-                        const std::string b = dna(r, 5000), q(5000, 'I'), name = "r" + std::to_string(turn * 1000 + i);
+                        const std::string b = dna(r, 5000), q(5000, 'I'),
+                                          name = "r" + std::to_string(turn * 1000 + i);
                         Placed p;
                         p.main = true;
                         p.pos = i64(r() % 40000000);
@@ -271,9 +282,11 @@ static void damaged_runs() {
                 for (int fd = 3; fd < 64; ++fd) {
                     char to[4096];
                     const ssize_t n = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), to, sizeof to);
-                    if (n <= 0 || std::string(to, size_t(n)).find("damaged.bam.tmp") == std::string::npos || std::string(to, size_t(n)).find(".run") == std::string::npos) continue;
+                    if (n <= 0 || std::string(to, size_t(n)).find("damaged.bam.tmp") == std::string::npos ||
+                        std::string(to, size_t(n)).find(".run") == std::string::npos)
+                        continue;
                     found = true;
-                    struct stat st {};
+                    struct stat st{};
                     if (::fstat(fd, &st) || st.st_size < 1000) ::_exit(8);
                     const std::string junk(64, 'x');
                     if (mode == 1 && ::pwrite(fd, junk.data(), junk.size(), st.st_size / 2) != 64) ::_exit(7);
@@ -287,16 +300,23 @@ static void damaged_runs() {
         int state = 0;
         ::waitpid(child, &state, 0);
         CHECK(WIFEXITED(state));
-        CHECK(mode ? WEXITSTATUS(state) == 2 && ::access(path.c_str(), F_OK) : WEXITSTATUS(state) == 0 && !::access(path.c_str(), F_OK));
+        CHECK(mode ? WEXITSTATUS(state) == 2 && ::access(path.c_str(), F_OK)
+                   : WEXITSTATUS(state) == 0 && !::access(path.c_str(), F_OK));
         ::unlink(path.c_str());
         ::unlink((path + ".bai").c_str());
     }
 }
 
-// Finished parts of the file wait for the one before them. However they are spread over the genome, together they take no more
-// than the memory that the sorter was given.
+// Finished parts of the file wait for the one before them. However they are spread over the genome, together they
+// take no more than the memory that the sorter was given, also while a slow disk takes its time to write them.
 #include <sys/resource.h>
-static void waiting_output() {
+#include <sys/syscall.h>
+static std::atomic<bool> slow_disk{false};
+extern "C" ssize_t pwrite(int fd, const void* p, size_t n, off_t at) {
+    if (slow_disk) std::this_thread::sleep_for(std::chrono::nanoseconds(n * 5));  // 200 MB a second for each thread
+    return ::syscall(SYS_pwrite64, fd, p, n, at);
+}
+static void waiting_output(bool slow) {
     std::fflush(nullptr);
     const pid_t child = ::fork();
     if (!child) {
@@ -308,8 +328,10 @@ static void waiting_output() {
             g.G = 200000000;
             Writer w(g, "");
             std::vector<Placed> none;
-            Team team(4);
-            Sorter s(g, team, std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam", BUDGET);
+            Team team(slow ? 16 : 4);
+            slow_disk = slow;
+            Sorter s(g, team, std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam",
+                     BUDGET);
             for (size_t i = 0; i < RECORDS; ++i) {
                 std::string b = dna(r, BASES), q(BASES, '!');
                 for (char& c : q) c = char('!' + r() % 60);
@@ -327,9 +349,9 @@ static void waiting_output() {
             }
             s.finish("@HD\tVN:1.6\tSO:coordinate\n");
         }
-        struct rusage u {};
+        struct rusage u{};
         ::getrusage(RUSAGE_SELF, &u);
-        std::printf("most memory while sorting 550 MB with 64: %ld MB\n", u.ru_maxrss >> 10);
+        std::printf("most memory while sorting 550 MB with 64%s: %ld MB\n", slow ? ", slow disk" : "", u.ru_maxrss >> 10);
         std::fflush(stdout);
 #if defined(__SANITIZE_ADDRESS__)
         constexpr long MOST = 1 << 20;  // the sanitizer keeps freed memory for itself
@@ -351,7 +373,8 @@ static void waiting_output() {
     ::unlink((std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/waiting.bam.bai").c_str());
 }
 
-// BAM has 28 bits for the length of an operation. Longer ones, clips among them, are refused; they do not come out as others.
+// BAM has 28 bits for the length of an operation. Longer ones, clips among them, are refused; they do not come out as
+// others.
 static void long_operations() {
     for (const auto& [n, fits] : {std::pair<i64, bool>{(1 << 28) - 1, true}, {1 << 28, false}}) {
         std::fflush(nullptr);
@@ -382,13 +405,82 @@ static void long_operations() {
 }
 #else
 static void damaged_runs() {}
-static void waiting_output() {}
+static void waiting_output(bool) {}
 static void long_operations() {}
 #endif
 
+// What the encoder writes is read by zlib, whatever the block looks like, and it never leaves the space it was given.
+static void compressing() {
+    std::mt19937_64 rng(11);
+    Deflate pack;
+    std::vector<unsigned char> in, out, back(70000);
+    size_t small = 0, large = 0;
+    auto test = [&](const char* what) {
+        const size_t n = in.size(), full = n + 700;
+        out.assign(full + 16, 0xA5);
+        const size_t m = pack(in.data(), n, out.data(), full);
+        z_stream z{};
+        inflateInit2(&z, -15);
+        z.next_in = out.data();
+        z.avail_in = uInt(m);
+        z.next_out = back.data();
+        z.avail_out = uInt(back.size());
+        const int r = inflate(&z, Z_FINISH);
+        const bool good = m && r == Z_STREAM_END && z.total_out == n && z.total_in == m &&
+                          std::equal(in.begin(), in.end(), back.begin());
+        inflateEnd(&z);
+        if (!good) std::printf("compressing %s, %zu bytes\n", what, n);
+        failed += !good;
+        small += m;
+        large += n;
+        for (const size_t room : {m, m - 1, m / 2, size_t(rng() % (m + 1)), size_t(0)}) {
+            out.assign(full + 16, 0xA5);
+            const size_t k = pack(in.data(), n, out.data(), room);
+            if (k > room || (k && k != m) ||
+                std::any_of(out.begin() + i64(room), out.end(), [](unsigned char c) { return c != 0xA5; })) {
+                std::printf("compressing %s, %zu bytes into %zu\n", what, n, room);
+                ++failed;
+            }
+        }
+    };
+    for (int turn = 0; turn < 60; ++turn)
+        for (const size_t n : {size_t(0), size_t(1), size_t(2), size_t(7), size_t(8), size_t(9), size_t(17),
+                               size_t(rng() % 300), size_t(rng() % 5000), size_t(rng() % 64001), size_t(64000)}) {
+            in.resize(n);
+            for (auto& c : in) c = u8(rng());
+            test("noise");
+            const unsigned kinds = 1 + unsigned(rng() % 5);
+            for (auto& c : in) c = u8('A' + rng() % kinds);
+            test("few letters");
+            for (size_t i = 0; i < n;)  // runs of any length, also around 258, the longest match
+                for (size_t k = rng() % 3 ? rng() % 20 : 250 + rng() % 600, c = rng() % 7; k-- && i < n;)
+                    in[i++] = u8(c);
+            test("runs");
+            for (size_t i = 0; i < n;
+                 ++i)  // copies from any distance, also around 32768, the longest that the format knows
+                in[i] = u8(rng());
+            for (size_t i = 40; i + 400 < n; i += rng() % 900) {
+                const size_t d = rng() % 2 ? 32760 + rng() % 16 : 1 + rng() % i, k = rng() % 400;
+                if (d <= i)
+                    for (size_t j = i; j < i + k; ++j) in[j] = in[j - d];
+            }
+            test("copies");
+            for (size_t i = 0, a = 1, b = 1, left = 1, c = 0; i < n;
+                 ++i) {  // counts like Fibonacci numbers ask for the longest codes
+                in[i] = u8(c);
+                if (!--left) left = std::exchange(a, std::exchange(b, a + b)), ++c;
+            }
+            std::shuffle(in.begin(), in.end(), rng);
+            test("skewed");
+        }
+    if (small > large) ++failed, std::puts("compressing makes it larger");
+}
+
 int main() {
+    compressing();
     damaged_runs();  // first: they fork, and there are no threads yet
-    waiting_output();
+    waiting_output(false);
+    waiting_output(true);
     long_operations();
     kernels();
     sorting();

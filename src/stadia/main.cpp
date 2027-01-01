@@ -7,6 +7,37 @@
 #include <sys/resource.h>
 using namespace stadia;
 
+// Two threads on one core get in each other's way, and the system puts them there now and then while other cores are idle.
+// So a run that wants more than half of the cores, but no more than there are, keeps to one processor of each.
+static void spread(int threads) {
+#ifdef __linux__
+    cpu_set_t may, one;
+    if (::sched_getaffinity(0, sizeof may, &may)) return;
+    CPU_ZERO(&one);
+    int cores = 0;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &may)) continue;
+        FILE* const f = std::fopen(("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list").c_str(), "r");
+        if (!f) return;
+        // the processors of this core, as in 3,99 or 6-7: is one of them taken already?
+        bool taken = false;
+        for (int a, b; std::fscanf(f, "%d", &a) == 1;) {
+            char sign = 0;
+            b = a;
+            if (std::fscanf(f, "%c", &sign) == 1 && sign == '-' && std::fscanf(f, "%d%c", &b, &sign) < 1) break;
+            for (int x = a; x <= b && x < CPU_SETSIZE; ++x) taken |= x >= 0 && CPU_ISSET(x, &one);
+        }
+        std::fclose(f);
+        if (taken) continue;
+        CPU_SET(c, &one);
+        ++cores;
+    }
+    if (threads <= cores && 2 * threads > cores) ::sched_setaffinity(0, sizeof one, &one);
+#else
+    (void)threads;
+#endif
+}
+
 static const char* const USAGE =
     "STADIA " STADIA_VERSION ": one aligner for genomic DNA reads of any length and accuracy, and for assemblies.\n\n"
     "  stadia align <reference> <reads> [mates] -o <out.bam|out.sam|out.paf> [-t threads]\n"
@@ -103,6 +134,7 @@ int main(int argc, char** argv) {
     ::mallopt(M_TRIM_THRESHOLD, 512 << 20);
 #endif
     const double t0 = seconds();
+    if (threads > 1) spread(threads);
     Team team(threads);
     Reference ref;
     if (!align) {

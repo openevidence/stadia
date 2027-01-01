@@ -107,6 +107,10 @@ def test_reference_forms(data):
     assert (d / "x.sti").read_bytes() == (d / "y.sti").read_bytes()
     for r in ("ref.fa.gz", "ref2.fa.gz", "ref3.fa", "x.sti"):
         assert sam(d, d / "a.fq", ref=r) == want, r
+    old = (d / "x.sti").read_bytes()  # an index of 0.2 has the same form, but another table of tandem repeats
+    (d / "old.sti").write_bytes(old[:6] + b"\2" + old[7:])
+    p = subprocess.run([str(stadia.binary_path()), "align", str(d / "old.sti"), str(d / "a.fq"), "-o", str(d / "old.sam")], capture_output=True, text=True)
+    assert p.returncode and "build it again" in p.stderr
 
 
 def test_damaged_input_is_refused(data):

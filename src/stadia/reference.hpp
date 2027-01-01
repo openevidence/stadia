@@ -18,7 +18,7 @@ struct Reference {
         cx.build(g, team);
     }
 
-    static constexpr char MAGIC[8] = {'S', 'T', 'A', 'D', 'I', 'A', '\2', '\n'};
+    static constexpr char MAGIC[8] = {'S', 'T', 'A', 'D', 'I', 'A', '\3', '\n'};
     // The first bytes of a file say whether it is an index and one of this version.
     static bool is_index(const std::string& path) {
         char b[8] = {};

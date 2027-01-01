@@ -1,7 +1,7 @@
 // BGZF: gzip files made of independent blocks of at most 64 KB, so that they can be read and written by many threads.
-// Uses libdeflate if it was there when the program was built, and zlib otherwise.
+// Reads them with libdeflate if it was there when the program was built, and with zlib otherwise; both write the same bytes.
 #pragma once
-#include "common.hpp"
+#include "deflate.hpp"
 #include <zlib.h>
 #ifdef STADIA_LIBDEFLATE
 #include <libdeflate.h>
@@ -55,7 +55,6 @@ public:
 
 namespace bgzf {
 constexpr size_t MOST = 65536, HEAD = 18, TAIL = 8, FILL = 64000;  // FILL: bytes that we put into a block
-constexpr int LEVEL = 1;
 inline constexpr u8 END[28] = {0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0, 0x42, 0x43,
                                0x02, 0,    0x1b, 0,    3, 0, 0, 0, 0, 0,    0,    0, 0,    0};
 template <class T>
@@ -86,34 +85,23 @@ inline Frame frame(const u8* p, size_t have) {
 class Codec {
 #ifdef STADIA_LIBDEFLATE
     libdeflate_decompressor* d_ = libdeflate_alloc_decompressor();
-    libdeflate_compressor* c_ = libdeflate_alloc_compressor(LEVEL);
 
 public:
     Codec() = default;
-    ~Codec() {
-        libdeflate_free_decompressor(d_);
-        libdeflate_free_compressor(c_);
-    }
+    ~Codec() { libdeflate_free_decompressor(d_); }
     static u32 crc(const void* p, size_t n) { return libdeflate_crc32(0, p, n); }
     bool inflate(const void* in, size_t n, void* out, size_t m) {
         size_t got = 0;
         return libdeflate_deflate_decompress(d_, in, n, out, m, &got) == LIBDEFLATE_SUCCESS && got == m;
     }
-    size_t deflate(const void* in, size_t n, void* out, size_t room) {
-        return libdeflate_deflate_compress(c_, in, n, out, room);
-    }
 #else
-    z_stream d_{}, c_{};
+    z_stream d_{};
 
 public:
     Codec() {
-        if (inflateInit2(&d_, -15) != Z_OK || deflateInit2(&c_, LEVEL, Z_DEFLATED, -15, 9, Z_DEFAULT_STRATEGY) != Z_OK)
-            die("zlib does not start");
+        if (inflateInit2(&d_, -15) != Z_OK) die("zlib does not start");
     }
-    ~Codec() {
-        inflateEnd(&d_);
-        deflateEnd(&c_);
-    }
+    ~Codec() { inflateEnd(&d_); }
     static u32 crc(const void* p, size_t n) { return u32(crc32(0, static_cast<const Bytef*>(p), uInt(n))); }
     bool inflate(const void* in, size_t n, void* out, size_t m) {
         inflateReset(&d_);
@@ -123,23 +111,16 @@ public:
         d_.avail_out = uInt(m);
         return ::inflate(&d_, Z_FINISH) == Z_STREAM_END && !d_.avail_out;
     }
-    size_t deflate(const void* in, size_t n, void* out, size_t room) {
-        deflateReset(&c_);
-        c_.next_in = static_cast<Bytef*>(const_cast<void*>(in));
-        c_.avail_in = uInt(n);
-        c_.next_out = static_cast<Bytef*>(out);
-        c_.avail_out = uInt(room);
-        return ::deflate(&c_, Z_FINISH) == Z_STREAM_END ? room - c_.avail_out : 0;
-    }
 #endif
+    Deflate c_;
     Codec(const Codec&) = delete;
     Codec& operator=(const Codec&) = delete;
 
-    // One block of at most FILL bytes, appended to `out`. What cannot be compressed is stored.
-    void block(const void* in, size_t n, Bytes& out) {
+    // One block of at most FILL bytes, appended to `out`. What cannot be compressed is stored; done: so is this, unseen.
+    void block(const void* in, size_t n, Bytes& out, bool done = false) {
         u8* const p = reinterpret_cast<u8*>(out.room(n + HEAD + TAIL + 64));
         std::memcpy(p, END, HEAD);
-        size_t k = deflate(in, n, p + HEAD, MOST - HEAD - TAIL - 1 < n + 64 ? MOST - HEAD - TAIL - 1 : n + 64 - 5);
+        size_t k = done ? 0 : c_(in, n, p + HEAD, MOST - HEAD - TAIL - 1 < n + 64 ? MOST - HEAD - TAIL - 1 : n + 64 - 5);
         if (!k) {
             p[HEAD] = 1;
             const u16 a = u16(n), b = u16(~a);

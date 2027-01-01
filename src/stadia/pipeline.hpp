@@ -1,6 +1,9 @@
 // From files of reads to a file of alignments. Every thread takes whatever is to be done next: fetch and unpack a piece
 // of the input, cut it into records, or align a block of reads. Nobody waits for the slowest read.
 #pragma once
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include "pair.hpp"
 #include "reference.hpp"
 #include "sort.hpp"
@@ -38,7 +41,7 @@ class Pipeline {
         Bytes rec, out;
         std::unique_ptr<Writer> w;
         std::vector<Placed> placed[2];
-        u64 reads = 0, bases = 0;
+        u64 reads = 0, bases = 0, blocks = 0;
         explicit Worker(const Reference& r) : p(r.g, r.ix, r.td, r.cx) {}
     };
     std::vector<std::unique_ptr<Worker>> worker_;
@@ -154,10 +157,11 @@ class Pipeline {
                 s->deliver(std::move(p));
                 news_.notify_all();
             } else if (!sampling_ && !ready_.empty() && waiting_ <= room()) {  // the block whose turn it is has been begun before all that wait
-                const std::unique_ptr<Block> b = std::move(ready_.front());
+                std::unique_ptr<Block> b = std::move(ready_.front());
                 ready_.pop_front();
                 l.unlock();
                 align(*b, w, t);
+                b.reset();  // before the lock is taken: it may be the last to hold a buffer
                 l.lock();
             } else if ((over_ && (sampling_ || ready_.empty())) || (sampling_ && !s && !fetching_ && !parsing_)) {
                 break;
@@ -195,6 +199,7 @@ class Pipeline {
                 single(w, t, r);
             }
         }
+        if (++w.blocks % 16 == 0 || b.load > 8 * LOAD) w.p.slim();  // after each block it would cost some time
         if (form_ == BAM) return;
         std::unique_lock<std::mutex> l(m_);  // text goes out in the order of the reads
         waiting_ += w.out.n;
@@ -219,10 +224,10 @@ class Pipeline {
         if (n && std::fwrite(p, 1, n, text_) != n) die("cannot write " + job_.out);
     }
     void single(Worker& w, int t, const Rec& r) {
-        Aligner& al = w.p.mate(0);
+        const Aligner& al = w.p.mate(0);
         auto& p = w.placed[0];
         p.clear();
-        for (const Segment& s : al.single(r.seq, r.qual)) p.push_back(place(al, ref_.g, al.query(), s));
+        for (const Segment& s : w.p.single(r)) p.push_back(place(al, ref_.g, al.query(), s));
         if (p.empty()) return write(w, t, {&r, 4, nullptr, nullptr, &p});
         for (int turn = 0; turn < 2; ++turn)
             for (const Placed& x : p)
@@ -332,25 +337,38 @@ class Pipeline {
                     sum += bit.back().n;
                 }
             }
-        std::vector<std::vector<Rates1>> rate(bit.size());
-        team_.each(bit.size(), [&](size_t k, int t) {
-            Worker& w = *worker_[size_t(t)];
-            const Bit& x = bit[k];
-            const Rec r = open(all[x.k].b->r[x.side][all[x.k].i], w.text[0]);
-            Aligner& A = w.p.mate(0);
-            A.observe(A.single(r.seq.substr(x.from, x.n), r.qual.empty() ? r.qual : r.qual.substr(x.from, x.n)), rate[k]);
-        });
-        std::vector<Rates1> every;
-        constexpr size_t WINDOWS = 50000;  // more of them change nothing
-        for (auto& x : rate)
-            if (every.size() < WINDOWS) every.insert(every.end(), x.begin(), x.end());
         double spread = 0;
-        const Scale scale = learn_scale(every, team_, &spread);
-        for (auto& w : worker_)
-            for (int i = 0; i < 2; ++i) w->p.mate(i).set_scale(scale);
+        Scale scale;
+        for (const size_t part : {size_t(16), size_t(1)}) {  // a few reads first: with what they tell, the others take less time
+            size_t n = 0;
+            for (size_t have = 0; n < bit.size() && have < sum / part; ++n) have += bit[n].n;
+            std::vector<std::vector<Rates1>> rate(n);
+            std::vector<u8> placed(n);
+            team_.each(n, [&](size_t k, int t) {
+                Worker& w = *worker_[size_t(t)];
+                const Bit& x = bit[k];
+                const Rec r = open(all[x.k].b->r[x.side][all[x.k].i], w.text[0]);
+                Aligner& A = w.p.mate(0);
+                const auto at = A.single(r.seq.substr(x.from, x.n), r.qual.empty() ? r.qual : r.qual.substr(x.from, x.n), false);
+                placed[k] = !at.empty();
+                A.observe(at, rate[k]);
+            });
+            std::vector<Rates1> every;
+            constexpr size_t WINDOWS = 50000;  // more of them change nothing
+            for (auto& x : rate)
+                if (every.size() < WINDOWS) every.insert(every.end(), x.begin(), x.end());
+            scale = learn_scale(every, team_, &spread);
+            const double here = double(std::count(placed.begin(), placed.end(), 1));
+            scale.strange = std::max(0.0, std::round(std::log2((double(n) - here + 1) / (here + 1))));
+            for (auto& w : worker_)
+                for (int i = 0; i < 2; ++i) w->p.mate(i).set_scale(scale);
+        }
         if (b_ && !lib_.d.empty())
             std::fprintf(stderr, "stadia: fragments of %lld bases (%lld to %lld)\n", (long long)lib_.d[lib_.d.size() / 2], (long long)lib_.lo, (long long)lib_.hi);
         std::fprintf(stderr, "stadia: differences from the reference per 1,000 bases: %.2g common to all loci, %.2g between loci\n", 1e3 * scale.base, 1e3 * spread);
+#ifdef STADIA_TUNE
+        std::fprintf(stderr, "stadia: of the announced errors %.2g are mismatches, %.2g gaps; per base %.2g more mismatches, %.2g gaps\n", scale.mis, scale.ind, scale.sub, scale.gap);
+#endif
     }
 
     // ---------------------------------------------------------------- header lines
@@ -414,6 +432,9 @@ public:
             if (!text_) die("cannot write " + job_.out);
         }
         if (form_ == SAM) print(head.data(), head.size());
+#ifdef STADIA_PROFILE
+        Clock::restart();
+#endif
         const double t1 = seconds();
         for (;;) {
             team_.run([&](int t) { work(t); });
@@ -426,9 +447,14 @@ public:
             reads += w->reads;
             bases += w->bases;
         }
+        team_.run([&](int t) { worker_[size_t(t)].reset(); });  // much memory: returning it takes one thread a second
         worker_.clear();
-        if (sorter_) sorter_->finish(head);
-        else {
+        if (sorter_) {
+#if defined(__linux__) && defined(M_MMAP_THRESHOLD)
+            ::mallopt(M_MMAP_THRESHOLD, 1 << 20);  // buffers grow to tens of megabytes now: the heaps of the threads would keep every step
+#endif
+            sorter_->finish(head);
+        } else {
             if (std::fflush(text_)) die("cannot write " + job_.out);
             if (!half.empty()) {
                 if (std::fclose(text_)) die("cannot write " + job_.out);
