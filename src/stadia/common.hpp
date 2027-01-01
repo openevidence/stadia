@@ -23,6 +23,9 @@
 #include <utility>
 #include <vector>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #ifdef STADIA_PROFILE
 #include <x86intrin.h>
@@ -292,4 +295,93 @@ void give_back(V&... v) {
     };
     (one(v), ...);
 }
+
+// Bytes for a large problem. Few need more than a megabyte: such a sheet is lent by a store that all threads share, and goes back
+// at once. Nothing is returned to the system in between, since every processor would have to be told, and all threads would wait.
+class Sheet {
+    static constexpr size_t OWN = size_t(1) << 20, ROOM = size_t(72) << 20;  // only what has been touched takes memory
+    struct Store {
+        std::mutex m;
+        std::vector<std::unique_ptr<i8[]>> free;
+    };
+    static constexpr size_t STORES = 64;  // one for each part of the memory, so that no sheet wanders to where it is far away
+    static std::array<Store, STORES>& stores() {
+        static std::array<Store, STORES> s;
+        return s;
+    }
+    static Store& store() {
+#ifdef __linux__
+        unsigned cpu = 0, node = 0;
+        if (::syscall(SYS_getcpu, &cpu, &node, nullptr) == 0) return stores()[node % STORES];
+#endif
+        return stores()[0];
+    }
+    std::unique_ptr<i8[]> own_, more_;
+    i8* p_ = nullptr;
+    size_t n_ = 0;
+
+public:
+    i8* data() { return p_; }
+    const i8* data() const { return p_; }
+    i8 operator[](size_t i) const { return p_[i]; }
+    size_t size() const { return n_; }
+    void resize(size_t n) {  // what it holds is kept; new bytes hold anything
+        if (n <= n_) return;
+        if (n <= OWN) {
+            own_.reset(new i8[OWN]);
+            p_ = own_.get();
+            n_ = OWN;
+            return;
+        }
+        std::unique_ptr<i8[]> to;
+        if (n <= ROOM) {
+            n = ROOM;
+            Store& s = store();
+            const std::lock_guard<std::mutex> l(s.m);
+            if (!s.free.empty()) {
+                to = std::move(s.free.back());
+                s.free.pop_back();
+            }
+        }
+        if (!to) to.reset(new i8[n]);
+        if (n_) std::memcpy(to.get(), p_, n_);
+        const size_t was = n_;
+        std::swap(to, more_);
+        if (was == ROOM) lend(std::move(to));
+        p_ = more_.get();
+        n_ = n;
+    }
+    void rest() {  // the problem is solved
+        if (!more_) return;
+        if (n_ == ROOM) lend(std::move(more_));
+        more_.reset();
+        p_ = own_.get();
+        n_ = p_ ? OWN : 0;
+    }
+    struct Use {  // until the end of a scope
+        Sheet& t;
+        ~Use() { t.rest(); }
+    };
+    static void clear(Team* team = nullptr) {
+        if (team && team->size() > 1) {
+            team->each(STORES, [&](size_t i, int) {
+                Store& s = stores()[i];
+                const std::lock_guard<std::mutex> l(s.m);
+                s.free.clear();
+            });
+            return;
+        }
+        for (Store& s : stores()) {
+            const std::lock_guard<std::mutex> l(s.m);
+            s.free.clear();
+        }
+    }
+
+private:
+    static void lend(std::unique_ptr<i8[]>&& t) {
+        Store& s = store();
+        const std::lock_guard<std::mutex> l(s.m);
+        s.free.push_back(std::move(t));
+    }
+};
 }  // namespace stadia

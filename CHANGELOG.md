@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0] (2027-01-01)
+Indexes made by 0.3.0 still work.
+
+- **Tandem repeats:** a whole repeat is now aligned at once. Gaining or losing a copy costs what it costs between two people, not what a sequencing error costs, so a long insertion or deletion is shown as one gap instead of several small ones. With Sniffles2, F1 for structural variants of HG002 rises from 0.867 to 0.890 with HiFi reads and from 0.880 to 0.902 with Nanopore reads. The prices are those by which assembled genomes are usually compared, and the benchmark was made that way, so part of the gain may lie in the notation. In a few repeats where two arrangements of copies cost almost the same, reads of one haplotype can now disagree: one of them, at chr21:45.99 Mb, causes the lower indel score of HiFi reads in the medically relevant genes (0.985 instead of 0.990).
+- **Split reads:** the shorter part of a read got a high MAPQ even where the longer part fitted several copies equally well. Of 60,000 simulated reads over a junction, 34 now have a part in the wrong place with MAPQ 20 or more, instead of 201.
+- **Noisy stretches:** some were aligned on a buffer that another attempt had overwritten in the meantime. About 1 in 50,000 Nanopore reads had a worse path because of it.
+- **Large contigs:** two parts of a contig with more than about 50 million unexplained bases between them can now be joined as parts of one alignment.
+- **Centromeres:** a piece that fills an open stretch of a read has to carry as much evidence as any other place. HiFi reads from the centromere of chromosome 4 come apart into fewer short pieces, by a third.
+- **Symmetry:** a reference and its reverse complement give the same alignments in repeats, at the ends of contigs and next to unknown bases. Of 400,000 reads in pairs none differs; of 10,000 Nanopore reads 16 have another `NM` or `AS`, and the same place.
+- **Speed:** kernels for AVX-512, used where the processor has it. Large tables are shared between threads instead of going back to the system each time, which had stopped all threads. 72 billion bases of HiFi reads take 21.6 s with 128 threads instead of 22.8, and 16.8 s with 192 instead of 18.9. With few threads, HiFi reads take up to 12% more processor time than before, because of the work on repeats.
+
 ## [0.3.0] (2027-01-01)
 Indexes made by earlier versions have to be built again.
 

@@ -356,6 +356,9 @@ private:
         if (open && !last && (a_.deeper(Aligner::DEEP) || b_.deeper(Aligner::DEEP))) return false;
         const auto& sel = z.sel;
         double worth[2] = {0, 0};  // of the chosen places, measured like the others
+        std::vector<double> worths[2];  // of all places, as they were weighed: to align one in full changes its worth a little
+        for (int m = 0; m < 2; ++m)
+            for (const Aln& x : C[m]) worths[m].push_back(x.S);
         for (int m = 0; m < 2; ++m)
             if (sel[m] >= 0) {
                 worth[m] = C[m][size_t(sel[m])].S;
@@ -374,12 +377,12 @@ private:
             if (sel[m] < 0) continue;
             const Rival v = rival(C, sel, m, off, worth, unlikes);
             auto seg = std::move(segs[m]);
-            const double gone = Doubt::missing(al[m]->scale(), v.own, v.kb0, 0), same = z.same[m] + besides(z, C, m, off, seg);
+            const double gone = Doubt::missing(al[m]->scale(), v.own, v.kb0, 0), same = z.same[m], total = std::max(same, z.all - besides(z, C, worths, m, off, seg));
             for (auto& s : seg)
                 if (s.main) {
                     // Within this reference the pair of places is certain up to `here`; how much a person's genome
                     // leaves of that is the same law as for long reads (see Doubt and Trust).
-                    const double rest = std::max(0.0, z.all - same), here = rest / z.all, odds = rest / std::max(1.0, same);
+                    const double rest = total - same, here = rest / total, odds = rest / std::max(1.0, same);
                     s.trust.pair = v;
                     s.trust.elsewhere = here;
                     const Scale& sc = al[m]->scale();
@@ -398,13 +401,19 @@ private:
                     }
                     s.err = s.trust.odds() / (1 + s.trust.odds());
                     s.odds = s.trust.mapq_odds();
-                } else {  // another part of the read: the whole read tells whether it belongs here at all
-                    s.trust.elsewhere = s.err;
-                    s.trust.kin = s.err < 1 ? s.err / (1 - s.err) : 1e9;
+                }
+            for (auto& s : seg)
+                if (!s.main) {
+                    // Another part of the read. It is this sure if the main one lies where it is shown. Otherwise any of the n
+                    // places with the same sequence may be the true one. And the whole read tells whether it belongs here at all.
+                    const double n = double(al[m]->copies(s.a)), part = 1 - (1 - s.err) * (1 - (total - same) / total * (1 - 1 / n));
+                    s.trust.elsewhere = part;
+                    s.trust.kin = part < 1 ? part / (1 - part) : 1e9;
                     s.trust.gone = gone;
                     s.err = s.trust.odds() / (1 + s.trust.odds());
                     s.odds = s.trust.mapq_odds();
                 }
+            al[m]->finish(seg);
             R.m[swapped ? 1 - m : m].seg = std::move(seg);
         }
         return !open;
@@ -418,8 +427,8 @@ private:
         double most = 0, scale = 1, cross = 0, sum[2] = {0, 0}, part[2] = {0, 0}, left[2] = {0, 0};  // see share
     };
     // The weight of all states in which mate m lies at its place i.
-    double share(const Sums& z, const std::vector<Aln> (&C)[2], int m, i32 i, double off) const {
-        const auto bits = [&](int k, i32 j) { return C[k][size_t(j)].S - place_; };
+    double share(const Sums& z, const std::vector<double> (&worths)[2], int m, i32 i, double off) const {
+        const auto bits = [&](int k, i32 j) { return worths[k][size_t(j)] - place_; };
         u64 with = 0;
         for (const Facing& f : facing_)
             if ((m ? f.j : f.i) == i) {
@@ -429,9 +438,9 @@ private:
         return (double(with) + double(weight_[m][size_t(i)]) * z.sum[1 - m] * z.cross) * z.scale + (!i && bits(m, 0) > 0 ? z.left[1 - m] : 0) +
                double(fix(bits(m, i) + off + z.part[1 - m] - z.most));
     }
-    // A read that is split lies at several places at once. The states in which mate m lies at one of the others do not speak
-    // against the chosen place, if what they align is what the other segments of the read hold.
-    double besides(const Sums& z, const std::vector<Aln> (&C)[2], int m, double off, const std::vector<Segment>& seg) const {
+    // A read that is split lies at several places at once. The states in which mate m lies at one of the others say nothing
+    // about the chosen place, if what they align is what the other segments of the read hold: they are left out of the sum.
+    double besides(const Sums& z, const std::vector<Aln> (&C)[2], const std::vector<double> (&worths)[2], int m, double off, const std::vector<Segment>& seg) const {
         const Aln& a = C[m][size_t(z.sel[m])];
         if (seg.size() == 1 && !seg[0].joined) return 0;
         double w = 0;
@@ -440,7 +449,7 @@ private:
             if (i32(i) == z.sel[m] || 2 * (std::min(x.q1, a.q1) - std::max(x.q0, a.q0)) >= std::min(x.q1 - x.q0, a.q1 - a.q0)) continue;
             i32 held = 0;
             for (const Segment& s : seg) held += std::max(0, std::min({s.a.q1, x.q1, a.q0}) - std::max(s.a.q0, x.q0)) + std::max(0, std::min(s.a.q1, x.q1) - std::max({s.a.q0, x.q0, a.q1}));
-            if (2 * held >= x.q1 - x.q0) w += share(z, C, m, i32(i), off);
+            if (2 * held >= x.q1 - x.q0) w += share(z, worths, m, i32(i), off);
         }
         return w;
     }

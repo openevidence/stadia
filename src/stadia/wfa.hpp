@@ -7,8 +7,17 @@
 #include <immintrin.h>
 #endif
 namespace stadia {
+#if defined(__x86_64__) && defined(__GNUC__)
+// The processor is asked once; the tests turn it off to compare both ways.
+#ifdef STADIA_PORTABLE
+inline bool wide_vectors = false;
+#else
+inline bool wide_vectors = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+#endif
+#endif
 struct Pen {
     int x, o1, e1, o2, e2;
+    int unit = 1;  // 2: x and the openings are even, the bases odd, and the kernel counts in pairs of them
     bool operator==(const Pen&) const = default;
 };
 
@@ -38,7 +47,8 @@ class Grid {
     typedef u8 U __attribute__((vector_size(W)));  // lanes beyond the band hold anything and may wrap around
     static V add(V a, V b) { return V(U(a) + U(b)); }
     static V sub(V a, V b) { return V(U(a) - U(b)); }
-    std::vector<i8> row_, q_, t_, from_;
+    std::vector<i8> row_, q_, t_;
+    Sheet from_;
     struct Line {
         u32 at;
         i32 st;
@@ -51,7 +61,7 @@ class Grid {
 
 public:
     void slim() {
-        give_back(row_, q_, t_, from_, line_, high_);
+        give_back(row_, q_, t_, line_, high_);
     }
     static constexpr i64 MOST = 64000000;  // cells
     // How far a path that costs less than `bound` can stray from the diagonals between its two ends.
@@ -65,49 +75,95 @@ public:
         const i64 net = std::abs(i64(s.m) - s.n);
         return std::min<i64>(i64(s.n) * s.m, (i64(s.n) + s.m) * ((net + 2 * i64(stray(P, net, bound))) / 2 + 1));
     }
-    // Cheapest path if one costs less than `bound`; otherwise perhaps some path. Returns its penalty, or `bound` if
-    // there is none. Large problems are tried with a small bound first: most paths cost little, and a small bound
+    // Cheapest path if one costs less than `bound`. Returns its penalty, or `bound` if there is none. Large problems are tried with a small bound first: most paths cost little, and a small bound
     // needs a narrow band.
     int global(const View& s, const Pen& P, int bound, Ops& out) {
         const i64 all = cells(s, P, bound);
         int cost = bound;  // more than MOST cells are never looked at: a path that needs them is not found
+        const Sheet::Use use{from_};
+        bool unpacked = false;
         if (all > LARGE) {
             const int net = gap(P, std::abs(i64(s.m) - s.n));
             double more = 128 + (s.n + s.m) / 32;  // how far a bound has lasted tells which one will do
             while (net + more < bound && std::min(all, MOST) * 2 > 3 * cells(s, P, net + int(more))) {
                 const int b = net + int(more);
-                if ((cost = path(s, P, b)) < b) {
+                if ((cost = path(s, P, b, unpacked)) < b) {
                     give(out);
                     return cost;
                 }
+                unpacked = true;
                 more *= std::max(2.0, 1.25 * (s.n + s.m) / (died_ + 1));
             }
         }
-        if (all > MOST) return bound;
-        cost = path(s, P, bound);
+        int last = bound;  // the largest one for which there is room: so the answer does not depend on those tried before
+        if (all > MOST) {
+            last = 0;
+            for (int b = 1 << 28; b; b >>= 1)
+                if (last + b < bound && cells(s, P, last + b) <= MOST) last += b;
+            if (!last) return bound;
+        }
+        cost = path(s, P, last, unpacked);
+        if (cost >= last) return bound;
         give(out);
         return cost;
     }
 
 private:
     static constexpr i64 LARGE = 1 << 15;
-    static constexpr i32 PERIOD = 64, PAD = 80;
+    static constexpr i32 PERIOD = 64, PAD = 288;  // PAD: the widest band of narrow512 reads up to 255 bases before the first one
     // One byte per base, with room on both sides. What lies beyond the ends, and any N, equals nothing on the other side.
     static void unpack(const u64* s, const u64* gone, i32 n, u8 none, bool back, std::vector<i8>& to) {
-        if (to.size() < size_t(n) + 2 * PAD + 8) to.resize(2 * size_t(n) + 2 * PAD + 8);
-        i8* const p = to.data() + PAD;
-        for (i32 i = 0; i < n; i += 8) {
-            const u64 x = s[i >> 5] >> (2 * (i & 31)), y = gone ? gone[i >> 5] >> (2 * (i & 31)) & 0x5555 : 0;
-#ifdef __BMI2__
-            const u64 z = _pdep_u64(x, 0x0303030303030303ULL) | _pdep_u64(y, 0x0303030303030303ULL) * none;
-#else
-            u64 z = 0;
-            for (int k = 0; k < 8; ++k) z |= ((x >> (2 * k) & 3) | (y >> (2 * k) & 1) * none) << (8 * k);
-#endif
-            const u64 w = back ? __builtin_bswap64(z) : z;
-            std::memcpy(back ? p + n - 8 - i : p + i, &w, 8);
+        const bool was_empty = to.empty();
+        if (to.size() < size_t(n) + 2 * PAD + 8) {
+            to.resize(2 * size_t(n) + 2 * PAD + 8);
+            std::memset(to.data(), none, PAD);
+        } else if (was_empty || u8(to[0]) != none) {
+            std::memset(to.data(), none, PAD);
         }
-        std::memset(p - PAD, none, PAD);
+        i8* const p = to.data() + PAD;
+        if (!gone) {
+            i32 i = 0;
+#if defined(__AVX2__) && defined(__BMI2__) && !defined(STADIA_PORTABLE)
+            constexpr u64 M8 = 0x0303030303030303ULL;
+            for (; i + 32 <= n; i += 32) {
+                const u64 x = s[i >> 5];
+                const u64 z0 = _pdep_u64(x, M8), z1 = _pdep_u64(x >> 16, M8),
+                          z2 = _pdep_u64(x >> 32, M8), z3 = _pdep_u64(x >> 48, M8);
+                if (!back) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i),
+                                        _mm256_set_epi64x(i64(z3), i64(z2), i64(z1), i64(z0)));
+                } else {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + n - 32 - i),
+                                        _mm256_set_epi64x(i64(__builtin_bswap64(z0)), i64(__builtin_bswap64(z1)),
+                                                          i64(__builtin_bswap64(z2)), i64(__builtin_bswap64(z3))));
+                }
+            }
+#endif
+            for (; i < n; i += 8) {
+                const u64 x = s[i >> 5] >> (2 * (i & 31));
+#ifdef __BMI2__
+                const u64 z = _pdep_u64(x, 0x0303030303030303ULL);
+#else
+                u64 z = 0;
+                for (int k = 0; k < 8; ++k) z |= (x >> (2 * k) & 3) << (8 * k);
+#endif
+                const u64 w = back ? __builtin_bswap64(z) : z;
+                std::memcpy(back ? p + n - 8 - i : p + i, &w, 8);
+            }
+        } else {
+            for (i32 i = 0; i < n; i += 8) {
+                const u64 x = s[i >> 5] >> (2 * (i & 31)), y = gone[i >> 5] >> (2 * (i & 31)) & 0x5555;
+#ifdef __BMI2__
+                const u64 z = _pdep_u64(x, 0x0303030303030303ULL) | _pdep_u64(y, 0x0303030303030303ULL) * none;
+#else
+                u64 z = 0;
+                for (int k = 0; k < 8; ++k) z |= ((x >> (2 * k) & 3) | (y >> (2 * k) & 1) * none) << (8 * k);
+#endif
+                const u64 w = back ? __builtin_bswap64(z) : z;
+                std::memcpy(back ? p + n - 8 - i : p + i, &w, 8);
+            }
+        }
+        std::memset(p - 8, none, 8);
         std::memset(p + n, none, PAD);
     }
     static V larger(V a, V b) { return a > b ? a : b; }
@@ -137,10 +193,10 @@ private:
     // every other row.
     template <int N>
     int narrow(i32 n, i32 m, const Pen& P, i32 kl) {
-        const bool two = P.o2 <= 100;
-        const int o1 = P.o1, e1 = P.e1 - 1, o2 = two ? P.o2 : P.o1, e2 = two ? P.e2 - 1 : P.e1 - 1;
+        const bool two = P.o2 / P.unit <= 100;
+        const int o1 = P.o1 / P.unit, e1 = (P.e1 - 1) / P.unit, o2 = two ? P.o2 / P.unit : o1, e2 = two ? (P.e2 - 1) / P.unit : e1;
         const auto G = [&](i64 g) { return g ? std::min(o1 + e1 * g, o2 + e2 * g) : 0; };
-        const V HIT = all(2), MISS = all(2 - P.x), Q1 = all(o1), QE1 = all(o1 + e1), Q2 = all(o2), QE2 = all(o2 + e2), Z = V{}, S1 = sub(Z, QE1),
+        const V HIT = all(2 / P.unit), MISS = all((2 - P.x) / P.unit), Q1 = all(o1), QE1 = all(o1 + e1), Q2 = all(o2), QE2 = all(o2 + e2), Z = V{}, S1 = sub(Z, QE1),
                 S2 = sub(Z, QE2), C1 = all(1), C2 = all(2), C3 = all(3), C4 = all(4), F1 = all(8), F2 = all(16), F3 = all(32), F4 = all(64);
         static const auto LANE = [] {
             std::array<i8, 2 * W> a{};
@@ -220,29 +276,390 @@ private:
     void give(Ops& out) const {
         for (size_t k = tmp_.size(); k--;) push(out, tmp_[k].c, tmp_[k].n);
     }
-    int path(const View& s, const Pen& P, int bound) {
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(STADIA_PORTABLE)
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) static __m512i up512(__m512i v, __m512i below) {
+        const __m512i x = _mm512_alignr_epi32(v, below, 12);
+        return _mm512_alignr_epi8(v, x, 15);
+    }
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) static __m512i down512(__m512i v, __m512i above) {
+        const __m512i x = _mm512_alignr_epi32(above, v, 4);
+        return _mm512_alignr_epi8(x, v, 1);
+    }
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) static i8 lane512(__m512i v, int l) {
+        const __m512i q8 = _mm512_permutexvar_epi64(_mm512_set1_epi64(l >> 3), v);
+        const u64 w64 = u64(_mm_cvtsi128_si64(_mm512_castsi512_si128(q8)));
+        return i8(w64 >> (8 * (l & 7)));
+    }
+    template <int N, bool TWO>
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) int narrow512(i32 n, i32 m, i32 K, const Pen& P, i32 kl, int bound) {
+        constexpr int W8 = 64;
+        const int o1 = P.o1 / P.unit, e1 = (P.e1 - 1) / P.unit, o2 = TWO ? P.o2 / P.unit : o1, e2 = TWO ? (P.e2 - 1) / P.unit : e1;
+        const auto G = [&](i64 g) { return g ? (TWO ? std::min(o1 + e1 * g, o2 + e2 * g) : o1 + e1 * g) : 0; };
+        const __m512i HIT = _mm512_set1_epi8(i8(2 / P.unit)), MISS = _mm512_set1_epi8(i8((2 - P.x) / P.unit)),
+                      Q1 = _mm512_set1_epi8(i8(o1)), QE1 = _mm512_set1_epi8(i8(o1 + e1)),
+                      Q2 = _mm512_set1_epi8(i8(o2)), QE2 = _mm512_set1_epi8(i8(o2 + e2)),
+                      Z = _mm512_setzero_si512(), S1 = _mm512_sub_epi8(Z, QE1), S2 = _mm512_sub_epi8(Z, QE2),
+                      C1 = _mm512_set1_epi8(1), C2 = _mm512_set1_epi8(2), C3 = _mm512_set1_epi8(3), C4 = _mm512_set1_epi8(4),
+                      F1 = _mm512_set1_epi8(8), F2 = _mm512_set1_epi8(16), F3 = _mm512_set1_epi8(32), F4 = _mm512_set1_epi8(64);
+        (void)Q2; (void)QE2; (void)S2; (void)C3; (void)C4; (void)F3; (void)F4;
+        const i32 last = n + m - 2;
+        if (from_.size() < size_t(last + 1) * size_t(N * W8)) from_.resize(2 * size_t(last + 1) * size_t(N * W8));
+        i8* D = from_.data();
+        const i8 *const q = q_.data() + PAD, *const t = t_.data() + PAD;
+        __m512i u[N], v[N], x[N], y[N], X[TWO ? N : 1], Y[TWO ? N : 1];
+        for (int k = 0; k < N; ++k) {
+            u[k] = v[k] = x[k] = y[k] = S1;
+            if constexpr (TWO) X[k] = Y[k] = S2;
+        }
+        const bool check_early = last > 2 * PERIOD;
+        const i32 least = TWO ? std::min(P.e1, P.e2) : P.e1;
+        i32 first = 0, prev_ist = 0, due = PERIOD;
+        bool alive_pair = false;
+        for (i32 r = 0; r <= last; ++r, D += N * W8) {
+            const i32 a = r + kl + 1, base = a >> 1;
+            if (a & 1) {
+                for (int k = N; k--;) {
+                    v[k] = up512(v[k], k ? v[k - 1] : S1);
+                    x[k] = up512(x[k], k ? x[k - 1] : S1);
+                    if constexpr (TWO) X[k] = up512(X[k], k ? X[k - 1] : S2);
+                }
+            } else {
+                for (int k = 0; k < N; ++k) {
+                    u[k] = down512(u[k], k + 1 < N ? u[k + 1] : S1);
+                    y[k] = down512(y[k], k + 1 < N ? y[k + 1] : S1);
+                    if constexpr (TWO) Y[k] = down512(Y[k], k + 1 < N ? Y[k + 1] : S2);
+                }
+            }
+            const i32 l0 = -base, l1 = r - base;
+            if ((l0 >= 0 && l0 < N * W8) || (l1 >= 0 && l1 < N * W8)) {
+                const __m512i edge = _mm512_set1_epi8(i8(G(r) - G(i64(r) + 1)));
+                if (l0 >= 0 && l0 < N * W8) {
+                    const __mmask64 m0 = 1ULL << (l0 & 63);
+                    const int k = l0 / W8;
+                    v[k] = _mm512_mask_mov_epi8(v[k], m0, edge);
+                    x[k] = _mm512_mask_mov_epi8(x[k], m0, S1);
+                    if constexpr (TWO) X[k] = _mm512_mask_mov_epi8(X[k], m0, S2);
+                }
+                if (l1 >= 0 && l1 < N * W8) {
+                    const __mmask64 m1 = 1ULL << (l1 & 63);
+                    const int k = l1 / W8;
+                    u[k] = _mm512_mask_mov_epi8(u[k], m1, edge);
+                    y[k] = _mm512_mask_mov_epi8(y[k], m1, S1);
+                    if constexpr (TWO) Y[k] = _mm512_mask_mov_epi8(Y[k], m1, S2);
+                }
+            }
+            const i8 *const qq = q + (n - 1 - r) + base, *const tt = t + base;
+            for (int k = 0; k < N; ++k) {
+                const __mmask64 eq = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(qq + k * W8), _mm512_loadu_si512(tt + k * W8));
+                const __m512i z0 = _mm512_mask_blend_epi8(eq, MISS, HIT);
+                __m512i a1 = _mm512_add_epi8(x[k], v[k]), b1 = _mm512_add_epi8(y[k], u[k]);
+                if constexpr (!TWO) {
+                    const __m512i z = _mm512_max_epi8(_mm512_max_epi8(z0, a1), b1);
+                    const __m512i ou = u[k], z1 = _mm512_sub_epi8(z, Q1);
+                    __m512i d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a1), C2, C1);
+                    d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, z0), d, Z);
+                    u[k] = _mm512_sub_epi8(z, v[k]);
+                    v[k] = _mm512_sub_epi8(z, ou);
+                    a1 = _mm512_max_epi8(_mm512_sub_epi8(a1, z1), Z);
+                    b1 = _mm512_max_epi8(_mm512_sub_epi8(b1, z1), Z);
+                    d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a1, Z), d, F1);
+                    d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b1, Z), d, F2);
+                    x[k] = _mm512_sub_epi8(a1, QE1);
+                    y[k] = _mm512_sub_epi8(b1, QE1);
+                    _mm512_storeu_si512(D + k * W8, d);
+                } else {
+                    __m512i a2 = _mm512_add_epi8(X[k], v[k]), b2 = _mm512_add_epi8(Y[k], u[k]);
+                    const __m512i z = _mm512_max_epi8(_mm512_max_epi8(_mm512_max_epi8(z0, a1), _mm512_max_epi8(b1, a2)), b2);
+                    const __m512i ou = u[k], z1 = _mm512_sub_epi8(z, Q1), z2 = _mm512_sub_epi8(z, Q2);
+                    __m512i d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a2), C4, C3);
+                    d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, b1), d, C2);
+                    d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a1), d, C1);
+                    d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, z0), d, Z);
+                    u[k] = _mm512_sub_epi8(z, v[k]);
+                    v[k] = _mm512_sub_epi8(z, ou);
+                    a1 = _mm512_max_epi8(_mm512_sub_epi8(a1, z1), Z);
+                    b1 = _mm512_max_epi8(_mm512_sub_epi8(b1, z1), Z);
+                    a2 = _mm512_max_epi8(_mm512_sub_epi8(a2, z2), Z);
+                    b2 = _mm512_max_epi8(_mm512_sub_epi8(b2, z2), Z);
+                    d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a1, Z), d, F1);
+                    d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b1, Z), d, F2);
+                    d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a2, Z), d, F3);
+                    d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b2, Z), d, F4);
+                    x[k] = _mm512_sub_epi8(a1, QE1);
+                    y[k] = _mm512_sub_epi8(b1, QE1);
+                    X[k] = _mm512_sub_epi8(a2, QE2);
+                    Y[k] = _mm512_sub_epi8(b2, QE2);
+                    _mm512_storeu_si512(D + k * W8, d);
+                }
+            }
+            if (check_early) {
+                const i32 i_st = std::max({0, r - n + 1, base}), i_en = std::min({m - 1, r, base + N * W8 - 1});
+                const i32 l_st = i_st - base, l_en = i_en - base;
+                if (l_st >= 0 && l_st <= l_en && l_en < N * W8) {
+                    if (r < due) {
+                        const int kb = l_st / W8, lb = l_st & 63;
+                        if (i_st == 0) first = lane512(u[kb], lb) - i32(G(i64(r) + 1));
+                        else if (i_st == prev_ist) first += lane512(v[kb], lb);
+                        else first += lane512(u[kb], lb);
+                    } else {
+                        alignas(64) i8 uu[N * W8], vv[N * W8];
+                        for (int k = 0; k < N; ++k) {
+                            _mm512_store_si512(uu + k * W8, u[k]);
+                            _mm512_store_si512(vv + k * W8, v[k]);
+                        }
+                        first = i_st == 0 ? (uu[l_st] - i32(G(i64(r) + 1)))
+                              : i_st == prev_ist ? (first + vv[l_st])
+                              : (first + uu[l_st]);
+                        if (r == due) alive_pair = false;
+                        const i32 have = bound - r - 2;
+                        i32 at = first;
+                        for (i32 l = l_st; l <= l_en; ++l) {
+                            const i32 k_diag = 2 * (base + l) - r;
+                            if (have + P.unit * at - least * std::abs(K - k_diag) > 0) {
+                                alive_pair = true;
+                                break;
+                            }
+                            if (l < l_en) at += uu[l + 1] - vv[l];
+                        }
+                        if (r > due) {
+                            if (!alive_pair) {
+                                died_ = r;
+                                return bound;
+                            }
+                            due = r + PERIOD;
+                        }
+                    }
+                    prev_ist = i_st;
+                }
+            }
+        }
+        const i8* const all_ = from_.data();
+        return trace(n, m, P, [&](i32 r, i32 i) { return u8(all_[size_t(r) * size_t(N * W8) + size_t(i - ((r + kl + 1) >> 1))]); });
+    }
+    template <bool TWO>
+    __attribute__((target("avx512f,avx512bw,avx512vl"))) int path512(i32 n, i32 m, i32 K, i32 kl, i32 kh, const Pen& P, int bound) {
+        constexpr int W8 = 64, CH = TWO ? 6 : 4;
+        const size_t R = (size_t(m) + 2 * W8 + 127) & ~size_t(63);
+        row_.resize(size_t(2 * CH) * R);
+        line_.resize(size_t(n) + size_t(m));
+        const int o1 = P.o1 / P.unit, e1 = (P.e1 - 1) / P.unit, o2 = TWO ? P.o2 / P.unit : o1, e2 = TWO ? (P.e2 - 1) / P.unit : e1;
+        i8* A[2][CH];
+        for (int a = 0; a < 2; ++a)
+            for (int c = 0; c < CH; ++c)
+                A[a][c] = row_.data() + size_t(CH * a + c) * R + W8;
+        auto G = [&](i64 g) { return g ? (TWO ? std::min(o1 + e1 * g, o2 + e2 * g) : o1 + e1 * g) : 0; };
+        auto edge = [&](i32 k) { return i8(G(k) - G(k + 1)); };
+        const __m512i HIT = _mm512_set1_epi8(i8(2 / P.unit)), MISS = _mm512_set1_epi8(i8((2 - P.x) / P.unit)),
+                      Q1 = _mm512_set1_epi8(i8(o1)), QE1 = _mm512_set1_epi8(i8(o1 + e1)),
+                      Q2 = _mm512_set1_epi8(i8(o2)), QE2 = _mm512_set1_epi8(i8(o2 + e2)),
+                      Z = _mm512_setzero_si512(),
+                      C1 = _mm512_set1_epi8(1), C2 = _mm512_set1_epi8(2), C3 = _mm512_set1_epi8(3), C4 = _mm512_set1_epi8(4),
+                      F1 = _mm512_set1_epi8(8), F2 = _mm512_set1_epi8(16), F3 = _mm512_set1_epi8(32), F4 = _mm512_set1_epi8(64);
+        (void)Q2; (void)QE2; (void)C3; (void)C4; (void)F3; (void)F4;
+        size_t used = 0;
+        const i32 last = n + m - 2, least = TWO ? std::min(P.e1, P.e2) : P.e1;
+        constexpr i32 OFF = 1 << 30;
+        i32 ps = 0, pe = -1, lo = OFF, hi = -OFF, first = 0;
+        bool listed = false;
+        auto survey = [&](i32 r, i32 st, i32 en, const i8* u, const i8* v) __attribute__((target("avx512f,avx512bw,avx512vl"))) {
+            const i32 c = en - st + 1;
+            if (high_.size() < size_t(c)) high_.resize(size_t(c));
+            i32* const h = high_.data();
+            i32 at = first;
+            for (i32 i = 0; i < c - 1; ++i) {
+                h[i] = at;
+                at += u[st + i + 1] - v[st + i];
+            }
+            h[c - 1] = at;
+            const i32 have = bound - r - 2, k0 = 2 * st - r, twice = 2 * least;
+            i32 a = lo, b = hi, i = 0;
+            const __m512i v_have = _mm512_set1_epi32(have), v_least = _mm512_set1_epi32(least),
+                          v_K = _mm512_set1_epi32(K), v_twice = _mm512_set1_epi32(twice),
+                          v_step = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30),
+                          v_zero = _mm512_setzero_si512(), v_unit = _mm512_set1_epi32(P.unit);
+            __m512i va = _mm512_set1_epi32(a), vb = _mm512_set1_epi32(b);
+            for (; i + 16 <= c; i += 16) {
+                const __m512i vk = _mm512_add_epi32(_mm512_set1_epi32(k0 + 2 * i), v_step);
+                const __m512i vh = _mm512_loadu_si512(h + i);
+                const __m512i vdiff = _mm512_abs_epi32(_mm512_sub_epi32(v_K, vk));
+                const __m512i vrest = _mm512_sub_epi32(_mm512_add_epi32(v_have, _mm512_mullo_epi32(v_unit, vh)), _mm512_mullo_epi32(v_least, vdiff));
+                const __mmask16 pos = _mm512_cmpgt_epi32_mask(vrest, v_zero);
+                if (pos) {
+                    const __m512i vx = _mm512_sub_epi32(_mm512_mullo_epi32(v_twice, _mm512_min_epi32(vk, v_K)), vrest);
+                    const __m512i vy = _mm512_add_epi32(_mm512_mullo_epi32(v_twice, _mm512_max_epi32(vk, v_K)), vrest);
+                    va = _mm512_mask_min_epi32(va, pos, va, vx);
+                    vb = _mm512_mask_max_epi32(vb, pos, vb, vy);
+                }
+            }
+            a = std::min(a, _mm512_reduce_min_epi32(va));
+            b = std::max(b, _mm512_reduce_max_epi32(vb));
+            for (; i < c; ++i) {
+                const i32 k = k0 + 2 * i, rest = have + P.unit * h[i] - least * std::abs(K - k),
+                          x = twice * std::min(k, K) - rest, y = twice * std::max(k, K) + rest;
+                a = rest > 0 && x < a ? x : a;
+                b = rest > 0 && y > b ? y : b;
+            }
+            lo = a;
+            hi = b;
+        };
+        i32 due = 0;
+        for (i32 r = 0; r <= last; ++r) {
+            i32 st = std::max({0, r - n + 1, (r + kl + 1) >> 1}), en = std::min({m - 1, r, (r + kh) >> 1});
+            i8 *const *const O = A[(r + 1) & 1], *const *const N = A[r & 1];
+            if (!st) {
+                O[1][-1] = edge(r);
+                O[2][-1] = i8(-o1 - e1);
+                if constexpr (TWO) O[4][-1] = i8(-o2 - e2);
+            } else if (st - 1 < ps || st - 1 > pe) {
+                O[1][st - 1] = O[2][st - 1] = i8(-o1 - e1);
+                if constexpr (TWO) O[4][st - 1] = i8(-o2 - e2);
+            }
+            if (en == r) {
+                O[0][r] = edge(r);
+                O[3][r] = i8(-o1 - e1);
+                if constexpr (TWO) O[5][r] = i8(-o2 - e2);
+            } else if (en > pe) {
+                O[0][en] = O[3][en] = i8(-o1 - e1);
+                if constexpr (TWO) O[5][en] = i8(-o2 - e2);
+            }
+            if (from_.size() < used + size_t(en - st) + 1 + W8)
+                from_.resize(2 * from_.size() + size_t(en - st) + 1 + W8);
+            line_[size_t(r)] = {u32(used), st};
+            i8* const D = from_.data() + used - st;
+            const i8 *const q = q_.data() + PAD + (n - 1 - r), *const t = t_.data() + PAD;
+            for (i32 i = st; i <= en; i += W8) {
+                const __m512i v1 = _mm512_loadu_si512(O[1] + i - 1), x1 = _mm512_loadu_si512(O[2] + i - 1),
+                              u1 = _mm512_loadu_si512(O[0] + i), y1 = _mm512_loadu_si512(O[3] + i);
+                __m512i a = _mm512_add_epi8(x1, v1), b = _mm512_add_epi8(y1, u1);
+                const __mmask64 eq = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(q + i), _mm512_loadu_si512(t + i));
+                __m512i z = _mm512_mask_blend_epi8(eq, MISS, HIT), d = Z;
+                __mmask64 cm = _mm512_cmpgt_epi8_mask(a, z);
+                d = _mm512_mask_mov_epi8(d, cm, C1);
+                z = _mm512_mask_mov_epi8(z, cm, a);
+                cm = _mm512_cmpgt_epi8_mask(b, z);
+                d = _mm512_mask_mov_epi8(d, cm, C2);
+                z = _mm512_mask_mov_epi8(z, cm, b);
+                if constexpr (!TWO) {
+                    _mm512_storeu_si512(N[0] + i, _mm512_sub_epi8(z, v1));
+                    _mm512_storeu_si512(N[1] + i, _mm512_sub_epi8(z, u1));
+                    const __m512i z1 = _mm512_sub_epi8(z, Q1);
+                    a = _mm512_sub_epi8(a, z1);
+                    b = _mm512_sub_epi8(b, z1);
+                    cm = _mm512_cmpgt_epi8_mask(a, Z);
+                    _mm512_storeu_si512(N[2] + i, _mm512_sub_epi8(_mm512_maskz_mov_epi8(cm, a), QE1));
+                    d = _mm512_mask_add_epi8(d, cm, d, F1);
+                    cm = _mm512_cmpgt_epi8_mask(b, Z);
+                    _mm512_storeu_si512(N[3] + i, _mm512_sub_epi8(_mm512_maskz_mov_epi8(cm, b), QE1));
+                    d = _mm512_mask_add_epi8(d, cm, d, F2);
+                    _mm512_storeu_si512(D + i, d);
+                } else {
+                    const __m512i X1 = _mm512_loadu_si512(O[4] + i - 1), Y1 = _mm512_loadu_si512(O[5] + i);
+                    __m512i a2 = _mm512_add_epi8(X1, v1), b2 = _mm512_add_epi8(Y1, u1);
+                    cm = _mm512_cmpgt_epi8_mask(a2, z);
+                    d = _mm512_mask_mov_epi8(d, cm, C3);
+                    z = _mm512_mask_mov_epi8(z, cm, a2);
+                    cm = _mm512_cmpgt_epi8_mask(b2, z);
+                    d = _mm512_mask_mov_epi8(d, cm, C4);
+                    z = _mm512_mask_mov_epi8(z, cm, b2);
+                    _mm512_storeu_si512(N[0] + i, _mm512_sub_epi8(z, v1));
+                    _mm512_storeu_si512(N[1] + i, _mm512_sub_epi8(z, u1));
+                    const __m512i z1 = _mm512_sub_epi8(z, Q1), z2 = _mm512_sub_epi8(z, Q2);
+                    a = _mm512_sub_epi8(a, z1);
+                    b = _mm512_sub_epi8(b, z1);
+                    a2 = _mm512_sub_epi8(a2, z2);
+                    b2 = _mm512_sub_epi8(b2, z2);
+                    cm = _mm512_cmpgt_epi8_mask(a, Z);
+                    _mm512_storeu_si512(N[2] + i, _mm512_sub_epi8(_mm512_maskz_mov_epi8(cm, a), QE1));
+                    d = _mm512_mask_add_epi8(d, cm, d, F1);
+                    cm = _mm512_cmpgt_epi8_mask(b, Z);
+                    _mm512_storeu_si512(N[3] + i, _mm512_sub_epi8(_mm512_maskz_mov_epi8(cm, b), QE1));
+                    d = _mm512_mask_add_epi8(d, cm, d, F2);
+                    cm = _mm512_cmpgt_epi8_mask(a2, Z);
+                    _mm512_storeu_si512(N[4] + i, _mm512_sub_epi8(_mm512_maskz_mov_epi8(cm, a2), QE2));
+                    d = _mm512_mask_add_epi8(d, cm, d, F3);
+                    cm = _mm512_cmpgt_epi8_mask(b2, Z);
+                    _mm512_storeu_si512(N[5] + i, _mm512_sub_epi8(_mm512_maskz_mov_epi8(cm, b2), QE2));
+                    d = _mm512_mask_add_epi8(d, cm, d, F4);
+                    _mm512_storeu_si512(D + i, d);
+                }
+            }
+            if (last > 3 * PERIOD) {
+                first = !st        ? N[0][0] - i32(G(i64(r) + 1))
+                        : st == ps ? first + N[1][st]
+                                   : (listed ? high_[size_t(st - 1 - ps)] : first) + N[0][st];
+                listed = false;
+                if (!r) due = PERIOD;
+                if (r >= due) {
+                    survey(r, st, en, N[0], N[1]);
+                    listed = true;
+                    if (r > due) {
+                        if (lo > hi) {
+                            died_ = r;
+                            return bound;
+                        }
+                        const i32 twice = 2 * least;
+                        kl = std::max(kl, lo >= 0 ? lo / twice : -((-lo + twice - 1) / twice));
+                        kh = std::min(kh, hi >= 0 ? (hi + twice - 1) / twice : -(-hi / twice));
+                        if (kh - kl < 2) {
+                            --kl;
+                            ++kh;
+                        }
+                        lo = OFF;
+                        hi = -OFF;
+                        due = r + std::max(PERIOD, (kh - kl) / 8);
+                    }
+                }
+            }
+            used += size_t(en - st) + 1;
+            ps = st;
+            pe = en;
+        }
+        return trace(n, m, P, [&](i32 r, i32 i) { return u8(from_[line_[size_t(r)].at + size_t(i - line_[size_t(r)].st)]); });
+    }
+#endif
+    int path(const View& s, const Pen& P, int bound, bool already_unpacked = false) {
         const i32 n = s.n, m = s.m, K = m - n, w = stray(P, std::abs(K), bound);
         i32 kl = std::min(0, K) - w, kh = std::max(0, K) + w;
         tmp_.clear();
-        unpack(s.q, s.qn, n, 16, true, q_);  // the query is stored backwards
-        unpack(s.t, s.tn, m, 32, false, t_);
+        if (!already_unpacked) {
+            unpack(s.q, s.qn, n, 16, true, q_);  // the query is stored backwards
+            unpack(s.t, s.tn, m, 32, false, t_);
+        }
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(STADIA_PORTABLE)
+        if (wide_vectors) {
+            const bool two = P.o2 / P.unit <= 100;
+            if (!two) {
+                if (kh - kl <= 2 * 64 - 2) return narrow512<1, false>(n, m, K, P, kl, bound);
+                if (kh - kl <= 4 * 64 - 2) return narrow512<2, false>(n, m, K, P, kl, bound);
+                if (kh - kl <= 6 * 64 - 2) return narrow512<3, false>(n, m, K, P, kl, bound);
+                if (kh - kl <= 8 * 64 - 2) return narrow512<4, false>(n, m, K, P, kl, bound);
+                return path512<false>(n, m, K, kl, kh, P, bound);
+            } else {
+                if (kh - kl <= 2 * 64 - 2) return narrow512<1, true>(n, m, K, P, kl, bound);
+                if (kh - kl <= 4 * 64 - 2) return narrow512<2, true>(n, m, K, P, kl, bound);
+                if (kh - kl <= 6 * 64 - 2) return narrow512<3, true>(n, m, K, P, kl, bound);
+                if (kh - kl <= 8 * 64 - 2) return narrow512<4, true>(n, m, K, P, kl, bound);
+                return path512<true>(n, m, K, kl, kh, P, bound);
+            }
+        }
+#endif
         if (kh - kl <= 2 * W - 2) return narrow<1>(n, m, P, kl);
         if (kh - kl <= 4 * W - 2) return narrow<2>(n, m, P, kl);
         const size_t R = (size_t(m) + 2 * W + 95) & ~size_t(63);
         row_.resize(12 * R);
         line_.resize(size_t(n) + size_t(m));
-        const int o1 = P.o1, e1 = P.e1 - 1, o2 = std::min(P.o2, 1 << 20) > 100 ? P.o1 : P.o2,
-                  e2 = P.o2 > 100 ? P.e1 - 1 : P.e2 - 1;
+        const bool two = P.o2 / P.unit <= 100;
+        const int o1 = P.o1 / P.unit, e1 = (P.e1 - 1) / P.unit, o2 = two ? P.o2 / P.unit : o1, e2 = two ? (P.e2 - 1) / P.unit : e1;
         i8* A[2][6];
         for (int a = 0; a < 2; ++a)
             for (int c = 0; c < 6; ++c)
                 A[a][c] = row_.data() + size_t(6 * a + c) * R + W;  // u v x y x2 y2; index [-1] is the border
         auto G = [&](i64 g) { return g ? std::min(o1 + e1 * g, o2 + e2 * g) : 0; };
         auto edge = [&](i32 k) { return i8(G(k) - G(k + 1)); };  // border: one more base of one gap
-        const V HIT = all(2), MISS = all(2 - P.x), Q1 = all(o1), QE1 = all(o1 + e1), Q2 = all(o2), QE2 = all(o2 + e2),
+        const V HIT = all(2 / P.unit), MISS = all((2 - P.x) / P.unit), Q1 = all(o1), QE1 = all(o1 + e1), Q2 = all(o2), QE2 = all(o2 + e2),
                 Z = V{};
         size_t used = 0;
-        const i32 last = n + m - 2, least = std::min(P.e1, P.o2 > 100 ? P.e1 : P.e2);
+        const i32 last = n + m - 2, least = two ? std::min(P.e1, P.e2) : P.e1;
         constexpr i32 OFF = 1 << 30;
         i32 ps = 0, pe = -1, lo = OFF, hi = -OFF, first = 0;
         bool listed = false;
@@ -263,7 +680,7 @@ private:
             const i32 have = bound - r - 2, k0 = 2 * st - r, twice = 2 * least;
             i32 a = lo, b = hi;  // both in units of what a detour of one diagonal costs, there and back
             for (i32 i = 0; i < c; ++i) {
-                const i32 k = k0 + 2 * i, rest = have + h[i] - least * std::abs(K - k),
+                const i32 k = k0 + 2 * i, rest = have + P.unit * h[i] - least * std::abs(K - k),
                           x = twice * std::min(k, K) - rest, y = twice * std::max(k, K) + rest;
                 a = rest > 0 && x < a ? x : a;
                 b = rest > 0 && y > b ? y : b;
@@ -367,6 +784,419 @@ private:
         }
         return trace(n, m, P, [&](i32 r, i32 i) { return u8(from_[line_[size_t(r)].at + size_t(i - line_[size_t(r)].st)]); });
     }
+public:
+    // The best path from the first corner to the end of the query, wherever in the text that is. It counts what is lost
+    // against a query that matches throughout, 2 bits a base. Returns the loss, or `bound` if no path loses less.
+    int open_end(const View& s, const Pen& P, int bound, Ops& out, i32& used) {
+        const i32 n = s.n, m = s.m, U = P.unit;
+        used = 0;
+        if (n <= 0 || m <= 0 || bound <= 0) return bound;
+        const Sheet::Use use{from_};
+        i32 kh = 0, kl = 0;  // no path that loses less than `bound` gets further away from the first diagonal
+        for (i32 g = 1 << 14; g; g >>= 1) {
+            if (gap(P, kh + g) - (kh + g) < bound) kh += g;
+            if (gap(P, kl + g) + (kl + g) < bound) kl += g;
+        }
+        kl = -std::min(kl, n) - 1;
+        kh = std::min(kh, m) + 1;  // every row keeps a cell
+        if ((i64(n) + std::min(m, n + kh)) * ((kh - kl) / 2 + 1) > MOST) return bound;
+        tmp_.clear();
+        unpack(s.q, s.qn, n, 16, true, q_);
+        unpack(s.t, s.tn, m, 32, false, t_);
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(STADIA_PORTABLE)
+        if (wide_vectors) {
+            if (kh - kl <= 2 * 64 - 2) return narrow_open512<1>(n, m, P, kl, kh, bound, out, used);
+            if (kh - kl <= 4 * 64 - 2) return narrow_open512<2>(n, m, P, kl, kh, bound, out, used);
+            return open_end512(n, m, P, kl, kh, bound, out, used);
+        }
+#endif
+        const size_t R = (size_t(m) + 2 * W + 95) & ~size_t(63);
+        row_.resize(12 * R);
+        const i32 last = std::min(n + m - 2, 2 * n - 2 + kh);
+        line_.resize(size_t(last) + 1);
+        const bool two = P.o2 / U <= 100;
+        const int o1 = P.o1 / U, e1 = (P.e1 - 1) / U, o2 = two ? P.o2 / U : o1, e2 = two ? (P.e2 - 1) / U : e1;
+        i8* A[2][6];
+        for (int a = 0; a < 2; ++a)
+            for (int c = 0; c < 6; ++c) A[a][c] = row_.data() + size_t(6 * a + c) * R + W;
+        const auto G = [&](i64 g) { return g ? std::min(o1 + e1 * g, o2 + e2 * g) : 0; };
+        const auto edge = [&](i32 k) { return i8(G(k) - G(k + 1)); };
+        const V HIT = all(2 / U), MISS = all((2 - P.x) / U), Q1 = all(o1), QE1 = all(o1 + e1), Q2 = all(o2), QE2 = all(o2 + e2), Z = V{};
+        const i32 least = two ? std::min(P.e1, P.e2) : P.e1;
+        size_t used_ = 0;
+        i32 ps = 0, pe = -1, first = 0, best = bound, end = -1, due = PERIOD, lo = 1 << 30, hi = -(1 << 30);
+        bool listed = false;
+        for (i32 r = 0; r <= last; ++r) {
+            i32 st = std::max({0, r - n + 1, (r + kl + 1) >> 1}), en = std::min({m - 1, r, (r + kh) >> 1});
+            if (st > en) break;
+            i8 *const *const O = A[(r + 1) & 1], *const *const N = A[r & 1];
+            if (!st) {
+                O[1][-1] = edge(r);
+                O[2][-1] = i8(-o1 - e1);
+                O[4][-1] = i8(-o2 - e2);
+            } else if (st - 1 < ps || st - 1 > pe) {
+                O[1][st - 1] = O[2][st - 1] = i8(-o1 - e1);
+                O[4][st - 1] = i8(-o2 - e2);
+            }
+            if (en == r) {
+                O[0][r] = edge(r);
+                O[3][r] = i8(-o1 - e1);
+                O[5][r] = i8(-o2 - e2);
+            } else if (en > pe) {
+                O[0][en] = O[3][en] = i8(-o1 - e1);
+                O[5][en] = i8(-o2 - e2);
+            }
+            if (from_.size() < used_ + size_t(en - st) + 1 + W) from_.resize(2 * from_.size() + size_t(en - st) + 1 + W);
+            line_[size_t(r)] = {u32(used_), st};
+            i8* const D = from_.data() + used_ - st;
+            const i8 *const q = q_.data() + PAD + (n - 1 - r), *const t = t_.data() + PAD;
+            for (i32 i = st; i <= en; i += W) {
+                const V v1 = load(O[1] + i - 1), x1 = load(O[2] + i - 1), X1 = load(O[4] + i - 1), u1 = load(O[0] + i), y1 = load(O[3] + i), Y1 = load(O[5] + i);
+                V a = add(x1, v1), b = add(y1, u1), a2 = add(X1, v1), b2 = add(Y1, u1), z = load(q + i) == load(t + i) ? HIT : MISS, d = Z;
+                V c = a > z;
+                d = c ? all(1) : d;
+                z = c ? a : z;
+                c = b > z;
+                d = c ? all(2) : d;
+                z = c ? b : z;
+                c = a2 > z;
+                d = c ? all(3) : d;
+                z = c ? a2 : z;
+                c = b2 > z;
+                d = c ? all(4) : d;
+                z = c ? b2 : z;
+                store(N[0] + i, sub(z, v1));
+                store(N[1] + i, sub(z, u1));
+                const V z1 = sub(z, Q1), z2 = sub(z, Q2);
+                a = sub(a, z1);
+                b = sub(b, z1);
+                a2 = sub(a2, z2);
+                b2 = sub(b2, z2);
+                c = a > Z;
+                store(N[2] + i, sub(a & c, QE1));
+                d |= c & all(8);
+                c = b > Z;
+                store(N[3] + i, sub(b & c, QE1));
+                d |= c & all(16);
+                c = a2 > Z;
+                store(N[4] + i, sub(a2 & c, QE2));
+                d |= c & all(32);
+                c = b2 > Z;
+                store(N[5] + i, sub(b2 & c, QE2));
+                d |= c & all(64);
+                store(D + i, d);
+            }
+            // score of the first cell of the row; from the row of the query's end on, that is the end
+            first = !st        ? N[0][0] - i32(G(i64(r) + 1))
+                    : st == ps ? first + N[1][st]
+                               : (listed ? high_[size_t(st - 1 - ps)] : first) + N[0][st];
+            listed = false;
+            if (r - st == n - 1 && 2 * n - U * first < best) {
+                best = 2 * n - U * first;
+                end = st;
+            }
+            if (r >= due) {  // the band shrinks to what can still lose less than the best end
+                const i32 c = en - st + 1;
+                if (high_.size() < size_t(c)) high_.resize(size_t(c));
+                i32 at = first;
+                for (i32 k = 0; k < c; ++k) {
+                    if (k) at += N[0][st + k] - N[1][st + k - 1];
+                    high_[size_t(k)] = at;
+                    const i32 i = st + k, left = best - (2 * (r - i + 1) - U * at);
+                    if (left <= 0) continue;
+                    lo = std::min(lo, 2 * i - r - left / (least + 1) - 1);
+                    hi = std::max(hi, least > 1 ? 2 * i - r + left / (least - 1) + 1 : m);
+                }
+                listed = true;
+                if (r > due) {  // a match leaps over a row: two of them see every path
+                    if (lo > hi) break;
+                    kl = std::max(kl, lo);
+                    kh = std::min(kh, hi);
+                    if (kh - kl < 2) --kl, ++kh;
+                    lo = 1 << 30;
+                    hi = -(1 << 30);
+                    due = r + std::max(PERIOD, (kh - kl) / 8);
+                }
+            }
+            used_ += size_t(en - st) + 1;
+            ps = st;
+            pe = en;
+        }
+        if (end < 0) return bound;
+        trace(n, end + 1, P, [&](i32 r, i32 i) { return u8(from_[line_[size_t(r)].at + size_t(i - line_[size_t(r)].st)]); });
+        give(out);
+        used = end + 1;
+        return best;
+    }
+
+private:
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(STADIA_PORTABLE)
+    template <int N>
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    int narrow_open512(i32 n, i32 m, const Pen& P, i32 kl, i32 kh, int bound, Ops& out, i32& used) {
+        constexpr int W8 = 64;
+        const int U = P.unit;
+        const bool two = P.o2 / U <= 100;
+        const int o1 = P.o1 / U, e1 = (P.e1 - 1) / U, o2 = two ? P.o2 / U : o1, e2 = two ? (P.e2 - 1) / U : e1;
+        const i32 least = two ? std::min(P.e1, P.e2) : P.e1;
+        const auto G = [&](i64 g) { return g ? std::min(o1 + e1 * g, o2 + e2 * g) : 0; };
+        const __m512i HIT = _mm512_set1_epi8(i8(2 / U)), MISS = _mm512_set1_epi8(i8((2 - P.x) / U)),
+                      Q1 = _mm512_set1_epi8(i8(o1)), QE1 = _mm512_set1_epi8(i8(o1 + e1)),
+                      Q2 = _mm512_set1_epi8(i8(o2)), QE2 = _mm512_set1_epi8(i8(o2 + e2)),
+                      Z = _mm512_setzero_si512(), S1 = _mm512_sub_epi8(Z, QE1), S2 = _mm512_sub_epi8(Z, QE2),
+                      C1 = _mm512_set1_epi8(1), C2 = _mm512_set1_epi8(2), C3 = _mm512_set1_epi8(3), C4 = _mm512_set1_epi8(4),
+                      F1 = _mm512_set1_epi8(8), F2 = _mm512_set1_epi8(16), F3 = _mm512_set1_epi8(32), F4 = _mm512_set1_epi8(64);
+        const i32 last = std::min(n + m - 2, 2 * n - 2 + kh);
+        if (from_.size() < size_t(last + 1) * size_t(N * W8)) from_.resize(2 * size_t(last + 1) * size_t(N * W8));
+        i8* D = from_.data();
+        const i8 *const q = q_.data() + PAD, *const t = t_.data() + PAD;
+        __m512i u[N], v[N], x[N], y[N], X[N], Y[N];
+        for (int k = 0; k < N; ++k) {
+            u[k] = v[k] = x[k] = y[k] = S1;
+            X[k] = Y[k] = S2;
+        }
+        i32 first = 0, prev_ist = -1, best = bound, end = -1, due = PERIOD;
+        bool alive_pair = false;
+        for (i32 r = 0; r <= last; ++r, D += N * W8) {
+            const i32 a = r + kl + 1, base = a >> 1;
+            const i32 i_st = std::max({0, r - n + 1, base}), i_en = std::min({m - 1, r, (r + kh) >> 1, base + N * W8 - 1});
+            if (i_st > i_en) break;
+            if (a & 1) {
+                for (int k = N; k--;) {
+                    v[k] = up512(v[k], k ? v[k - 1] : S1);
+                    x[k] = up512(x[k], k ? x[k - 1] : S1);
+                    X[k] = up512(X[k], k ? X[k - 1] : S2);
+                }
+            } else {
+                for (int k = 0; k < N; ++k) {
+                    u[k] = down512(u[k], k + 1 < N ? u[k + 1] : S1);
+                    y[k] = down512(y[k], k + 1 < N ? y[k + 1] : S1);
+                    Y[k] = down512(Y[k], k + 1 < N ? Y[k + 1] : S2);
+                }
+            }
+            const i32 l0 = -base, l1 = r - base;
+            if ((l0 >= 0 && l0 < N * W8) || (l1 >= 0 && l1 < N * W8)) {
+                const __m512i edge = _mm512_set1_epi8(i8(G(r) - G(i64(r) + 1)));
+                if (l0 >= 0 && l0 < N * W8) {
+                    const __mmask64 m0 = 1ULL << (l0 & 63);
+                    const int k = l0 / W8;
+                    v[k] = _mm512_mask_mov_epi8(v[k], m0, edge);
+                    x[k] = _mm512_mask_mov_epi8(x[k], m0, S1);
+                    X[k] = _mm512_mask_mov_epi8(X[k], m0, S2);
+                }
+                if (l1 >= 0 && l1 < N * W8) {
+                    const __mmask64 m1 = 1ULL << (l1 & 63);
+                    const int k = l1 / W8;
+                    u[k] = _mm512_mask_mov_epi8(u[k], m1, edge);
+                    y[k] = _mm512_mask_mov_epi8(y[k], m1, S1);
+                    Y[k] = _mm512_mask_mov_epi8(Y[k], m1, S2);
+                }
+            }
+            const i8 *const qq = q + (n - 1 - r) + base, *const tt = t + base;
+            for (int k = 0; k < N; ++k) {
+                const __mmask64 eq = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(qq + k * W8), _mm512_loadu_si512(tt + k * W8));
+                const __m512i z0 = _mm512_mask_blend_epi8(eq, MISS, HIT);
+                __m512i a1 = _mm512_add_epi8(x[k], v[k]), b1 = _mm512_add_epi8(y[k], u[k]),
+                        a2 = _mm512_add_epi8(X[k], v[k]), b2 = _mm512_add_epi8(Y[k], u[k]);
+                const __m512i z = _mm512_max_epi8(_mm512_max_epi8(_mm512_max_epi8(z0, a1), _mm512_max_epi8(b1, a2)), b2);
+                const __m512i ou = u[k], z1 = _mm512_sub_epi8(z, Q1), z2 = _mm512_sub_epi8(z, Q2);
+                __m512i d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a2), C4, C3);
+                d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, b1), d, C2);
+                d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a1), d, C1);
+                d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, z0), d, Z);
+                u[k] = _mm512_sub_epi8(z, v[k]);
+                v[k] = _mm512_sub_epi8(z, ou);
+                a1 = _mm512_max_epi8(_mm512_sub_epi8(a1, z1), Z);
+                b1 = _mm512_max_epi8(_mm512_sub_epi8(b1, z1), Z);
+                a2 = _mm512_max_epi8(_mm512_sub_epi8(a2, z2), Z);
+                b2 = _mm512_max_epi8(_mm512_sub_epi8(b2, z2), Z);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a1, Z), d, F1);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b1, Z), d, F2);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a2, Z), d, F3);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b2, Z), d, F4);
+                x[k] = _mm512_sub_epi8(a1, QE1);
+                y[k] = _mm512_sub_epi8(b1, QE1);
+                X[k] = _mm512_sub_epi8(a2, QE2);
+                Y[k] = _mm512_sub_epi8(b2, QE2);
+                _mm512_storeu_si512(D + k * W8, d);
+            }
+            const i32 l_st = i_st - base, l_en = i_en - base;
+            alignas(64) i8 uu[N * W8], vv[N * W8];
+            if (r < due) {
+                const int kb = l_st / W8;
+                _mm512_store_si512(uu + kb * W8, u[kb]);
+                if (i_st == 0) first = uu[l_st] - i32(G(i64(r) + 1));
+                else if (i_st == prev_ist) {
+                    _mm512_store_si512(vv + kb * W8, v[kb]);
+                    first += vv[l_st];
+                } else {
+                    first += uu[l_st];
+                }
+                if (r - i_st == n - 1 && 2 * n - U * first < best) {
+                    best = 2 * n - U * first;
+                    end = i_st;
+                }
+            } else {
+                for (int k = 0; k < N; ++k) {
+                    _mm512_store_si512(uu + k * W8, u[k]);
+                    _mm512_store_si512(vv + k * W8, v[k]);
+                }
+                first = i_st == 0 ? (uu[l_st] - i32(G(i64(r) + 1)))
+                      : i_st == prev_ist ? (first + vv[l_st])
+                      : (first + uu[l_st]);
+                if (r - i_st == n - 1 && 2 * n - U * first < best) {
+                    best = 2 * n - U * first;
+                    end = i_st;
+                }
+                if (r == due) alive_pair = false;
+                i32 at = first;
+                for (i32 l = l_st; l <= l_en; ++l) {
+                    const i32 i_col = base + l, left = best - (2 * (r - i_col + 1) - U * at);
+                    if (left > 0) {
+                        // and the last base of the read has to be within reach from here
+                        const i32 lo_k = 2 * i_col - r - left / (least + 1) - 1;
+                        if (lo_k <= kh) {
+                            alive_pair = true;
+                            break;
+                        }
+                    }
+                    if (l < l_en) at += uu[l + 1] - vv[l];
+                }
+                if (r > due) {
+                    if (!alive_pair) break;
+                    due = r + PERIOD;
+                }
+            }
+            prev_ist = i_st;
+        }
+        if (end < 0) return bound;
+        const i8* const all_ = from_.data();
+        trace(n, end + 1, P, [&](i32 r, i32 i) { return u8(all_[size_t(r) * size_t(N * W8) + size_t(i - ((r + kl + 1) >> 1))]); });
+        give(out);
+        used = end + 1;
+        return best;
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    int open_end512(i32 n, i32 m, const Pen& P, i32 kl, i32 kh, int bound, Ops& out, i32& used) {
+        constexpr int W8 = 64;
+        const int U = P.unit;
+        const size_t R = (size_t(m) + 2 * W8 + 127) & ~size_t(63);
+        row_.resize(12 * R);
+        const i32 last = std::min(n + m - 2, 2 * n - 2 + kh);
+        line_.resize(size_t(last) + 1);
+        const bool two = P.o2 / U <= 100;
+        const int o1 = P.o1 / U, e1 = (P.e1 - 1) / U, o2 = two ? P.o2 / U : o1, e2 = two ? (P.e2 - 1) / U : e1;
+        i8* A[2][6];
+        for (int a = 0; a < 2; ++a)
+            for (int c = 0; c < 6; ++c) A[a][c] = row_.data() + size_t(6 * a + c) * R + W8;
+        const auto G = [&](i64 g) { return g ? std::min(o1 + e1 * g, o2 + e2 * g) : 0; };
+        const auto edge = [&](i32 k) { return i8(G(k) - G(k + 1)); };
+        const __m512i HIT = _mm512_set1_epi8(i8(2 / U)), MISS = _mm512_set1_epi8(i8((2 - P.x) / U)),
+                      Q1 = _mm512_set1_epi8(i8(o1)), QE1 = _mm512_set1_epi8(i8(o1 + e1)),
+                      Q2 = _mm512_set1_epi8(i8(o2)), QE2 = _mm512_set1_epi8(i8(o2 + e2)),
+                      Z = _mm512_setzero_si512(),
+                      C1 = _mm512_set1_epi8(1), C2 = _mm512_set1_epi8(2), C3 = _mm512_set1_epi8(3), C4 = _mm512_set1_epi8(4),
+                      F1 = _mm512_set1_epi8(8), F2 = _mm512_set1_epi8(16), F3 = _mm512_set1_epi8(32), F4 = _mm512_set1_epi8(64);
+        const i32 least = two ? std::min(P.e1, P.e2) : P.e1;
+        size_t used_ = 0;
+        i32 ps = 0, pe = -1, first = 0, best = bound, end = -1, due = PERIOD, lo = 1 << 30, hi = -(1 << 30);
+        bool listed = false;
+        for (i32 r = 0; r <= last; ++r) {
+            i32 st = std::max({0, r - n + 1, (r + kl + 1) >> 1}), en = std::min({m - 1, r, (r + kh) >> 1});
+            if (st > en) break;
+            i8 *const *const O = A[(r + 1) & 1], *const *const N = A[r & 1];
+            if (!st) {
+                O[1][-1] = edge(r);
+                O[2][-1] = i8(-o1 - e1);
+                O[4][-1] = i8(-o2 - e2);
+            } else if (st - 1 < ps || st - 1 > pe) {
+                O[1][st - 1] = O[2][st - 1] = i8(-o1 - e1);
+                O[4][st - 1] = i8(-o2 - e2);
+            }
+            if (en == r) {
+                O[0][r] = edge(r);
+                O[3][r] = i8(-o1 - e1);
+                O[5][r] = i8(-o2 - e2);
+            } else if (en > pe) {
+                O[0][en] = O[3][en] = i8(-o1 - e1);
+                O[5][en] = i8(-o2 - e2);
+            }
+            if (from_.size() < used_ + size_t(en - st) + 1 + W8) from_.resize(2 * from_.size() + size_t(en - st) + 1 + W8);
+            line_[size_t(r)] = {u32(used_), st};
+            i8* const D = from_.data() + used_ - st;
+            const i8 *const q = q_.data() + PAD + (n - 1 - r), *const t = t_.data() + PAD;
+            for (i32 i = st; i <= en; i += W8) {
+                const __m512i v1 = _mm512_loadu_si512(O[1] + i - 1), x1 = _mm512_loadu_si512(O[2] + i - 1), X1 = _mm512_loadu_si512(O[4] + i - 1),
+                              u1 = _mm512_loadu_si512(O[0] + i), y1 = _mm512_loadu_si512(O[3] + i), Y1 = _mm512_loadu_si512(O[5] + i);
+                const __mmask64 eq = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(q + i), _mm512_loadu_si512(t + i));
+                const __m512i z0 = _mm512_mask_blend_epi8(eq, MISS, HIT);
+                __m512i a1 = _mm512_add_epi8(x1, v1), b1 = _mm512_add_epi8(y1, u1),
+                        a2 = _mm512_add_epi8(X1, v1), b2 = _mm512_add_epi8(Y1, u1);
+                const __m512i z = _mm512_max_epi8(_mm512_max_epi8(_mm512_max_epi8(z0, a1), _mm512_max_epi8(b1, a2)), b2);
+                __m512i d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a2), C4, C3);
+                d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, b1), d, C2);
+                d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, a1), d, C1);
+                d = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(z, z0), d, Z);
+                _mm512_storeu_si512(N[0] + i, _mm512_sub_epi8(z, v1));
+                _mm512_storeu_si512(N[1] + i, _mm512_sub_epi8(z, u1));
+                const __m512i z1 = _mm512_sub_epi8(z, Q1), z2 = _mm512_sub_epi8(z, Q2);
+                a1 = _mm512_max_epi8(_mm512_sub_epi8(a1, z1), Z);
+                b1 = _mm512_max_epi8(_mm512_sub_epi8(b1, z1), Z);
+                a2 = _mm512_max_epi8(_mm512_sub_epi8(a2, z2), Z);
+                b2 = _mm512_max_epi8(_mm512_sub_epi8(b2, z2), Z);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a1, Z), d, F1);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b1, Z), d, F2);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(a2, Z), d, F3);
+                d = _mm512_mask_add_epi8(d, _mm512_cmpgt_epi8_mask(b2, Z), d, F4);
+                _mm512_storeu_si512(N[2] + i, _mm512_sub_epi8(a1, QE1));
+                _mm512_storeu_si512(N[3] + i, _mm512_sub_epi8(b1, QE1));
+                _mm512_storeu_si512(N[4] + i, _mm512_sub_epi8(a2, QE2));
+                _mm512_storeu_si512(N[5] + i, _mm512_sub_epi8(b2, QE2));
+                _mm512_storeu_si512(D + i, d);
+            }
+            first = !st        ? N[0][0] - i32(G(i64(r) + 1))
+                    : st == ps ? first + N[1][st]
+                               : (listed ? high_[size_t(st - 1 - ps)] : first) + N[0][st];
+            listed = false;
+            if (r - st == n - 1 && 2 * n - U * first < best) {
+                best = 2 * n - U * first;
+                end = st;
+            }
+            if (r >= due) {
+                const i32 c = en - st + 1;
+                if (high_.size() < size_t(c)) high_.resize(size_t(c));
+                i32 at = first;
+                for (i32 k = 0; k < c; ++k) {
+                    if (k) at += N[0][st + k] - N[1][st + k - 1];
+                    high_[size_t(k)] = at;
+                    const i32 i = st + k, left = best - (2 * (r - i + 1) - U * at);
+                    if (left <= 0) continue;
+                    lo = std::min(lo, 2 * i - r - left / (least + 1) - 1);
+                    hi = std::max(hi, least > 1 ? 2 * i - r + left / (least - 1) + 1 : m);
+                }
+                listed = true;
+                if (r > due) {
+                    if (lo > hi) break;
+                    kl = std::max(kl, lo);
+                    kh = std::min(kh, hi);
+                    if (kh - kl < 2) --kl, ++kh;
+                    lo = 1 << 30;
+                    hi = -(1 << 30);
+                    due = r + std::max(PERIOD, (kh - kl) / 8);
+                }
+            }
+            used_ += size_t(en - st) + 1;
+            ps = st;
+            pe = en;
+        }
+        if (end < 0) return bound;
+        trace(n, end + 1, P, [&](i32 r, i32 i) { return u8(from_[line_[size_t(r)].at + size_t(i - line_[size_t(r)].st)]); });
+        give(out);
+        used = end + 1;
+        return best;
+    }
+#endif
     // The path from its end to its start; at(r, i): what has been noted for text base i in row r. Returns its penalty.
     template <class At>
     int trace(i32 n, i32 m, const Pen& P, At at) {
@@ -455,7 +1285,7 @@ class Reach {
         return std::max(a[0], a[1]);
     }
     std::vector<i16> row_, q_, t_;
-    std::vector<i8> from_;
+    Sheet from_;
     struct Line {
         u32 at;
         i32 lo;
@@ -465,7 +1295,7 @@ class Reach {
 
 public:
     void slim() {
-        give_back(row_, q_, t_, from_, line_, near_q_, near_t_);
+        give_back(row_, q_, t_, line_, near_q_, near_t_);
     }
     struct Ext {
         i64 score = 0;
@@ -475,6 +1305,7 @@ public:
     static constexpr i32 MOST = 7900;  // bases of the query, so that no score leaves its 16 bits
     // Only results better than `floor` are of interest.
     Ext extend(const View& s, const Pen& P, int clip, int drop, i64 floor, Ops& out) {
+        const Sheet::Use use{from_};
         i32 skip = 0;  // what matches from the start on belongs to every best path
         for (const i32 L = std::min(s.n, s.m); skip < L;) {
             u64 x = get32(s.q, skip) ^ get32(s.t, skip);
@@ -628,6 +1459,219 @@ private:
     struct Rows {
         C h1[N], h2[N], E[N], F[N];
     };
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__AVX2__) && !defined(STADIA_PORTABLE)
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool rows512_1(Run& z, Rows<1>& state) {
+        const Fixed& K = fixed_;
+        constexpr int ALL = L;
+        const i8 *const q = near_q_.data() + 3 * L, *const t = near_t_.data() + 3 * L;
+        const i32 n = z.n, m = z.m;
+        const auto fit = [](i64 x) __attribute__((target("avx512f,avx512bw,avx512vl"))) { return int(std::clamp<i64>(x, -128, 127)); };
+        const __m256i NONE = _mm256_set1_epi8(-128);
+        const __m256i v_more = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.more));
+        const __m256i v_open = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.open));
+        const __m256i v_hit  = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.hit));
+        const __m256i v_miss = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.miss));
+        const __m256i v_step = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.step));
+        const __m256i v_beh  = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.behind));
+        const __m256i v_bef  = _mm256_load_si256(reinterpret_cast<const __m256i*>(K.before));
+        const __m256i v_o0   = _mm256_set1_epi8(1), v_o1 = _mm256_set1_epi8(2), v_o2 = _mm256_set1_epi8(4), v_o3 = _mm256_set1_epi8(8);
+        __m256i h1 = __m256i(state.h1[0]), h2 = __m256i(state.h2[0]), E = __m256i(state.E[0]), F = __m256i(state.F[0]);
+        auto rise1 = [&](__m256i v) __attribute__((target("avx512f,avx512bw,avx512vl"))) { return _mm256_alignr_epi8(v, _mm256_permute2x128_si256(NONE, v, 0x21), 15); };
+        auto sink1 = [&](__m256i v) __attribute__((target("avx512f,avx512bw,avx512vl"))) { return _mm256_alignr_epi8(_mm256_permute2x128_si256(v, NONE, 0x21), v, 1); };
+        i32 lo = z.lo, hi = z.hi, lo2 = z.lo2, hi2 = z.hi2, side = z.side, off = z.off, best = z.top.s, fin = z.fin, room = 0;
+        i8* D = nullptr;
+        Line* line = nullptr;
+        size_t used = z.used;
+        for (i32 r = z.r; r <= n + m; ++r) {
+            const i32 a = std::max(std::min(lo, lo2 + 1), r - n), b = std::min({std::max(hi, hi2) + 1, m, r});
+            if (a > b) break;
+            if (b - a >= ALL) [[unlikely]] {
+                state.h1[0] = C(h1); state.h2[0] = C(h2); state.E[0] = C(E); state.F[0] = C(F);
+                z.r = r; z.lo = lo; z.hi = hi; z.lo2 = lo2; z.hi2 = hi2;
+                z.side = side; z.off = off; z.fin = fin; z.used = used;
+                return false;
+            }
+            i32 first = (r >> 1) + side;
+            if (a < first || b >= first + ALL) [[unlikely]] {
+                for (; a < first; --side, --first) { h1 = rise1(h1); h2 = rise1(h2); E = rise1(E); F = rise1(F); }
+                for (; b >= first + ALL; ++side, ++first) { h1 = sink1(h1); h2 = sink1(h2); E = sink1(E); F = sink1(F); }
+            }
+            if (z.qe < r - a || z.te < b || r >= room) [[unlikely]] {
+                lay(z.s.q, z.s.qn, z.skip, n, r - a + 32, z.qe, near_q_.data() + 3 * L, true);
+                lay(z.s.t, z.s.tn, z.skip, m, b + 32, z.te, near_t_.data() + 3 * L, false);
+                if (r >= room) {
+                    room = r + 128;
+                    if (from_.size() < used + 128 * ALL) from_.resize(2 * (used + 128 * ALL));
+                    if (line_.size() < size_t(room)) line_.resize(2 * size_t(room));
+                    D = from_.data(); line = line_.data();
+                }
+            }
+            line[r] = {u32(used), first};
+            __m256i over = h1, left = h1;
+            if (r & 1) { left = rise1(left); F = rise1(F); }
+            else { over = sink1(over); E = sink1(E); }
+            const i8 *const qq = q + (n - r) + first, *const tt = t - 1 + first;
+            const __m256i e0 = _mm256_adds_epi8(E, v_more), e1 = _mm256_adds_epi8(over, v_open);
+            const __m256i f0 = _mm256_adds_epi8(F, v_more), f1 = _mm256_adds_epi8(left, v_open);
+            const __m256i ie = _mm256_max_epi8(e0, e1), iff = _mm256_max_epi8(f0, f1);
+            const __mmask32 eq_m = _mm256_cmpeq_epi8_mask(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qq)),
+                                                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tt)));
+            const __m256i z0 = _mm256_adds_epi8(h2, _mm256_mask_blend_epi8(eq_m, v_miss, v_hit));
+            const __m256i z1 = _mm256_max_epi8(z0, iff), z2 = _mm256_max_epi8(z1, ie);
+            __m256i d = _mm256_maskz_mov_epi8(_mm256_cmpgt_epi8_mask(iff, z0), v_o1);
+            d = _mm256_mask_mov_epi8(d, _mm256_cmpgt_epi8_mask(ie, z1), v_o0);
+            d = _mm256_or_si256(d, _mm256_maskz_mov_epi8(_mm256_cmpgt_epi8_mask(e0, e1), v_o2));
+            d = _mm256_or_si256(d, _mm256_maskz_mov_epi8(_mm256_cmpgt_epi8_mask(f0, f1), v_o3));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(D + used), d);
+            const u32 in_m = (~0U << (a - first)) & (~0U >> (31 - (b - first)));
+            h2 = h1;
+            h1 = _mm256_mask_blend_epi8(in_m, NONE, z2);
+            E  = _mm256_mask_blend_epi8(in_m, NONE, ie);
+            F  = _mm256_mask_blend_epi8(in_m, NONE, iff);
+            const u32 more = u32(_mm256_cmpgt_epi8_mask(h1, _mm256_set1_epi8(i8(best - off))));
+            used += ALL;
+            if (more) {
+                __m128i m128 = _mm_max_epi8(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1));
+                m128 = _mm_max_epi8(m128, _mm_srli_si128(m128, 8));
+                m128 = _mm_max_epi8(m128, _mm_srli_si128(m128, 4));
+                m128 = _mm_max_epi8(m128, _mm_srli_si128(m128, 2));
+                m128 = _mm_max_epi8(m128, _mm_srli_si128(m128, 1));
+                const int most = i8(_mm_cvtsi128_si32(m128));
+                const int at = std::countr_zero(u32(_mm256_cmpeq_epi8_mask(h1, _mm256_set1_epi8(i8(most)))));
+                best = most + off;
+                z.top = {best, r, first + at};
+                fin = std::max(fin, best - z.clip);
+            }
+            if (r - n == a) [[unlikely]] {
+                alignas(32) i8 v[ALL];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(v), h1);
+                if (const i32 x = v[a - first]; x > -128 && x + off > z.end.s) z.end = {x + off, r, a};
+                fin = std::max(fin, z.end.s);
+                if (z.end.s >= 2 * n) break;
+            }
+            const __m256i low = _mm256_set1_epi8(i8(best - z.drop - off));
+            const __m256i ahead = _mm256_set1_epi8(i8(fit(i64(fin) - off - 2 * i64(n - r + first) - 2 * (2 * L - 1))));
+            const __m256i after = _mm256_set1_epi8(i8(fit(i64(fin) - off - 2 * i64(m - first))));
+            const __m256i need = _mm256_max_epi8(low, _mm256_max_epi8(_mm256_adds_epi8(ahead, v_beh), _mm256_adds_epi8(after, v_bef)));
+            const u32 live = u32(_mm256_cmpge_epi8_mask(h1, need)) & in_m;
+            lo2 = lo; hi2 = hi;
+            lo = live ? first + std::countr_zero(live) : OFF;
+            hi = live ? first + 31 - std::countl_zero(live) : -OFF;
+            if (best - off > HIGH + 10) {
+                h1 = _mm256_adds_epi8(h1, v_step); h2 = _mm256_adds_epi8(h2, v_step);
+                E = _mm256_adds_epi8(E, v_step); F = _mm256_adds_epi8(F, v_step);
+                off += STEP;
+            }
+        }
+        return true;
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    bool rows512_2(Run& z, const Rows<2>& state) {
+        const Fixed& K = fixed_;
+        constexpr int ALL = 2 * L;
+        const i8 *const q = near_q_.data() + 3 * L, *const t = near_t_.data() + 3 * L;
+        const i32 n = z.n, m = z.m;
+        const auto fit = [](i64 x) __attribute__((target("avx512f,avx512bw,avx512vl"))) { return int(std::clamp<i64>(x, -128, 127)); };
+        const __m512i NONE = _mm512_set1_epi8(-128);
+        const __m512i v_more = _mm512_set1_epi8(K.more[0]);
+        const __m512i v_open = _mm512_set1_epi8(K.open[0]);
+        const __m512i v_hit  = _mm512_set1_epi8(K.hit[0]);
+        const __m512i v_miss = _mm512_set1_epi8(K.miss[0]);
+        const __m512i v_step = _mm512_set1_epi8(K.step[0]);
+        const __m512i v_beh  = _mm512_loadu_si512(K.behind);
+        const __m512i v_bef  = _mm512_loadu_si512(K.before);
+        const __m512i v_o0   = _mm512_set1_epi8(1), v_o1 = _mm512_set1_epi8(2), v_o2 = _mm512_set1_epi8(4), v_o3 = _mm512_set1_epi8(8);
+        __m512i h1 = _mm512_loadu_si512(state.h1), h2 = _mm512_loadu_si512(state.h2),
+                E  = _mm512_loadu_si512(state.E),  F  = _mm512_loadu_si512(state.F);
+        auto rise2 = [&](__m512i v) __attribute__((target("avx512f,avx512bw,avx512vl"))) { return _mm512_alignr_epi8(v, _mm512_alignr_epi32(v, NONE, 12), 15); };
+        auto sink2 = [&](__m512i v) __attribute__((target("avx512f,avx512bw,avx512vl"))) { return _mm512_alignr_epi8(_mm512_alignr_epi32(NONE, v, 4), v, 1); };
+        i32 lo = z.lo, hi = z.hi, lo2 = z.lo2, hi2 = z.hi2, side = z.side, off = z.off, best = z.top.s, fin = z.fin, room = 0;
+        i8* D = nullptr;
+        Line* line = nullptr;
+        size_t used = z.used;
+        for (i32 r = z.r; r <= n + m; ++r) {
+            const i32 a = std::max(std::min(lo, lo2 + 1), r - n), b = std::min({std::max(hi, hi2) + 1, m, r});
+            if (a > b) break;
+            if (b - a >= ALL) [[unlikely]] {
+                z.r = r; z.lo = lo; z.hi = hi; z.lo2 = lo2; z.hi2 = hi2;
+                z.side = side; z.off = off; z.fin = fin; z.used = used;
+                return false;
+            }
+            i32 first = (r >> 1) + side;
+            if (a < first || b >= first + ALL) [[unlikely]] {
+                for (; a < first; --side, --first) { h1 = rise2(h1); h2 = rise2(h2); E = rise2(E); F = rise2(F); }
+                for (; b >= first + ALL; ++side, ++first) { h1 = sink2(h1); h2 = sink2(h2); E = sink2(E); F = sink2(F); }
+            }
+            if (z.qe < r - a || z.te < b || r >= room) [[unlikely]] {
+                lay(z.s.q, z.s.qn, z.skip, n, r - a + 32, z.qe, near_q_.data() + 3 * L, true);
+                lay(z.s.t, z.s.tn, z.skip, m, b + 32, z.te, near_t_.data() + 3 * L, false);
+                if (r >= room) {
+                    room = r + 128;
+                    if (from_.size() < used + 128 * ALL) from_.resize(2 * (used + 128 * ALL));
+                    if (line_.size() < size_t(room)) line_.resize(2 * size_t(room));
+                    D = from_.data(); line = line_.data();
+                }
+            }
+            line[r] = {u32(used), first};
+            __m512i over = h1, left = h1;
+            if (r & 1) { left = rise2(left); F = rise2(F); }
+            else { over = sink2(over); E = sink2(E); }
+            const i8 *const qq = q + (n - r) + first, *const tt = t - 1 + first;
+            const __m512i e0 = _mm512_adds_epi8(E, v_more), e1 = _mm512_adds_epi8(over, v_open);
+            const __m512i f0 = _mm512_adds_epi8(F, v_more), f1 = _mm512_adds_epi8(left, v_open);
+            const __m512i ie = _mm512_max_epi8(e0, e1), iff = _mm512_max_epi8(f0, f1);
+            const __mmask64 eq_m = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(qq), _mm512_loadu_si512(tt));
+            const __m512i z0 = _mm512_adds_epi8(h2, _mm512_mask_blend_epi8(eq_m, v_miss, v_hit));
+            const __m512i z1 = _mm512_max_epi8(z0, iff), z2 = _mm512_max_epi8(z1, ie);
+            __m512i d = _mm512_maskz_mov_epi8(_mm512_cmpgt_epi8_mask(iff, z0), v_o1);
+            d = _mm512_mask_mov_epi8(d, _mm512_cmpgt_epi8_mask(ie, z1), v_o0);
+            d = _mm512_or_si512(d, _mm512_maskz_mov_epi8(_mm512_cmpgt_epi8_mask(e0, e1), v_o2));
+            d = _mm512_or_si512(d, _mm512_maskz_mov_epi8(_mm512_cmpgt_epi8_mask(f0, f1), v_o3));
+            _mm512_storeu_si512(D + used, d);
+            const u64 in_m = (~0ULL << (a - first)) & (~0ULL >> (63 - (b - first)));
+            h2 = h1;
+            h1 = _mm512_mask_blend_epi8(in_m, NONE, z2);
+            E  = _mm512_mask_blend_epi8(in_m, NONE, ie);
+            F  = _mm512_mask_blend_epi8(in_m, NONE, iff);
+            const u64 more = u64(_mm512_cmpgt_epi8_mask(h1, _mm512_set1_epi8(i8(best - off))));
+            used += ALL;
+            if (more) {
+                alignas(64) i8 v[ALL];
+                _mm512_store_si512(v, h1);
+                int most = -128, at = 0;
+                for (u64 k = more; k; k &= k - 1)
+                    if (const int x = std::countr_zero(k); v[x] > most) most = v[at = x];
+                best = most + off;
+                z.top = {best, r, first + at};
+                fin = std::max(fin, best - z.clip);
+            }
+            if (r - n == a) [[unlikely]] {
+                alignas(64) i8 v[ALL];
+                _mm512_store_si512(v, h1);
+                if (const i32 x = v[a - first]; x > -128 && x + off > z.end.s) z.end = {x + off, r, a};
+                fin = std::max(fin, z.end.s);
+                if (z.end.s >= 2 * n) break;
+            }
+            const __m512i low = _mm512_set1_epi8(i8(best - z.drop - off));
+            const __m512i ahead = _mm512_set1_epi8(i8(fit(i64(fin) - off - 2 * i64(n - r + first) - 2 * (2 * L - 1))));
+            const __m512i after = _mm512_set1_epi8(i8(fit(i64(fin) - off - 2 * i64(m - first))));
+            const __m512i need = _mm512_max_epi8(low, _mm512_max_epi8(_mm512_adds_epi8(ahead, v_beh), _mm512_adds_epi8(after, v_bef)));
+            const u64 live = u64(_mm512_cmpge_epi8_mask(h1, need)) & in_m;
+            lo2 = lo; hi2 = hi;
+            lo = live ? first + std::countr_zero(live) : OFF;
+            hi = live ? first + 63 - std::countl_zero(live) : -OFF;
+            if (best - off > HIGH + 10) {
+                h1 = _mm512_adds_epi8(h1, v_step); h2 = _mm512_adds_epi8(h2, v_step);
+                E = _mm512_adds_epi8(E, v_step); F = _mm512_adds_epi8(F, v_step);
+                off += STEP;
+            }
+        }
+        return true;
+    }
+#endif
+
     bool narrow(const View& s, i32 skip, i32 n, i32 m, const Pen& P, int clip, int drop, i32 least, Pt& top, Pt& end) {
         if (drop > 70 || P.o1 + P.e1 > 100 || P.x > 100) return false;
         if (!(fixed_for_ == P)) fixed_.set(fixed_for_ = P);
@@ -638,6 +1682,21 @@ private:
         Rows<1> a;
         a.h1[0] = a.h2[0] = a.E[0] = a.F[0] = every(-128);
         a.h1[0][-z.side] = HIGH;
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__AVX2__) && !defined(STADIA_PORTABLE)
+        if (wide_vectors) {
+            if (rows512_1(z, a)) return true;
+            Rows<2> b;
+            const auto widen = [&](const C& from, C(&to)[2]) {
+                i8 v[2 * L];
+                std::memset(v, -128, sizeof v);
+                std::memcpy(v + L / 2, &from, L);
+                std::memcpy(to, v, sizeof v);
+            };
+            widen(a.h1[0], b.h1); widen(a.h2[0], b.h2); widen(a.E[0], b.E); widen(a.F[0], b.F);
+            z.side -= L / 2;
+            return rows512_2(z, b);
+        }
+#endif
         if (rows(z, a)) return true;
         Rows<2> b;  // more than 32 cells are alive: on with twice as many
         const auto widen = [&](const C& from, C(&to)[2]) {
@@ -744,7 +1803,7 @@ private:
                 const C e0 = plus(E[k], get(K.more)), e1 = plus(over[k], get(K.open)), f0 = plus(F[k], get(K.more)), f1 = plus(left[k], get(K.open)),
                         ie = larger(e0, e1), iff = larger(f0, f1), z0 = plus(h2[k], get(qq + k * L) == get(tt + k * L) ? get(K.hit) : get(K.miss)),
                         z1 = larger(z0, iff), z2 = larger(z1, ie);
-                const C d = (ie > z1 ? get(K.one[0]) : C((iff > z0) & get(K.one[1]))) | ((e0 > e1) & get(K.one[2])) | ((f0 > f1) & get(K.one[3]));
+                const C d = C(ie > z1 ? get(K.one[0]) : C((iff > z0) & get(K.one[1]))) | C((e0 > e1) & get(K.one[2])) | C((f0 > f1) & get(K.one[3]));
                 std::memcpy(D + used + k * L, &d, L);
                 in[k] = get(K.from + 2 * L - (a - first) + k * L) & ~get(K.from + 2 * L - (b - first + 1) + k * L);
                 h2[k] = h1[k];
@@ -823,6 +1882,7 @@ private:
         if (line_.empty()) {
             line_.resize(256);
             from_.resize(4096);
+            from_.data()[0] = 0;
         }
         line_[0] = {0, 0};
         const V HIT = all(2), MISS = all(2 - P.x), OPEN = all(o + e), MORE = all(e), Z = V{};
@@ -904,11 +1964,20 @@ class Glance {
     }
     static V all(int x) { return V{} + i16(x); }
     static V least(V a, V b) { return a < b ? a : b; }
-#ifdef __clang__
-    static V up(V v) {  // lane i takes lane i - 1
+#if defined(__AVX2__) && !defined(STADIA_PORTABLE)
+    static V up(V v) {
+        const __m256i a = reinterpret_cast<__m256i>(v), inf = _mm256_set1_epi16(INF);
+        return reinterpret_cast<V>(_mm256_alignr_epi8(a, _mm256_permute2x128_si256(inf, a, 0x21), 14));
+    }
+    static V down(V v) {
+        const __m256i a = reinterpret_cast<__m256i>(v), inf = _mm256_set1_epi16(INF);
+        return reinterpret_cast<V>(_mm256_alignr_epi8(_mm256_permute2x128_si256(a, inf, 0x21), a, 2));
+    }
+#elif defined(__clang__)
+    static V up(V v) {
         return __builtin_shufflevector(v, all(INF), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
     }
-    static V down(V v) {  // lane i takes lane i + 1
+    static V down(V v) {
         return __builtin_shufflevector(v, all(INF), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
     }
 #else
@@ -976,13 +2045,105 @@ public:
         }
         for (Side& s : side_) s.stop[size_t(n + PAD)] = fixed(clip + std::max(0.0, upto[n]));
         if (text_.size() < size_t(n) + 4 * PAD) text_.resize(size_t(n) + 4 * PAD);
+        std::fill_n(text_.data(), PAD, i16(6));
     }
     int gap() const { return open_ + more_; }
     int miss(bool behind, i32 left) const { return side_[behind].miss[size_t(left + PAD)]; }
     int stop(bool behind, i32 left) const { return side_[behind].stop[size_t(left + PAD)]; }
     i16* text() { return text_.data() + PAD; }  // for the text away from the match, i.e. n + PAD bases
     // `bases` bases of the read lie on this side, text() holds what lies there on the reference. Costs of `limit` and more are of no interest.
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__AVX2__) && !defined(STADIA_PORTABLE)
+    __attribute__((target("avx512f,avx512bw,avx512vl")))
+    End run512(bool behind, i32 bases, i32 limit) const {
+        const Side& s = side_[behind];
+        const i16 *const code = s.code.data() + PAD, *const miss = s.miss.data() + PAD, *const worth = s.worth.data() + PAD,
+                  *const stop = s.stop.data() + PAD, *const text = text_.data() + PAD;
+        const __m256i OPEN = _mm256_set1_epi16(i16(open_ + more_)), MORE = _mm256_set1_epi16(i16(more_)),
+                      TOP = _mm256_set1_epi16(INF), Z = _mm256_setzero_si256(),
+                      IDX_UP = _mm256_setr_epi16(16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14),
+                      IDX_DN = _mm256_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+        __m256i h1 = _mm256_setr_epi16(INF, INF, INF, INF, INF, INF, INF, INF, 0, INF, INF, INF, INF, INF, INF, INF);
+        __m256i h2 = TOP, e = TOP, f = TOP;
+        __m256i best = _mm256_min_epi16(_mm256_add_epi16(h1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(stop + bases - W / 2))), TOP);
+        __m256i at = Z;
+        i32 known = std::min<i32>(limit, smallest(reinterpret_cast<V>(best)));
+        __m256i v_known = _mm256_set1_epi16(i16(std::clamp<i32>(known, -32768, INF)));
+        __mmask16 dirty = 0;
+        const i32 last = 2 * bases + W - 1;
+        auto step_odd = [&](i32 r) __attribute__((target("avx512f,avx512bw,avx512vl"))) {
+            const i32 i0 = (r + W - 1) / 2, j0 = r - i0, at0 = bases - i0;
+            const __m256i opened = _mm256_add_epi16(h1, OPEN);
+            e = _mm256_permutex2var_epi16(_mm256_min_epi16(opened, _mm256_add_epi16(e, MORE)), IDX_DN, TOP);
+            f = _mm256_min_epi16(opened, _mm256_add_epi16(f, MORE));
+            e = _mm256_min_epi16(_mm256_add_epi16(e, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(worth + at0))), TOP);
+            const __mmask16 neq = _mm256_cmpneq_epi16_mask(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(code + at0)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(text + j0 - 1)));
+            const __m256i d = _mm256_add_epi16(h2, _mm256_maskz_loadu_epi16(neq, miss + at0));
+            const __m256i h = _mm256_min_epi16(_mm256_min_epi16(d, TOP), _mm256_min_epi16(e, f));
+            const __m256i c = _mm256_add_epi16(h, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(stop + at0)));
+            const __mmask16 bm = _mm256_cmpgt_epi16_mask(best, c);
+            best = _mm256_mask_mov_epi16(best, bm, c);
+            at = _mm256_mask_mov_epi16(at, bm, _mm256_set1_epi16(i16(r)));
+            dirty |= bm;
+            h2 = h1;
+            h1 = h;
+        };
+        auto step_even = [&](i32 r) __attribute__((target("avx512f,avx512bw,avx512vl"))) {
+            const i32 i0 = r / 2 + W / 2, j0 = r - i0, at0 = bases - i0;
+            const __m256i opened = _mm256_add_epi16(h1, OPEN);
+            e = _mm256_min_epi16(opened, _mm256_add_epi16(e, MORE));
+            f = _mm256_permutex2var_epi16(_mm256_min_epi16(opened, _mm256_add_epi16(f, MORE)), IDX_UP, TOP);
+            e = _mm256_min_epi16(_mm256_add_epi16(e, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(worth + at0))), TOP);
+            const __mmask16 neq = _mm256_cmpneq_epi16_mask(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(code + at0)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(text + j0 - 1)));
+            const __m256i d = _mm256_add_epi16(h2, _mm256_maskz_loadu_epi16(neq, miss + at0));
+            const __m256i h = _mm256_min_epi16(_mm256_min_epi16(d, TOP), _mm256_min_epi16(e, f));
+            const __m256i c = _mm256_add_epi16(h, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(stop + at0)));
+            const __mmask16 bm = _mm256_cmpgt_epi16_mask(best, c);
+            best = _mm256_mask_mov_epi16(best, bm, c);
+            at = _mm256_mask_mov_epi16(at, bm, _mm256_set1_epi16(i16(r)));
+            dirty |= bm;
+            h2 = h1;
+            h1 = h;
+        };
+        bool stopped = false;
+        i32 r = 1;
+        for (; r + 3 <= last; r += 4) {
+            step_odd(r);
+            step_even(r + 1);
+            step_odd(r + 2);
+            step_even(r + 3);
+            if (dirty) {
+                known = std::min<i32>(known, smallest(reinterpret_cast<V>(best)));
+                v_known = _mm256_set1_epi16(i16(std::clamp<i32>(known, -32768, INF)));
+                dirty = 0;
+            }
+            if (_mm256_cmpgt_epi16_mask(v_known, _mm256_min_epi16(h1, h2)) == 0) {
+                stopped = true;
+                break;
+            }
+        }
+        if (!stopped) {
+            for (; r <= last; ++r) {
+                if (r & 1) step_odd(r);
+                else step_even(r);
+            }
+        }
+        const V vb = reinterpret_cast<V>(best), va = reinterpret_cast<V>(at);
+        End z{INF, 0, 0};
+        for (int l = 0; l < W; ++l) {
+            const i32 rv = va[l], i = (rv & 1 ? (rv + W - 1) / 2 : rv / 2 + W / 2) - l;
+            if (vb[l] < z.cost || (vb[l] == z.cost && i > z.v)) z = {vb[l], i, rv - i};
+        }
+        return z;
+    }
+#endif
     End run(bool behind, i32 bases, i32 limit) const {
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__AVX2__) && !defined(STADIA_PORTABLE)
+        if (wide_vectors) return run512(behind, bases, limit);
+#endif
         const Side& s = side_[behind];
         const i16 *const code = s.code.data() + PAD, *const miss = s.miss.data() + PAD, *const worth = s.worth.data() + PAD,
                   *const stop = s.stop.data() + PAD, *const text = text_.data() + PAD;

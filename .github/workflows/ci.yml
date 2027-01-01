@@ -16,7 +16,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ clang zlib1g-dev libdeflate-dev
+          sudo apt-get install -y g++ clang g++-aarch64-linux-gnu zlib1g-dev libdeflate-dev
           python -m pip install --upgrade pip "setuptools>=77.0.0" build twine pytest
       - name: Build sdist and wheel
         run: |
@@ -34,6 +34,7 @@ jobs:
           for c in g++ clang++; do for o in "" "-mavx2 -mbmi2"; do
             $c -O2 $o -std=c++20 -ffp-contract=off -Wall -Wextra -Werror -Wno-psabi -c src/stadia/main.cpp -o /dev/null
           done; done
+          aarch64-linux-gnu-g++ -O2 -std=c++20 -ffp-contract=off -Wall -Wextra -Werror -Wno-psabi -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -c src/stadia/main.cpp -o /dev/null
       - name: C++ tests
         run: |
           mkdir -p "$RUNNER_TEMP/t"

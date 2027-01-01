@@ -43,6 +43,7 @@ def check(tmp_path, contigs: dict[str, str], reads: list[tuple[str, str]], pairs
         at = int(x[3]) - 1
         ref = contigs[x[2]].upper()
         assert q == len(x[9]) and at >= 0 and at + t <= len(ref), x[:6]
+        assert any(c in "=X" for _, c in ops), x[:6]
         i = 0
         for n, c in ops:
             if c in "=X":
@@ -95,3 +96,25 @@ def test_random_edges(tmp_path, seed):
         reads.append((f"r{i}", rc(s) if rng.random() < 0.5 else s))
     check(tmp_path, contigs, reads)
     check(tmp_path, contigs, [(n, s[:250]) for n, s in reads], pairs=True)
+
+
+@pytest.mark.parametrize("seed", [7, 8, 26])
+def test_arrays_that_the_reference_lacks(tmp_path, seed):
+    # Copies of a satellite that differ from each other as much as from those of the reference. What is left of such a place once
+    # its ends are given up may be nothing; the read is shown there all the same.
+    rng = random.Random(seed)
+
+    def array(n: int, rate: float, gaps: float) -> str:
+        out, i = [], 0
+        while len(out) < n:
+            x = rng.random()
+            if x < gaps:
+                i += rng.randrange(-8, 12)
+            out.append(rng.choice("ACGT") if gaps < x < gaps + rate else "AATGG"[i % 5])
+            i += 1
+        return "".join(out)
+
+    genome = dna(rng, 30000) + array(25000, rng.choice([0.05, 0.1, 0.15]), 0.02) + dna(rng, 20000)
+    reads = [(f"g{i}", genome[p : p + 10000]) for i, p in enumerate(rng.choices(range(len(genome) - 10000), k=100))]  # how different a sample is
+    reads += [(f"r{i}", array(rng.randrange(5000, 15000), rng.choice([0.1, 0.15, 0.2, 0.25]), rng.choice([0.01, 0.02, 0.06]))) for i in range(100)]
+    check(tmp_path, {"c": genome}, reads)

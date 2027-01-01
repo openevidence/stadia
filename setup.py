@@ -35,7 +35,9 @@ class build_py(_build_py):
         out = ROOT / "python" / "stadia" / "bin" / "stadia-bin"
         out.parent.mkdir(parents=True, exist_ok=True)
         flags = ["-O3", "-std=c++20", "-pthread", "-ffp-contract=off", "-Wall", "-Wextra"]
-        if platform.machine().lower() in ("x86_64", "amd64") and os.environ.get("STADIA_PORTABLE", "0") != "1":
+        if os.environ.get("STADIA_PORTABLE", "0") == "1":
+            flags += ["-DSTADIA_PORTABLE"]
+        elif platform.machine().lower() in ("x86_64", "amd64"):
             flags += ["-mavx2", "-mbmi2"]
         if subprocess.run([*cxx, "-Wno-psabi", "-x", "c++", "-fsyntax-only", "-Werror", os.devnull], capture_output=True).returncode == 0:
             flags += ["-Wno-psabi"]

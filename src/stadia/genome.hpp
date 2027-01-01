@@ -246,6 +246,10 @@ struct Genome {
                 }
                 ++i;
             }
+        for (u64 i = 0; i < std::min(u64(PAD), G); ++i) {  // words that begin on the one strand go on with the other
+            const u64 p = G + i + PAD;
+            pac[p >> 5] = (pac[p >> 5] & ~(3ULL << (2 * (p & 31)))) | u64(3 - base(G - 1 - i)) << (2 * (p & 31));
+        }
     }
 
 private:

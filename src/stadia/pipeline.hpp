@@ -449,6 +449,7 @@ public:
         }
         team_.run([&](int t) { worker_[size_t(t)].reset(); });  // much memory: returning it takes one thread a second
         worker_.clear();
+        Sheet::clear(&team_);
         if (sorter_) {
 #if defined(__linux__) && defined(M_MMAP_THRESHOLD)
             ::mallopt(M_MMAP_THRESHOLD, 1 << 20);  // buffers grow to tens of megabytes now: the heaps of the threads would keep every step

@@ -23,8 +23,9 @@ public:
         i32 piece, from, to;
     };  // the path lies on `piece` for read [from,to)
     std::vector<Piece> p;
-    std::vector<double> into;  // into[j * N + k]: bits lost by going from k to j, read bases between them included
-    static constexpr double NO = -1e18, EPS = 1e-6;
+    // A contig of a chromosome can lose some 1e9 bits, so what stands for no way at all is far beyond that.
+    static constexpr double NO = -1e18, NEVER = 1e18, EPS = 1e-6;
+    std::vector<double> into;  // into[j * N + k]: bits lost by going from k to j, read bases between them included, or NEVER
 
     // The best path; bits lost on it (negative). With an anchor, the best path that lies on this piece at its middle.
     double best(std::vector<Step>& path, i32 anchor = -1) {
@@ -63,27 +64,42 @@ public:
             }
             double x = t.kind == START ? -p[j].head : act_[j];
             i32 from = -1;
+            const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1], deg = p1 - p0;
             if (t.kind == START) {
                 const double* const A = last_.data();
-                if (most(A, J, N) > x + EPS)
-                    for (size_t k = 0; k < N; ++k)
-                        if (A[k] - J[k] > x + EPS) {
-                            x = A[k] - J[k];
-                            from = i32(k);
+                if (deg > 0 && (deg <= 16 || most(A, J, N) > x + EPS))
+                    for (u32 pi = p0; pi < p1; ++pi) {
+                        const i32 k = pred_idx_[pi];
+                        if (A[size_t(k)] - pred_cost_[pi] > x + EPS) {
+                            x = A[size_t(k)] - pred_cost_[pi];
+                            from = k;
                         }
+                    }
                 enter(i32(j));
+            } else if (deg == 0) {
+            } else if (deg <= 12 && deg <= on_.size()) {
+                for (u32 pi = p0; pi < p1; ++pi) {
+                    const i32 k = pred_idx_[pi];
+                    if (act_[size_t(k)] - pred_cost_[pi] > x + EPS) {
+                        x = act_[size_t(k)] - pred_cost_[pi];
+                        from = k;
+                    }
+                }
             } else if (few(N)) {
                 for (const i32 k : on_)
                     if (act_[size_t(k)] - J[k] > x + EPS) {
                         x = act_[size_t(k)] - J[k];
                         from = k;
                     }
-            } else if (most(act_.data(), J, N) > x + EPS)
-                for (size_t k = 0; k < N; ++k)
-                    if (act_[k] - J[k] > x + EPS) {
-                        x = act_[k] - J[k];
-                        from = i32(k);
+            } else if (most(act_.data(), J, N) > x + EPS) {
+                for (u32 pi = p0; pi < p1; ++pi) {
+                    const i32 k = pred_idx_[pi];
+                    if (act_[size_t(k)] - pred_cost_[pi] > x + EPS) {
+                        x = act_[size_t(k)] - pred_cost_[pi];
+                        from = k;
                     }
+                }
+            }
             if (t.kind == START || from >= 0) {
                 const i32 up = from < 0 ? -1 : at_[size_t(from)];
                 at_[j] = i32(node_.size());
@@ -117,7 +133,7 @@ public:
     }
 
     void slim() {
-        give_back(p, into, when, on_, tick_, raw_, key_, turn_, node_, act_, last_, whole_, f_, g_, b_, h_, at_, pick_, alone_, live_, done_);
+        give_back(p, into, when, on_, tick_, raw_, key_, turn_, node_, act_, last_, whole_, f_, g_, b_, h_, at_, pick_, alone_, live_, done_, pred_idx_, pred_cost_, pred_off_);
         share.clear();
         snap_.clear();
     }
@@ -167,21 +183,34 @@ public:
                 f[j] = NO;
                 leave(i32(j));
             } else if (t.kind == START) {
+                const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1], deg = p1 - p0;
                 const double* const A = g.data();
                 double x = -p[j].head;
-                if (most(A, J, N) > x - 60)
-                    for (size_t k = 0; k < N; ++k)
-                        if (A[k] - J[k] > x - 60) x = add(x, A[k] - J[k]);
+                if (deg > 0 && (deg <= 16 || most(A, J, N) > x - 60))
+                    for (u32 pi = p0; pi < p1; ++pi) {
+                        const i32 k = pred_idx_[pi];
+                        if (A[size_t(k)] - pred_cost_[pi] > x - 60) x = add(x, A[size_t(k)] - pred_cost_[pi]);
+                    }
                 f[j] = g[j] = x;
                 enter(i32(j));
             } else {
+                const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1], deg = p1 - p0;
                 double x = f[j];
-                if (few(N)) {
+                if (deg == 0) {
+                } else if (deg <= 12 && deg <= on_.size()) {
+                    for (u32 pi = p0; pi < p1; ++pi) {
+                        const i32 k = pred_idx_[pi];
+                        if (f[size_t(k)] - pred_cost_[pi] > x - 60) x = add(x, f[size_t(k)] - pred_cost_[pi]);
+                    }
+                } else if (few(N)) {
                     for (const i32 k : on_)
                         if (f[size_t(k)] - J[k] > x - 60) x = add(x, f[size_t(k)] - J[k]);
-                } else if (most(f.data(), J, N) > x - 60)
-                    for (size_t k = 0; k < N; ++k)
-                        if (f[k] - J[k] > x - 60) x = add(x, f[k] - J[k]);
+                } else if (most(f.data(), J, N) > x - 60) {
+                    for (u32 pi = p0; pi < p1; ++pi) {
+                        const i32 k = pred_idx_[pi];
+                        if (f[size_t(k)] - pred_cost_[pi] > x - 60) x = add(x, f[size_t(k)] - pred_cost_[pi]);
+                    }
+                }
                 f[j] = g[j] = x;
             }
             if (pick[i] >= 0)
@@ -224,9 +253,19 @@ public:
                         double& to = live[k] ? b[k] : h[k];
                         if (b[j] - J[k] > to - 60) to = add(to, b[j] - J[k]);
                     }
-            } else
-                for (const i32 k : on_)
-                    if (size_t(k) != j && b[j] - J[k] > b[size_t(k)] - 60) b[size_t(k)] = add(b[size_t(k)], b[j] - J[k]);
+            } else {
+                const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1];
+                if (p1 - p0 < on_.size()) {
+                    for (u32 pi = p0; pi < p1; ++pi) {
+                        const size_t ku = size_t(pred_idx_[pi]);
+                        if (live[ku] && ku != j && b[j] - pred_cost_[pi] > b[ku] - 60)
+                            b[ku] = add(b[ku], b[j] - pred_cost_[pi]);
+                    }
+                } else if (p0 < p1) {
+                    for (const i32 k : on_)
+                        if (size_t(k) != j && b[j] - J[k] > b[size_t(k)] - 60) b[size_t(k)] = add(b[size_t(k)], b[j] - J[k]);
+                }
+            }
         }
         for (size_t j = 0; j < N; ++j)
             if (alone_[j])
@@ -291,7 +330,9 @@ private:
     std::vector<Node> node_;
     std::vector<double> act_, last_, whole_, f_, g_, b_, h_;
     std::vector<std::vector<std::pair<i32, double>>> snap_;
-    std::vector<i32> at_, pick_;
+    std::vector<i32> at_, pick_, pred_idx_;
+    std::vector<double> pred_cost_;
+    std::vector<u32> pred_off_;
     std::vector<u8> alone_, live_, done_;  // alone: no other piece can come before or after; whole: its total
     // Sorts key_. The numbers of the ticks rise already, so only position and kind have to be looked at.
     void by_position() {
@@ -313,9 +354,19 @@ private:
         tick_.clear();
         alone_.assign(N, 1);
         whole_.assign(N, 0.0);
-        for (size_t j = 0; j < N; ++j)
+        pred_off_.assign(N + 1, 0);
+        pred_idx_.clear();
+        pred_cost_.clear();
+        for (size_t j = 0; j < N; ++j) {
+            const double* const J = into.data() + j * N;
             for (size_t k = 0; k < N; ++k)
-                if (into[j * N + k] < 1e8) alone_[j] = alone_[k] = 0;
+                if (J[k] < NEVER) {
+                    alone_[j] = alone_[k] = 0;
+                    pred_idx_.push_back(i32(k));
+                    pred_cost_.push_back(J[k]);
+                }
+            pred_off_[j + 1] = u32(pred_idx_.size());
+        }
         key_.clear();
         raw_.clear();
         auto put = [&](i32 t, Kind k, size_t j, double x) {

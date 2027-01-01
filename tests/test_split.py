@@ -27,8 +27,8 @@ def records(path):
 def test_split_reads_keep_their_mapq(tmp_path, n, paired):
     rng = random.Random(n)
     a, b = dna(rng, 60000), dna(rng, 60000)
-    twice = dna(rng, 20000)
-    (tmp_path / "r.fa").write_text(f">a\n{a}\n>b\n{b}\n>c\n{dna(rng, 9000)}{twice}{dna(rng, 9000)}\n>d\n{dna(rng, 9000)}{twice}{dna(rng, 9000)}\n")
+    twice, again = dna(rng, 20000), dna(rng, 20000)
+    (tmp_path / "r.fa").write_text(f">a\n{a}\n>b\n{b}\n>c\n{dna(rng, 9000)}{twice}{dna(rng, 9000)}{again}\n>d\n{dna(rng, 9000)}{twice}{dna(rng, 9000)}{again}\n")
     h = n * 11 // 20
     reads, mates = [], []
     for i in range(40):
@@ -40,9 +40,12 @@ def test_split_reads_keep_their_mapq(tmp_path, n, paired):
             ("chimera", a[p : p + n // 2] + b[p : p + n - n // 2]),
             ("onto_copy", a[p : p + h] + twice[q : q + n - h]),  # the shorter part has two places
             ("from_copy", twice[q : q + h] + a[p : p + n - h]),  # the longer part has two places
+            ("both_copies", twice[q : q + n // 2] + again[q : q + n - n // 2]),
+            ("cut_copy", twice[q : q + h] + twice[q + h + 3000 : q + 3000 + n]),
+            ("turned_copy", twice[q : q + h] + back(twice[q + 2000 : q + 2000 + n - h])),  # both parts lie in the same one of two copies
         ):
             reads.append(f"@{name}:{p}:{i}\n{s}\n+\n{'I' * n}\n")
-            m = a[p - 300 : p - 300 + n] if name != "from_copy" else dna(rng, n)
+            m = a[p - 300 : p - 300 + n] if name not in ("from_copy", "both_copies", "turned_copy", "cut_copy") else dna(rng, n)
             mates.append(f"@{name}:{p}:{i}\n{m}\n+\n{'I' * n}\n")
     (tmp_path / "1.fq").write_text("".join(reads))
     (tmp_path / "2.fq").write_text("".join(mates))
@@ -55,4 +58,8 @@ def test_split_reads_keep_their_mapq(tmp_path, n, paired):
     for name in ("whole", "deletion", "chimera", "onto_copy"):
         assert len(main[name]) == 40 and min(main[name]) >= 50, (name, sorted(main[name])[:5])
     assert min(other["chimera"]) >= 50
+    assert len(other["from_copy"]) == 40 and min(other["from_copy"]) >= 30, sorted(other["from_copy"])[:5]  # it says where it is by itself
+    assert max(main["cut_copy"]) <= 3 and max(other.get("cut_copy", [0])) <= 6, (sorted(main["cut_copy"])[-5:], sorted(other.get("cut_copy", [0]))[-5:])
+    assert max(main["turned_copy"]) <= 3 and max(other["turned_copy"]) <= 6, (sorted(main["turned_copy"])[-5:], sorted(other["turned_copy"])[-5:])
+    assert max(main["both_copies"]) <= 3, sorted(main["both_copies"])[-5:]
     assert max(other["onto_copy"]) <= 3 and max(main["from_copy"]) <= 3, (sorted(other["onto_copy"])[-5:], sorted(main["from_copy"])[-5:])

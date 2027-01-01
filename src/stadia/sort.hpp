@@ -220,8 +220,13 @@ class Sorter {
                 if (k++ % step == 0) pick.push_back(e);
         std::sort(pick.begin(), pick.end());
         std::vector<Entry> border;
+        std::vector<u64> border_key;
         border.reserve(parts - 1);
-        for (size_t i = 1; i < parts; ++i) border.push_back(pick[i * pick.size() / parts]);
+        border_key.reserve(parts - 1);
+        for (size_t i = 1; i < parts; ++i) {
+            border.push_back(pick[i * pick.size() / parts]);
+            border_key.push_back(border.back().key);
+        }
 
         // Slabs are counted in groups, so that the table of counts stays small.
         const size_t n_slabs = full_.size();
@@ -231,11 +236,15 @@ class Sorter {
         team_.each(G, [&](size_t g, int) {
             const size_t s0 = n_slabs * g / G, s1 = n_slabs * (g + 1) / G;
             std::vector<size_t> loc(parts, 0);
+            const u64* const bk = border_key.data();
+            const size_t nb = border_key.size();
             for (size_t s = s0; s < s1; ++s) {
                 auto& w = where[s];
                 w.resize(full_[s].e.size());
                 for (size_t i = 0; i < full_[s].e.size(); ++i) {
-                    const size_t b = size_t(std::upper_bound(border.begin(), border.end(), full_[s].e[i]) - border.begin());
+                    const Entry& ei = full_[s].e[i];
+                    size_t b = size_t(std::lower_bound(bk, bk + nb, ei.key) - bk);
+                    while (b < nb && bk[b] == ei.key && !(ei < border[b])) ++b;
                     w[i] = u32(b);
                     ++loc[b];
                 }
@@ -262,13 +271,18 @@ class Sorter {
         });
         team_.each(parts, [&](size_t b, int) { std::sort(all.data() + start[b], all.data() + start[b + 1]); });
     }
-    void release() {
+    void release(bool keep = true) {
         team_.each(full_.size(), [&](size_t i, int) {
             full_[i].e = {};
-            if (full_[i].b->size() > Slab::SIZE) full_[i].b.reset();
+            if (!keep || full_[i].b->size() > Slab::SIZE) full_[i].b.reset();
         });
-        for (Slab& s : full_)
-            if (s.b) spare_.push_back(std::move(s.b));
+        if (keep) {
+            for (Slab& s : full_)
+                if (s.b) spare_.push_back(std::move(s.b));
+        } else {
+            team_.each(spare_.size(), [&](size_t i, int) { spare_[i].reset(); });
+            spare_.clear();
+        }
         full_.clear();
         used_ = 0;
     }
@@ -549,6 +563,7 @@ public:
         else {
             spill();
             end = from_file(fd, start, index);
+            release(false);
         }
         put(fd, reinterpret_cast<const char*>(bgzf::END), sizeof bgzf::END, end);
         if (::close(fd)) die("cannot write " + path_);
@@ -573,13 +588,14 @@ private:
         Table<Entry> all;
         collect(all);
         if (!all.size()) {
-            release();
+            release(false);
             return start;
         }
         struct Start {
             size_t i;      // first record that has a part in the block
             u32 skip, n;   // bytes of it that lie before the block, bytes in the block; a packed record: 0, 0
         };
+        static constexpr u32 PACKED_MARK = 1u << 31;
         // Stretches of records that begin with a new block, so that all threads can find the borders.
         const size_t want_chunks = std::min<size_t>(size_t(team_.size()) * 4, all.size());
         std::vector<size_t> seg{0};
@@ -593,7 +609,6 @@ private:
         seg.push_back(all.size());
         std::vector<std::vector<Start>> sub_blk(n_seg);
         std::vector<u64> sub_load(n_seg, 0);
-        const auto load_of = [&](const Start& b) { return all[b.i].packed ? u64(all[b.i].size) : u64(b.n / 3); };
         team_.each(n_seg, [&](size_t s, int) {
             auto& sb = sub_blk[s];
             const size_t i0 = seg[s], i1 = seg[s + 1];
@@ -602,7 +617,7 @@ private:
             for (size_t i = i0; i < i1; ++i) {
                 const u32 size = all[i].size;
                 if (all[i].packed) {
-                    sb.push_back({i, 0, 0});
+                    sb.push_back({i, PACKED_MARK, size});
                     ld += size;
                     continue;
                 }
@@ -642,7 +657,13 @@ private:
                 cut.push_back(j);
                 held = 0;
             }
-            held += load_of(blk[j]);
+            Start& bj = blk[j];
+            if (bj.skip & PACKED_MARK) {
+                held += bj.n;
+                bj.skip = bj.n = 0;
+            } else {
+                held += bj.n / 3;
+            }
         }
         const size_t groups = n_blk ? cut.size() : 0;
         cut.push_back(n_blk);
@@ -771,7 +792,12 @@ private:
             }
             for (size_t c; (c = next_idx.fetch_add(1, std::memory_order_relaxed)) < n_parts;) build_part(c);
         });
-        release();
+        release(false);
+        team_.each(3, [&](size_t k, int) {
+            if (k == 0) all.clear();
+            else if (k == 1) blk.clear();
+            else off.clear();
+        });
         return total_end;
     }
 

@@ -4,6 +4,9 @@
 // codes made for each part of the block whose contents differ.
 #pragma once
 #include "common.hpp"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 namespace stadia {
 
 class Deflate {
@@ -87,12 +90,22 @@ class Deflate {
         }();
         return T;
     }
-    static Slot offset(u32 d) {  // 1 to 32768
-        const u32 x = d - 1;
-        if (x < 4) return {u8(x), 0, u16(x + 1)};
-        const int e = std::bit_width(x) - 2;
-        return {u8(2 * e + (x >> e)), u8(e), u16((x >> e << e) + 1)};
+    static const std::array<Slot, 32769>& offsets() {
+        static const auto T = [] {
+            std::array<Slot, 32769> t{};
+            for (u32 d = 1; d <= 32768; ++d) {
+                const u32 x = d - 1;
+                if (x < 4) t[d] = {u8(x), 0, u16(x + 1)};
+                else {
+                    const int e = std::bit_width(x) - 2;
+                    t[d] = {u8(2 * e + (x >> e)), u8(e), u16((x >> e << e) + 1)};
+                }
+            }
+            return t;
+        }();
+        return T;
     }
+    static Slot offset(u32 d) { return offsets()[d]; }
     // Cheapest prefix code of at most `most` bits: the lengths of Huffman's code, shortened where they are too long.
     static void make(const u32* freq, int n, int most, Code& c) {
         std::array<u32, LITERALS> s;  // count and symbol
@@ -217,6 +230,18 @@ class Deflate {
             }
             const u32 d = p - o;
             u32 e = p + SAME;
+#if defined(__AVX2__)
+            while (e + 32 <= n) {
+                const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + e));
+                const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + e - d));
+                const u32 mask = ~u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)));
+                if (mask) {
+                    e += u32(std::countr_zero(mask));
+                    goto match_done;
+                }
+                e += 32;
+            }
+#endif
             while (e + 8 <= n) {
                 const u64 x = get(in + e) ^ get(in + e - d);
                 if (x) {
@@ -225,6 +250,9 @@ class Deflate {
                 }
                 e += 8;
             }
+#if defined(__AVX2__)
+        match_done:;
+#endif
             if (e + 8 > n)
                 while (e < n && in[e] == in[e - d]) ++e;
             while (p > at && o > 0 && in[p - 1] == in[o - 1]) --p, --o;
@@ -375,8 +403,9 @@ public:
                 if (!z.length) continue;
                 const u32 l = both[z.length - 3u];
                 const Slot o = offset(u32(z.offset) + 1);
-                put(l & 0xFFFFFF, int(l >> 24));
-                put(off.word[o.sym] | u64(u32(z.offset) + 1 - o.base) << off.len[o.sym], off.len[o.sym] + o.extra);
+                const int nl_bits = int(l >> 24), no_bits = off.len[o.sym] + o.extra;
+                const u64 ov = off.word[o.sym] | u64(u32(z.offset) + 1 - o.base) << off.len[o.sym];
+                put((l & 0xFFFFFF) | (ov << nl_bits), nl_bits + no_bits);
                 flush();
                 in += z.length;
             }

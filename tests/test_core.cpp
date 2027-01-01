@@ -25,6 +25,54 @@ static std::string turned(std::string s) {
 }
 
 // A genome of 39 Gb with contigs of 3 Gb, nearly all of it N: every coordinate has to survive 32 and 34 bits.
+// The sum over all paths through the places of a read is the same from either end, also for a contig of 240 million bases.
+static void mosaics() {
+    Rng r(3);
+    for (int round = 0; round < 400; ++round) {
+        const i32 L = round % 2 ? 240'000'000 : 20'000;
+        const size_t N = 2 + r() % 12;
+        const double base = r() % 3 ? 2 : 0.1;  // bits of a base that no place explains
+        Mosaic m;
+        std::vector<std::vector<Ev>> ev(N);
+        for (size_t j = 0; j < N; ++j) {
+            const i32 a = r() % 3 ? i32(r() % u64(L - 100)) : 0, b = r() % 3 ? a + 100 + i32(r() % u64(L - a - 99)) : L;
+            for (int k = int(r() % 6); k--;) {
+                const i32 q = a + i32(r() % u64(b - a));
+                ev[j].push_back({q, q + 1, double(1 + r() % 20), true});
+            }
+            std::sort(ev[j].begin(), ev[j].end(), [](const Ev& x, const Ev& y) { return x.q < y.q; });
+            m.p.push_back({a, b, a * base, (L - b) * base, nullptr});
+        }
+        m.into.assign(N * N, Mosaic::NEVER);
+        for (size_t j = 0; j < N; ++j) {
+            m.p[j].ev = &ev[j];
+            for (size_t k = 0; k < N; ++k)
+                if (m.p[j].q0 - m.p[k].q0 >= 20 && m.p[j].q1 - m.p[k].q1 >= 20 && r() % 4)
+                    m.into[j * N + k] = double(20 + r() % 30) + std::max(0, m.p[j].q0 - m.p[k].q1) * base;
+        }
+        std::vector<Mosaic::Step> way;
+        const double best = m.best(way);
+        m.sum(way);
+        double most = 0;
+        for (const auto& s : m.share) {
+            double x = 0;
+            for (const auto& o : s) x += o.second;
+            most = std::max(most, x);
+        }
+        CHECK(best <= m.Z + 1e-3);
+        CHECK(std::abs(m.Z - m.Zback) < 1e-3);
+        CHECK(most < 1.001);
+    }
+    // Two parts of a contig with 60 million bases of something else between them are still one contig.
+    std::vector<Ev> none;
+    Mosaic m;
+    m.p = {{0, 60'000'000, 0, 2.4e8, &none}, {120'000'000, 180'000'000, 2.4e8, 0, &none}};
+    m.into = {Mosaic::NEVER, Mosaic::NEVER, 1.2e8 + 30, Mosaic::NEVER};
+    std::vector<Mosaic::Step> way;
+    m.best(way);
+    CHECK(way.size() == 2);
+}
+
 static void wide_coordinates() {
     Rng r(1);
     Reference ref;
@@ -242,6 +290,98 @@ static void kernels() {
         }
     }
 }
+
+// The same inside tandem repeats, by the law for them: end to end, and to the end of the query wherever in the text that is.
+static void repeats() {
+    Rng r(6);
+    Grid grid;
+    const auto pick = [&](u64 n) { return int(r() % n); };
+    for (int round = 0; round < 3000; ++round) {
+        const std::string unit = dna(r, 1 + r() % 60);
+        std::string t;
+        for (const size_t len = 20 + r() % (round % 10 ? 300 : 2500); t.size() < len;)
+            for (char c : unit) t += pick(25) ? c : "ACGT"[r() & 3];
+        const size_t a = r() % t.size(), b = std::min(t.size(), a + r() % (3 * unit.size() + 3));
+        std::string q = r() & 1 ? t.substr(0, a) + t.substr(b) : t.substr(0, b) + t.substr(a);
+        for (char& c : q)
+            if (!pick(60)) c = "ACGT"[r() & 3];
+        const bool open = round % 2;
+        if (open) {
+            q = q.substr(0, 1 + r() % std::max<size_t>(1, q.size()));
+            t += dna(r, r() % 400);
+        }
+        if (q.empty()) q = "A";
+        Pen P{40, 78, 7, 162, 3, 2};
+        if (round % 3 == 0) P.x = 20, P.o1 = 36;  // in noisy reads
+        const size_t n = q.size(), m = t.size();
+        std::vector<int> H(m + 1), D1(m + 1, 1 << 28), D2 = D1;
+        for (size_t j = 0; j <= m; ++j) H[j] = gap(P, int(j));
+        for (size_t i = 1; i <= n; ++i) {
+            int corner = H[0], I1 = 1 << 28, I2 = 1 << 28;
+            H[0] = gap(P, int(i));
+            for (size_t j = 1; j <= m; ++j) {
+                I1 = std::min(I1, H[j - 1] + P.o1) + P.e1;
+                I2 = std::min(I2, H[j - 1] + P.o2) + P.e2;
+                D1[j] = std::min(D1[j], H[j] + P.o1) + P.e1;
+                D2[j] = std::min(D2[j], H[j] + P.o2) + P.e2;
+                const int s = corner + (q[i - 1] == t[j - 1] ? 0 : P.x);
+                corner = H[j];
+                H[j] = std::min({s, I1, I2, D1[j], D2[j]});
+            }
+        }
+        int best = H[m];
+        if (open) {  // what is lost against a query that matches throughout
+            best = 1 << 28;
+            for (size_t j = 0; j <= m; ++j) best = std::min(best, H[j] + int(n) - int(j));
+        }
+        const auto Q = packed(q), T = packed(t);
+        const View v{Q.data(), int(n), T.data(), int(m)};
+        Ops ops;
+        size_t i = 0, j = 0;
+        if (open) {
+            i32 used = 0;
+            CHECK(grid.open_end(v, P, best + 1 + pick(200), ops, used) == best);
+            const int c = cost(P, q, t, ops, i, j);
+            CHECK(i == n && int(j) == used && c + int(n) - int(j) == best);
+        } else {
+            CHECK(grid.global(v, P, best + 1 + pick(200), ops) == best);
+            CHECK(cost(P, q, t, ops, i, j) == best && i == n && j == m);
+        }
+    }
+}
+
+// Windows that are nearly too large, or too large: both widths find the same path, or none.
+#if defined(__x86_64__) && defined(__GNUC__)
+static void large_windows() {
+    Rng r(7);
+    Grid grid;
+    const Pen P{40, 78, 7, 162, 3, 2};
+    const bool wide = wide_vectors;
+    for (int round = 0; round < 60; ++round) {
+        const std::string t = dna(r, 7000 + r() % 3000);
+        std::string q;
+        const u64 some = 10 + r() % 100;
+        for (size_t i = 0; i < t.size(); ++i) {
+            q += r() % some ? t[i] : "ACGT"[r() & 3];
+            if (r() % (8 * some) == 0) (r() & 1) ? void(i += r() % 300) : void(q += dna(r, r() % 300));
+        }
+        const auto Q = packed(q), T = packed(t);
+        const View v{Q.data(), int(q.size()), T.data(), int(t.size())};
+        int got[2];
+        for (int k = 0; k < 2; ++k) {
+            wide_vectors = wide && k;
+            Ops ops;
+            got[k] = grid.global(v, P, 1 << 26, ops);
+            size_t i = 0, j = 0;
+            CHECK(got[k] == 1 << 26 || cost(P, q, t, ops, i, j) == got[k]);
+        }
+        CHECK(got[0] == got[1]);
+    }
+    wide_vectors = wide;
+}
+#else
+static void large_windows() {}
+#endif
 
 // Damage to the temporary file, or a file that lost its end, stops the program; the records are not silently fewer.
 #ifdef __linux__
@@ -483,6 +623,17 @@ int main() {
     waiting_output(true);
     long_operations();
     kernels();
+    repeats();
+    large_windows();
+    mosaics();
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (wide_vectors) {
+        wide_vectors = false;
+        kernels();
+        repeats();
+        wide_vectors = true;
+    }
+#endif
     sorting();
     wide_coordinates();
     std::printf(failed ? "%d checks failed\n" : "all checks passed\n", failed);

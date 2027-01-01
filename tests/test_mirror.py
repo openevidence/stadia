@@ -4,6 +4,7 @@ from __future__ import annotations
 import random
 import re
 
+import pytest
 import stadia
 
 OPS = re.compile(r"(\d+)([=XIDSHN])")
@@ -98,8 +99,9 @@ def leftmost(path, contigs):
     return n
 
 
-def test_mirror(tmp_path):
-    rng = random.Random(8)
+@pytest.mark.parametrize("seed", [5, 16])  # reads at N, at the ends of contigs, and with gaps in each other's way
+def test_mirror(tmp_path, seed):
+    rng = random.Random(seed)
     contigs = genome(rng)
     length = {k: len(s) for k, s in contigs.items()}
     (tmp_path / "f.fa").write_text("".join(f">{k}\n{s}\n" for k, s in contigs.items()))
@@ -120,8 +122,8 @@ def test_mirror(tmp_path):
         for name, x in (("1", s[:150]), ("2", back(s)[:150])):
             x = changed(rng, x, 0.01, 0.004)
             reads[name].append(f"@p{i}\n{x}\n+\n{quality(len(x))}\n")
-    for i in range(400):
-        x = changed(rng, piece(rng.randrange(1000, 9000)), 0.01, 0.01)
+    for i in range(3000):
+        x = changed(rng, piece(rng.randrange(1000, 12000)), rng.choice([0.002, 0.01, 0.04]), rng.choice([0.002, 0.01, 0.04]))
         x = back(x) if rng.random() < 0.5 else x
         reads["long"].append(f"@l{i}\n{x}\n+\n{quality(len(x))}\n")
     for name, x in reads.items():
@@ -161,3 +163,33 @@ def test_differences_are_counted(tmp_path):
             n += 1
             wrong += next(int(t[5:]) for t in f[11:] if t[:3] == "NM:") != sum(int(k) for k, op in OPS.findall(f[5]) if op in "XID")
     assert n > 3000 and not wrong, (wrong, n)
+
+
+def test_the_read_before_does_not_matter(tmp_path):
+    """Nothing that a thread has kept from one read changes the next one."""
+    rng = random.Random(9)
+    contigs = genome(rng)
+    (tmp_path / "z.fa").write_text("".join(f">{n}\n{s}\n" for n, s in contigs.items()))
+    reads = []
+    for i in range(6000):
+        s = rng.choice(list(contigs.values()))
+        a = rng.randrange(max(1, len(s) - 9000))
+        two = s[a : a + rng.randrange(500, 9000)]
+        if i % 3 == 0:  # with other sequence in the place of a part of it, or behind a large gap
+            k = rng.randrange(len(two))
+            two = two[:k] + "".join(rng.choices("ACGT", k=rng.randrange(0, 800))) + two[k + rng.randrange(0, 800) :]
+        r, qual = "", ""
+        while two:  # bursts of errors that the qualities announce
+            bad = rng.random() < 0.3
+            n = rng.randrange(50, 600) if bad else rng.randrange(200, 3000)
+            s = changed(rng, two[:n], *((0.2, 0.25) if bad else rng.choice([(0.001, 0.001), (0.02, 0.02)])))
+            r, qual, two = r + s, qual + "".join(chr(33 + rng.choice([2, 3, 5] if bad else [12, 20, 30])) for _ in s), two[n:]
+        reads.append(f"@{i}\n{r or 'A'}\n+\n{qual or 'I'}\n")
+    seen = []
+    for turn in range(2):
+        (tmp_path / "z.fq").write_text("".join(reads))
+        stadia.align(tmp_path / "z.fa", tmp_path / "z.fq", output=tmp_path / "z.sam", threads=1)
+        seen.append(sorted(l for l in (tmp_path / "z.sam").read_text().splitlines() if l[0] != "@"))
+        rng.shuffle(reads)
+    different = {l.split("\t")[0] for l in set(seen[0]) ^ set(seen[1])}
+    assert not different, sorted(different)[:10]
