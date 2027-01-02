@@ -179,7 +179,7 @@ class Pipeline {
         if (form_ == PAF) return w.w->paf(w.out, r);
         w.rec.n = 0;
         w.w->bam(w.rec, r);
-        sorter_->add(t, w.rec.data(), w.rec.n);
+        sorter_->add(t, w.rec.data(), w.rec.n, r.p ? r.p->claim : Claim());
         if (w.heavy) sorter_->shed(t);
     }
     void align(const Block& b, Worker& w, int t) {

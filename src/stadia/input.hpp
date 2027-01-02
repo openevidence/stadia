@@ -344,7 +344,10 @@ public:
             if (ended_) return hold(), false;
             Item it;
             size_t n = 0;
-            if (cur_ && cur_->n - at_ >= need_) n = bam_ || (!known_ && looks_bam()) ? stored(it) : text(it, out);
+            if (const size_t have = cur_ ? cur_->n - at_ : 0; cur_ && have >= need_) {
+                n = bam_ || (!known_ && looks_bam()) ? stored(it) : text(it, out);
+                if (!n && need_ <= have) need_ = 2 * have;  // a long record: not worth another look before
+            }
             if (!n) {
                 if (whole_) {
                     if (cur_ && (bam_ ? at_ < cur_->n : !blank())) die("incomplete record at the end of " + path_);
@@ -382,7 +385,6 @@ public:
                 cur_ = std::move(b);
                 at_ = 0;
             }
-            if (!whole_) need_ = std::max(need_, 2 * left);  // not worth another look before
         }
         if (whole_) need_ = 0;
     }

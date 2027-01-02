@@ -1,7 +1,7 @@
 // Output records: placement in forward reference coordinates, tags; as BAM, SAM or PAF.
 #pragma once
-#include "align.hpp"
 #include "input.hpp"
+#include "room.hpp"
 #include <charconv>
 namespace stadia {
 struct Placed {  // one alignment as it is written
@@ -10,6 +10,7 @@ struct Placed {  // one alignment as it is written
     bool rev = false, main = false;
     int mapq = 0, nm = 0;
     double wrong = 1;
+    Claim claim;
     Trust trust;
     i64 as = 0, xs = 0, same = 0;
     Ops cigar;
@@ -50,6 +51,7 @@ inline Placed place(const Aligner& al, const Genome& g, const Query& Q, const Se
     p.mapq = to_mapq(s.odds);
     p.wrong = s.err;
     p.trust = s.trust;
+    p.claim = {Query::contig(size_t(Q.n)) ? Claim::CONTIG : float(std::log(std::max(s.trust.away(), 1e-5))), u8(to_mapq(s.trust.here()))};
     p.nm = A.nm;
     p.as = al.path_score(A);
     p.xs = i64(std::lround(s.second));
@@ -260,6 +262,14 @@ public:
             whole("XS", w.p->xs);
             o.put("zpf", 3);
             o.pod(float(w.p->wrong));
+#ifdef STADIA_TUNE
+            o.put("zof", 3);
+            o.pod(w.p->claim.odds);
+            o.put("zbi", 3);
+            o.pod(i32(w.p->claim.mapq));
+            o.put("zGf", 3);
+            o.pod(float(w.p->trust.gone));
+#endif
         }
         if (w.mate) {
             tmp_.clear();

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0] (2027-01-02)
+Indexes made since 0.3.0 still work.
+
+- **MAPQ from all reads of a place:** before a sorted BAM is written, all reads that lie at a place are looked at together. A read that differs a lot from the reference may belong there, on a haplotype that is far from the reference, or come from a copy of this sequence that the reference lacks. One read cannot tell the two apart, but all of them can: reads of a missing copy lie on top of those that belong there, so there are too many. Such reads get MAPQ 1. Where there is room for them, reads keep the MAPQ that their next-best place leaves them.
+  - **Genes of the immune system (MHC)** were the weak spot of 0.3.0 to 0.5.0. DeepVariant's errors there fall from 1,378 to 97 with HG004's HiFi reads, from 2,238 to 294 with her Nanopore reads, and by a third to nine tenths on all other long-read genomes we tried but one, HG002 with Nanopore reads, where they stay at 984.
+  - **DeepVariant** makes fewer errors on all 13 whole genomes we tried, five people with HiFi, Nanopore or Illumina reads: 3 to 10% fewer with the HiFi reads of three people, 0.1 to 2% fewer on the other ten. HG003, one of the five, was left out until the law was fixed.
+  - **CHIASM** is mixed: 0.4 to 5% fewer errors on eight of the genomes, as many on two, and 1% more on the Illumina reads of HG002. On the HiFi reads of HG002 and HG005 it makes 4 and 7% more (means of five runs). It fits its own model of sequencing errors to each file, and the fit changes although the alignments do not. On ultra-long Nanopore reads of 2020 its indel F1 falls from 0.490 to 0.468.
+  - These numbers compare it with 0.5.0 on HG002 and HG005, and with 0.4.0 on the other three people.
+  - **SAM and PAF** are written while other reads are still being aligned, so there each read is still judged alone. So are the contigs of an assembly in every format.
+- **Speed:** read pairs, HiFi and Nanopore reads take 5 to 15% less processor time, with the same alignments. 72 billion bases of HiFi reads take 19.7 s with 128 threads instead of 21.6, and 15.5 s with 192 instead of 16.7.
+- **Memory with very long reads:** one read of more than about a million bases in a compressed FASTQ file made the program read the rest of the file into memory before it went on. HG003's Nanopore reads, one of which has 1.74 million bases, took 118 GB and now take 18 GB, in 381 instead of 456 s. All versions since 0.3.0 do this; the alignments were right.
+- **Paths that begin with a long gap** could be given up although they were the best within the limit. In 4,000 made-up cases with a tight limit 20 to 46 were missed, and now none. No read that we compared changes.
+- **Contigs of more than a billion bases:** several more sums that could overflow are now made with 64 bits.
+
 ## [0.5.0] (2027-01-02)
 Indexes made by 0.3.0 and 0.4.0 still work.
 

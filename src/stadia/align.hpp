@@ -506,18 +506,25 @@ struct Trust {
     // that the reference lacks is a relative of those that it has, so a place is doubtful if its distance is large in
     // relation to that of the next one. On the benchmarks of two people with three technologies the share of false bases
     // follows here^3 / next^2 alone, whatever the two distances are: up to DOUBT few are false, from ASTRAY on nine of ten.
-    // Up to there MAPQ says how much further away the next place is (NEAR), and that a single difference may be private or
-    // an error (ALONE, in bits). What is only doubtful stays in view of all callers. Where the reference has no relative of
-    // the true place, only the distance to this one can tell. Its odds count as those of several reads that agree, by a high
-    // power: the old haplotypes of the MHC reach 20 and keep their weight, where the reference lacks a sequence its reads
-    // begin at 50. And MAPQ is never higher than what the places of this reference allow.
-    static constexpr double PASS = 1.36, NEAR = 0.36, ALONE = 7, DOUBT = 5, ASTRAY = 10, SURE = 100;
+    // Where the reference has no relative of the true place, only the distance to this one can tell, and it says little:
+    // reads of a sequence that the reference lacks begin at odds of 50, the old haplotypes of the MHC reach 400. So from LOST
+    // on a place is as doubtful as it can be without losing weight, and the other reads decide (see room.hpp).
+    static constexpr double PASS = 1.36, NEAR = 0.36, ALONE = 7, DOUBT = 5, ASTRAY = 10, LOST = 100, SURE = 1000;
     static constexpr double SEEN = 0.4625, ONE = 3.9, NONE = 1e9;  // MAPQ 5, 1 and 0
-    double mapq_odds() const {
-        const double g = std::clamp(gap, 0.0, 1e3), n = far * span + 1, m = n + g * span, lost = std::pow(gone / SURE, 8), other = std::max(elsewhere, hidden);
-        const double away = n * n * n / (m * m * (span + 1 / PASS));
-        const double odds = away > ASTRAY ? ONE : away > DOUBT ? SEEN : std::min(SEEN, std::exp(-g / NEAR) + std::exp2(-ALONE * (m - n)));
-        return std::max({odds, std::min(ONE, lost), other >= 1 ? NONE : other / (1 - other)});
+    double away() const {  // does it come from sequence that the reference lacks?
+        const double n = far * span + 1, m = n + std::clamp(gap, 0.0, 1e3) * span;
+        return std::max(n * n * n / (m * m * (span + 1 / PASS)), std::min(DOUBT, std::pow(gone / LOST, 8)));
+    }
+    // The odds if the haplotype belongs here. MAPQ says how much further away the next place is (NEAR), and that a single
+    // difference may be private or an error (ALONE, in bits). It is never higher than what the places of this reference allow,
+    // and what is like nothing in the reference has none.
+    double here() const {
+        const double g = std::clamp(gap, 0.0, 1e3), other = std::max(elsewhere, hidden);
+        return std::max({std::min(SEEN, std::exp(-g / NEAR) + std::exp2(-ALONE * g * span)), gone > SURE ? ONE : 0.0, other >= 1 ? NONE : other / (1 - other)});
+    }
+    double mapq_odds() const {  // what is only doubtful stays in view of all callers
+        const double a = away();
+        return std::max(a > ASTRAY ? ONE : a > DOUBT ? SEEN : 0.0, here());
     }
 };
 struct Segment {
@@ -817,7 +824,8 @@ public:
         known_.slim();
         give_back(step_, doubt_, exact_, loose_, array_, weak_, Q_.codes, Q_.quals, Q_.F, Q_.R, Q_.NF, Q_.gaps, seed_, hit_, cert_, level_, slots_, band_, group_, prev_, frag_, frag2_, chain_, pick_, qw_, tw_, tm_, qm_,
                   tmp_, near_, next_, met_, diag_.table(), taken_, aside_, start_, value_, cover_, rival_, base_, earn_, edge_, near_raw_, near_sum_, chain_fr_,
-                  seen_.table(), tip_, key_, key2_, eight_, upto_, past_, solid_, lies_, lost_, whole_, near_by_, answer_, solve_memo_, mend_memo_);
+                  seen_.table(), tip_, key_, key2_, eight_, upto_, past_, solid_, lies_, lost_, whole_, near_by_, answer_, solve_memo_, mend_memo_,
+                  kq_, kqe_, ko_, koe_, kup_, ksrc_, kprev_, kclaim_, kfine_, kf_, kstamp_, kkey_, kkey2_, kdk_, kcnt_, kband_, ktip_, ksel_, kdrop_, kext_, kord_, kone_, khist_);
     }
     double place_bits() const { return place_; }
     // A read that belongs here but ends to fit at some base has a junction there. The score of a place pays for the choice
@@ -1181,7 +1189,7 @@ public:
         for (size_t i = 0; i < p.size(); ++i) {
             const Aln& x = p[i];
             if (i32(i) == chosen) continue;
-            if (2 * (std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (next < 0 || x.S > p[size_t(next)].S) &&
+            if (2 * i64(std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (next < 0 || x.S > p[size_t(next)].S) &&
                 !(x.txt == a.txt && std::abs((x.o0 - x.q0) - (a.o0 - a.q0)) <= 8))
                 next = i32(i);
             if (lost >= Law::GERM && (x.q0 + OWN <= a.q0 || x.q1 >= a.q1 + OWN)) align(p[i]);
@@ -1847,8 +1855,554 @@ private:
             v.swap(w);
         }
     }
+    // ---------------------------------------------------------------- the same chains for short reads, faster
+    // What top_chains finds, for reads of at most 1024 bases: the same chains in the same order, and the same hidden_.
+    struct KLaw {
+        static constexpr int N = 1040;
+        alignas(64) double gap[N];
+        alignas(64) double mid[2 * N];
+    };
+    static const KLaw& klaw() {
+        static const std::unique_ptr<KLaw> T = [] {
+            auto t = std::make_unique<KLaw>();
+            constexpr double X = 8.2, C = 9.1;
+            for (int g = 1; g < KLaw::N; ++g) t->gap[g] = C + 2 * lg(g);
+            for (i64 c = 1; c < KLaw::N; ++c) {
+                const double m = double(std::min<i64>(c, 64)),
+                             e = std::max(2 * m - X * (1 + (m - 1) / 24) - 0.75 * double(std::max<i64>(0, c - 512)), -(2 * C + 4 * lg(c)));
+                t->mid[c] = e;
+                t->mid[KLaw::N + c] = std::min(e, 0.0);
+            }
+            return t;
+        }();
+        return *T;
+    }
+    // The fragments of one neighbourhood, each field in an array of its own.
+    std::vector<i32> kq_, kqe_, ko_, koe_, kup_, ksrc_, kprev_, kclaim_, kfine_;
+    std::vector<double> kf_;
+    std::vector<u32> kstamp_;
+    std::vector<u64> kkey_, kkey2_, kdk_;
+    std::vector<i32> kcnt_;
+    u32 kround_ = 0;
+    struct KBand { i32 last, top; };
+    std::vector<KBand> kband_;
+    struct KTip { double f, end; i32 e, stop; };
+    std::vector<KTip> ktip_;
+    i32 *kqp_ = nullptr, *kqep_ = nullptr, *kop_ = nullptr, *koep_ = nullptr, *kupp_ = nullptr, *ksrcp_ = nullptr;
+    double* kfp_ = nullptr;
+    static constexpr int KPAD = 16;
+
+    void kroom(size_t n) {
+        if (kf_.size() < n + 2 * KPAD || kkey2_.size() < n) {
+            const size_t s = n + 2 * KPAD + 256;
+            for (auto* v : {&kq_, &kqe_, &ko_, &koe_, &kup_, &ksrc_, &kprev_, &kclaim_}) v->assign(s, 0);
+            kf_.assign(s, 0);
+            kkey_.resize(s);
+            kkey2_.resize(s);
+        }
+        kqp_ = kq_.data() + KPAD; kqep_ = kqe_.data() + KPAD; kop_ = ko_.data() + KPAD; koep_ = koe_.data() + KPAD;
+        kupp_ = kup_.data() + KPAD; ksrcp_ = ksrc_.data() + KPAD; kfp_ = kf_.data() + KPAD;
+    }
+    inline double kval(const KLaw& T, i32 i, i32 bq, i32 bo, i32 bn) const {
+        const i32 dq = bq - kqep_[i], dt = bo - koep_[i], lo = std::min(dq, dt), ov = std::max(0, -lo), len = bn - ov,
+                  g = std::abs(dq - dt), c = lo + ov;
+        if (len <= 0 || bq <= kqp_[i] || bo <= kop_[i] || g > MAXGAP) return kfp_[i] + -1e18;
+        return kfp_[i] + (2.0 * double(len) - T.gap[g] + T.mid[(g > 64 ? KLaw::N : 0) + c]);
+    }
+
+#if defined(__AVX2__) && !defined(STADIA_PORTABLE)
+    // kval for the predecessors i to i + 3
+    inline __m256d kval4(const KLaw& T, i32 i, __m128i vq, __m128i vo, __m128i vn) const {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i aq = _mm_loadu_si128((const __m128i*)(kqp_ + i)), ao = _mm_loadu_si128((const __m128i*)(kop_ + i));
+        const __m128i dq = _mm_sub_epi32(vq, _mm_loadu_si128((const __m128i*)(kqep_ + i)));
+        const __m128i dt = _mm_sub_epi32(vo, _mm_loadu_si128((const __m128i*)(koep_ + i)));
+        const __m128i lo = _mm_min_epi32(dq, dt);
+        const __m128i ov = _mm_max_epi32(zero, _mm_sub_epi32(zero, lo));
+        const __m128i len = _mm_sub_epi32(vn, ov);
+        const __m128i g = _mm_abs_epi32(_mm_sub_epi32(dq, dt));
+        const __m128i c = _mm_sub_epi32(lo, _mm_min_epi32(zero, lo));
+        __m128i ok = _mm_and_si128(_mm_cmpgt_epi32(len, zero), _mm_cmpgt_epi32(vq, aq));
+        ok = _mm_and_si128(ok, _mm_and_si128(_mm_cmpgt_epi32(vo, ao), _mm_cmpgt_epi32(_mm_set1_epi32(i32(MAXGAP) + 1), g)));
+        const __m128i gi = _mm_and_si128(g, ok);
+        const __m128i ci = _mm_and_si128(_mm_add_epi32(c, _mm_and_si128(_mm_cmpgt_epi32(g, _mm_set1_epi32(64)), _mm_set1_epi32(KLaw::N))), ok);
+        const u64 g01 = u64(_mm_cvtsi128_si64(gi)), g23 = u64(_mm_extract_epi64(gi, 1));
+        const u64 c01 = u64(_mm_cvtsi128_si64(ci)), c23 = u64(_mm_extract_epi64(ci, 1));
+        const __m256d gp = _mm256_setr_pd(T.gap[u32(g01)], T.gap[g01 >> 32], T.gap[u32(g23)], T.gap[g23 >> 32]);
+        const __m256d md = _mm256_setr_pd(T.mid[u32(c01)], T.mid[c01 >> 32], T.mid[u32(c23)], T.mid[c23 >> 32]);
+        __m256d v = _mm256_cvtepi32_pd(_mm_add_epi32(len, len));
+        v = _mm256_add_pd(_mm256_sub_pd(v, gp), md);
+        v = _mm256_add_pd(_mm256_loadu_pd(kfp_ + i), v);
+        const __m256d okd = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(ok));
+        return _mm256_blendv_pd(_mm256_set1_pd(-1e18), v, okd);
+    }
+#endif
+    void ksmall(const i32 N) {
+        const KLaw& T = klaw();
+        double m1 = 0, m2 = 0;
+        i32 i1 = -1;
+        for (i32 j = 0; j < N; ++j) {
+            const i32 bq = kqp_[j], bo = kop_[j], bn = kqep_[j] - bq;
+            const double two = 2.0 * bn;
+            double f = two;
+            i32 up = -1;
+            if (i1 >= 0) {
+                const double v = kval(T, i1, bq, bo, bn);
+                if (v >= f) { f = v; up = i1; }
+            }
+            if (up != i1 || i1 < 0 || f < m2 + two) {
+#if defined(__AVX2__) && !defined(STADIA_PORTABLE)
+                const __m128i vq = _mm_set1_epi32(bq), vo = _mm_set1_epi32(bo), vn = _mm_set1_epi32(bn);
+                const __m256d vtwo = _mm256_set1_pd(two);
+                alignas(32) double V[4];
+                // only the lanes before j
+                int lim = (1 << (j & 3)) - 1;
+                if (!lim) lim = 15;
+                for (i32 y = (j - 1) & ~3; y >= 0; y -= 4, lim = 15) {
+                    const __m256d vf = _mm256_set1_pd(f);
+                    const int m0 = lim & _mm256_movemask_pd(_mm256_cmp_pd(_mm256_add_pd(_mm256_loadu_pd(kfp_ + y), vtwo), vf, _CMP_GT_OQ));
+                    if (!m0) continue;
+                    const __m256d v = kval4(T, y, vq, vo, vn);
+                    u32 msk = u32(m0 & _mm256_movemask_pd(_mm256_cmp_pd(v, vf, _CMP_GE_OQ)));
+                    if (!msk) continue;
+                    _mm256_store_pd(V, v);
+                    while (msk) {
+                        const int k = 31 - std::countl_zero(msk);
+                        msk ^= 1u << k;
+                        const i32 i = y + k;
+                        if (i == i1 || !(kfp_[i] + two > f)) continue;
+                        const double w = V[k];
+                        if (w > f || (w == f && i > up)) { f = w; up = i; }
+                    }
+                }
+#else
+                for (i32 i = j; i-- > 0;)
+                    if (i != i1 && kfp_[i] + two > f) {
+                        const double v = kval(T, i, bq, bo, bn);
+                        if (v > f || (v == f && i > up)) { f = v; up = i; }
+                    }
+#endif
+            }
+            kfp_[j] = f;
+            kupp_[j] = up;
+            if (f >= m1) { m2 = m1; m1 = f; i1 = j; }
+            else m2 = std::max(m2, f);
+        }
+    }
+
+    void klarge(const i32 N, const i64 shift, const i32 span) {
+        const KLaw& T = klaw();
+        double m1 = 0, m2 = 0;
+        i32 i1 = -1;
+        const i64 b0 = (shift >> BAND) - 1;
+        const size_t nb = size_t(((i64(span) + shift) >> BAND) - b0 + 2);
+        kband_.assign(nb, KBand{-1, -1});
+        if (kfine_.size() < size_t(span) + 1) {
+            kfine_.resize(size_t(span) + 1025);
+            kstamp_.resize(kfine_.size(), 0);
+        }
+        if (!++kround_) {
+            std::fill(kstamp_.begin(), kstamp_.end(), 0u);
+            kround_ = 1;
+        }
+        i32* const prev = kprev_.data();
+        i32* const KD = kclaim_.data();
+        i32* const fine = kfine_.data();
+        u32* const stamp = kstamp_.data();
+        KBand* const B = kband_.data();
+        const u32 round = kround_;
+        const int look = look_back_;
+        const bool allnear = span <= MAXGAP;
+        const i32 off = i32(shift - (b0 << BAND));
+        for (i32 j = 0; j < N; ++j) {
+            const i32 bq = kqp_[j], bo = kop_[j], bn = kqep_[j] - bq, db = bo - bq;
+            const i32 m = (db + off) >> BAND;
+            KD[j] = db;
+            const double two = 2.0 * bn;
+            double f = two;
+            i32 up = -1;
+            const auto test = [&](i32 i) {
+                const double v = kval(T, i, bq, bo, bn);
+                if (v > f || (v == f && i > up)) { f = v; up = i; }
+            };
+            if (i1 >= 0) test(i1);
+            if (up != i1 || i1 < 0 || f < m2 + two) {
+                if (stamp[db] == round) test(fine[db]);
+                for (int e = -1; e <= 1; ++e)
+                    if (const i32 t = B[m + e].top; t >= 0) test(t);
+                bool fast = allnear;
+                if (!fast && j >= look && i64(N) * 4 >= i64(span)) {
+                    fast = true;
+                    for (i32 i = j - look; i < j; ++i)
+                        if (u32(KD[i] - db + i32(MAXGAP)) > u32(2 * MAXGAP)) { fast = false; break; }
+                }
+                if (fast) {
+                    const i32 y0 = std::max(0, j - look);
+#if defined(__AVX2__) && !defined(STADIA_PORTABLE)
+                    if (y0 == j - look && !(look & 3)) {
+                        const __m128i vq = _mm_set1_epi32(bq), vo = _mm_set1_epi32(bo), vn = _mm_set1_epi32(bn);
+                        __m256d best = _mm256_set1_pd(f);
+                        __m256i bi = _mm256_set1_epi64x(up);
+                        __m256i idx = _mm256_setr_epi64x(y0, y0 + 1, y0 + 2, y0 + 3);
+                        const __m256i four = _mm256_set1_epi64x(4);
+                        for (i32 y = y0; y < j; y += 4) {
+                            const __m256d v = kval4(T, y, vq, vo, vn);
+                            // of equals the later one wins
+                            const __m256d ge = _mm256_cmp_pd(v, best, _CMP_GE_OQ);
+                            best = _mm256_blendv_pd(best, v, ge);
+                            bi = _mm256_castpd_si256(_mm256_blendv_pd(_mm256_castsi256_pd(bi), _mm256_castsi256_pd(idx), ge));
+                            idx = _mm256_add_epi64(idx, four);
+                        }
+                        alignas(32) double bv[4];
+                        alignas(32) i64 bx[4];
+                        _mm256_store_pd(bv, best);
+                        _mm256_store_si256((__m256i*)bx, bi);
+                        for (int k = 0; k < 4; ++k)
+                            if (bv[k] > f || (bv[k] == f && bx[k] > up)) { f = bv[k]; up = i32(bx[k]); }
+                    } else
+#endif
+                        for (i32 i = j; i-- > y0;) test(i);
+                } else {
+                    i32 h0 = B[m - 1].last, h1 = B[m].last, h2 = B[m + 1].last;
+                    for (int seen = 0; seen < look;) {
+                        i32 i;
+                        if (h0 >= h1 && h0 >= h2) { if ((i = h0) < 0) break; h0 = prev[i]; }
+                        else if (h1 >= h2) { i = h1; h1 = prev[i]; }
+                        else { i = h2; h2 = prev[i]; }
+                        if (u32(KD[i] - db + i32(MAXGAP)) <= u32(2 * MAXGAP)) { ++seen; test(i); }
+                    }
+                }
+            }
+            kfp_[j] = f;
+            kupp_[j] = up;
+            KBand& X = B[m];
+            prev[j] = X.last;
+            X.last = j;
+            if (X.top < 0 || f >= kfp_[X.top]) X.top = j;
+            fine[db] = j;
+            stamp[db] = round;
+            if (f >= m1) { m2 = m1; m1 = f; i1 = j; }
+            else m2 = std::max(m2, f);
+        }
+    }
+
+    // Chains that cannot be among the best MOST are only counted.
+    double kfloor_ = -1, ktop_ = 0;
+    size_t knext_ = 0;
+    std::vector<double> ksel_, kdrop_;
+    void ksieve() {
+        const size_t n = ktip_.size();
+        ksel_.resize(n);
+        double top = ktop_;
+        for (size_t i = 0; i < n; ++i) { ksel_[i] = ktip_[i].f; top = std::max(top, ktip_[i].f); }
+        ktop_ = top;
+        std::nth_element(ksel_.begin(), ksel_.begin() + i64(MOST - 1), ksel_.end(), std::greater<double>());
+        const double c64 = ksel_[MOST - 1];
+        size_t w = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (ktip_[i].f >= c64) ktip_[w++] = ktip_[i];
+            else if (2 * ktip_[i].f >= top) kdrop_.push_back(ktip_[i].f);
+        }
+        ktip_.resize(w);
+        kfloor_ = c64;
+        knext_ = std::max(w + 4 * MOST, 2 * w);
+    }
+    inline bool kwant(double f) {
+        if (f >= kfloor_) return true;
+        if (2 * f >= ktop_) kdrop_.push_back(f);
+        return false;
+    }
+    inline void kpush(double f, double end, i32 e, i32 stop) {
+        ktip_.push_back({f, end, e, stop});
+        if (ktip_.size() >= knext_) ksieve();
+    }
+    void ktips(const i32 N, const double least) {
+        i32* const cl = kclaim_.data();
+        for (i32 i = 0; i < N; ++i) cl[i] = i;
+        for (i32 i = N; i-- > 0;) {
+            const i32 p = kupp_[i];
+            if (p < 0) continue;
+            const i32 x = cl[i], y = cl[p];
+            if (kfp_[x] > kfp_[y] || (kfp_[x] == kfp_[y] && x < y)) cl[p] = x;
+        }
+        Frag* const G = frag_.data();
+        for (i32 e = 0; e < N; ++e) {
+            if (cl[e] != e || kfp_[e] < least) continue;
+            i32 i = kupp_[e];
+            while (i >= 0 && cl[i] == e) i = kupp_[i];
+            const double cf = kfp_[e] - (i >= 0 ? kfp_[i] : 0.0);
+            if (cf >= least && kwant(cf)) {
+                for (i32 z = e; z != i; z = kupp_[z]) G[ksrcp_[z]].up = kupp_[z] >= 0 ? ksrcp_[kupp_[z]] : -1;
+                kpush(cf, kfp_[e], ksrcp_[e], i >= 0 ? ksrcp_[i] : -1);
+            }
+        }
+    }
+    static void ksort(u64* k, size_t n) {
+        if (n <= 24) {
+            for (size_t i = 1; i < n; ++i) {
+                const u64 x = k[i];
+                size_t j = i;
+                for (; j && k[j - 1] > x; --j) k[j] = k[j - 1];
+                k[j] = x;
+            }
+        } else std::sort(k, k + n);
+    }
+    // The order of `before` within one text: q in 11 bits, n in 11, o in 22, then the index in 20.
+    template <class Idx>
+    void kgroup(Idx idx, const i32 n, const i64 lo, const i64 hi, const double least) {
+        kroom(size_t(n));
+        u64* kk = kkey_.data();
+        const Frag* const G = frag_.data();
+        for (i32 k = 0; k < n; ++k) {
+            const i32 s = idx(k);
+            const Frag& x = G[s];
+            kk[k] = u64(x.q) << 53 | u64(x.n) << 42 | u64(x.o - lo) << 20 | u64(s);
+        }
+        if (n > 200) {
+            const size_t R = size_t(Q_.n) + 2;
+            if (kcnt_.size() < R) kcnt_.resize(R);
+            i32* const cnt = kcnt_.data();
+            std::memset(cnt, 0, R * sizeof(i32));
+            for (i32 k = 0; k < n; ++k) ++cnt[(kk[k] >> 53) + 1];
+            for (i32 q = 0; q < Q_.n; ++q) cnt[q + 1] += cnt[q];
+            u64* const out = kkey2_.data();
+            for (i32 k = 0; k < n; ++k) out[cnt[kk[k] >> 53]++] = kk[k];
+            for (i32 a = 0; a < n;) {
+                i32 b = a + 1;
+                while (b < n && (out[b] >> 53) == (out[a] >> 53)) ++b;
+                if (b - a > 1) ksort(out + a, size_t(b - a));
+                a = b;
+            }
+            kk = out;
+        } else ksort(kk, size_t(n));
+        for (i32 k = 0; k < n; ++k) {
+            const u64 x = kk[k];
+            const i32 q = i32(x >> 53), l = i32(x >> 42 & 2047), o = i32(x >> 20 & 0x3FFFFF);
+            kqp_[k] = q; kqep_[k] = q + l; kop_[k] = o; koep_[k] = o + l; ksrcp_[k] = i32(x & 0xFFFFF);
+        }
+        if (size_t(n) <= MANY) ksmall(n);
+        else klarge(n, lo + Q_.n, i32(hi - lo));
+        ktips(n, least);
+    }
+    std::vector<i32> kext_;
+    struct KO { u64 a, b, c; i32 i; };
+    std::vector<KO> kord_;
+
+    std::vector<i32> kone_;
+    void kradix(u64* k, size_t n) {
+        if (n < 128) { ksort(k, n); return; }
+        if (kkey2_.size() < n) kkey2_.resize(n);
+        u64 vary = 0;
+        for (size_t i = 1; i < n; ++i) vary |= k[i] ^ k[0];
+        vary >>= 20;
+        u64 *a = k, *b = kkey2_.data();
+        u32 cnt[4][2049];
+        int sh[4], np = 0;
+        for (int s = 0; s < 44; s += 11)
+            if ((vary >> s) & 2047) sh[np++] = 20 + s;
+        for (int p = 0; p < np; ++p) std::memset(cnt[p], 0, sizeof cnt[p]);
+        for (size_t i = 0; i < n; ++i)
+            for (int p = 0; p < np; ++p) ++cnt[p][((a[i] >> sh[p]) & 2047) + 1];
+        for (int p = 0; p < np; ++p) {
+            u32* at = cnt[p];
+            for (int i = 1; i < 2048; ++i) at[i] += at[i - 1];
+            const int s = sh[p];
+            for (size_t i = 0; i < n; ++i) b[at[(a[i] >> s) & 2047]++] = a[i];
+            std::swap(a, b);
+        }
+        if (a != k) std::memcpy(k, a, n * sizeof(u64));
+    }
+    inline double klink2(const KLaw& T, const Frag& a, const Frag& b) const {
+        const i64 dq = i64(b.q) - (a.q + a.n), dt = b.o - (a.o + a.n), lo = std::min(dq, dt), ov = std::max<i64>(0, -lo),
+                  len = b.n - ov, g = std::abs(dq - dt), c = lo + ov;
+        if (len <= 0 || b.q <= a.q || b.o <= a.o || g > MAXGAP) return -1e18;
+        return 2.0 * double(len) - T.gap[g] + T.mid[(g > 64 ? KLaw::N : 0) + c];
+    }
+    void ktwo(const KLaw& T, i32 s0, i32 s1, double least) {
+        Frag* const G = frag_.data();
+        if (before(G[s1], G[s0])) std::swap(s0, s1);
+        const double f0 = 2.0 * G[s0].n;
+        double f1 = 2.0 * G[s1].n;
+        const double v = f0 + klink2(T, G[s0], G[s1]);
+        if (v >= f1) {
+            f1 = v;
+            if (f1 > f0) {
+                if (f1 >= least && kwant(f1)) { G[s0].up = -1; G[s1].up = s0; kpush(f1, f1, s1, -1); }
+            } else {
+                kone_.push_back(s0);
+                if (f1 - f0 >= least && kwant(f1 - f0)) { G[s1].up = s0; kpush(f1 - f0, f1, s1, s0); }
+            }
+        } else {
+            kone_.push_back(s0);
+            kone_.push_back(s1);
+        }
+    }
+    bool kgroups(const u64* dk, size_t n, double least) {
+        const KLaw& T = klaw();
+        for (size_t a = 0; a < n;) {
+            size_t b = a + 1;
+            while (b < n && (dk[b] >> 20) - (dk[b - 1] >> 20) <= u64(MAXGAP)) ++b;
+            const size_t len = b - a;
+            if (len == 1) kone_.push_back(i32(dk[a] & 0xFFFFF));
+            else if (len == 2) ktwo(T, i32(dk[a] & 0xFFFFF), i32(dk[a + 1] & 0xFFFFF), least);
+            else {
+                const i64 lo = frag_[dk[a] & 0xFFFFF].o - frag_[dk[a] & 0xFFFFF].q;
+                const i64 hi = lo + i64((dk[b - 1] >> 20) - (dk[a] >> 20));
+                if (hi - lo + Q_.n >= (i64(1) << 22)) return false;
+                kgroup([dk, a](i32 k) { return i32(dk[a + size_t(k)] & 0xFFFFF); }, i32(len), lo, hi, least);
+            }
+            a = b;
+        }
+        return true;
+    }
+    std::vector<i32> khist_;
+    friend struct Inside;  // the tests
+    bool quick_chains() {
+        const size_t N = frag_.size();
+        if (N < 3 || N >= (1 << 20) || Q_.n > 1024 || reach_ != MAXGAP) return false;
+        Frag* const G = frag_.data();
+        const double least = 2.0 * ix_.k;
+        ktip_.clear(); kdrop_.clear(); kone_.clear();
+        ktop_ = 0; kfloor_ = -1; knext_ = 4 * MOST;
+        if (kone_.capacity() < N) kone_.reserve(N);
+        i64 lo = G[0].o - G[0].q, hi = lo;
+        size_t i = 1;
+        for (; i < N && G[i].txt == G[0].txt; ++i) {
+            const i64 d = G[i].o - G[i].q;
+            lo = std::min(lo, d);
+            hi = std::max(hi, d);
+        }
+        bool whole = i == N && hi - lo <= MAXGAP;
+        if (!whole && i == N && hi - lo < (i64(1) << 20)) {
+            const size_t nb = size_t((hi - lo) >> BAND) + 1;
+            kext_.resize(2 * nb);
+            i32* const X = kext_.data();
+            for (size_t k = 0; k < nb; ++k) { X[2 * k] = 1 << 30; X[2 * k + 1] = -1; }
+            for (size_t k = 0; k < N; ++k) {
+                const i32 d = i32(G[k].o - G[k].q - lo);
+                i32* x = X + 2 * (d >> BAND);
+                x[0] = std::min(x[0], d); x[1] = std::max(x[1], d);
+            }
+            whole = true;
+            for (size_t k = 1; k < nb && whole; ++k) whole = X[2 * k + 1] >= 0 && X[2 * k] - X[2 * k - 1] <= MAXGAP;
+        }
+        if (whole) {
+            kgroup([](i32 k) { return k; }, i32(N), lo, hi, least);
+        } else {
+            kdk_.resize(N);
+            u64* const dk = kdk_.data();
+            u64 mx = 0;
+            u32 mt = 0;
+            for (size_t k = 0; k < N; ++k) {
+                const u64 d = u64(G[k].o - G[k].q + Q_.n);
+                mx |= d; mt |= G[k].txt;
+                dk[k] = u64(G[k].txt) << 49 | d << 20 | k;
+            }
+            if ((mx >> 28) || (mt >> 15)) return false;
+            size_t nd = N;
+            kradix(dk, nd);
+            if (!kgroups(dk, nd, least)) return false;
+        }
+        // Chains of one fragment.
+        hidden_ = 0;
+        const size_t S1 = kone_.size();
+        size_t extra = 0;
+        bool cut = false;
+        if (S1 + ktip_.size() > MOST + 32 && S1 > 64) {
+            khist_.assign(size_t(Q_.n) + 2, 0);
+            i32* const hist = khist_.data();
+            for (i32 s : kone_) ++hist[G[s].n];
+            double top = ktop_;
+            for (const KTip& t : ktip_) top = std::max(top, t.f);
+            i32 L = Q_.n;
+            while (L > 0 && !hist[L]) --L;
+            top = std::max(top, 2.0 * L);
+            // the length from which on there are MOST chains at least
+            size_t acc = 0;
+            i32 thr = L;
+            for (; thr > 0; --thr) { acc += size_t(hist[thr]); if (acc >= MOST) break; }
+            if (acc >= MOST && thr >= ix_.k) {
+                std::vector<double>& gs = ksel_;
+                gs.clear();
+                for (const KTip& t : ktip_) if (t.f > 2.0 * thr) gs.push_back(t.f);
+                if (!gs.empty()) {
+                    std::sort(gs.begin(), gs.end(), std::greater<double>());
+                    size_t a2 = 0, gi = 0;
+                    for (i32 t2 = L; t2 > thr; --t2) {
+                        a2 += size_t(hist[t2]);
+                        while (gi < gs.size() && gs[gi] >= 2.0 * t2) ++gi;
+                        if (a2 + gi >= MOST) { thr = t2; break; }
+                    }
+                }
+                for (i32 l = thr - 1; l >= ix_.k && 4.0 * l >= top; --l) extra += size_t(hist[l]);
+                for (i32 s : kone_) if (G[s].n >= thr && 2.0 * G[s].n >= least) { G[s].up = -1; ktip_.push_back({2.0 * G[s].n, 2.0 * G[s].n, s, -1}); }
+                cut = true;
+            }
+        }
+        if (!cut)
+            for (i32 s : kone_) {
+                const double f = 2.0 * G[s].n;
+                if (f >= least && kwant(f)) { G[s].up = -1; kpush(f, f, s, -1); }
+            }
+        chain_.clear();
+        chain_fr_.clear();
+        prev_ready_ = false;
+        size_t nt = ktip_.size();
+        KTip* const tp = ktip_.data();
+        if (kord_.size() < nt) kord_.resize(nt);
+        KO* const od = kord_.data();
+        size_t no = 0;
+        double top = 0, c = -1e300;
+        const bool many = nt > MOST || cut || !kdrop_.empty();
+        if (many) {
+            for (size_t k = 0; k < nt; ++k) top = std::max(top, tp[k].f);
+            for (double f : kdrop_) hidden_ += 2 * f >= top;
+            hidden_ += extra;
+            if (nt > 2 * MOST) {
+                ksel_.resize(nt);
+                for (size_t k = 0; k < nt; ++k) ksel_[k] = tp[k].f;
+                std::nth_element(ksel_.begin(), ksel_.begin() + i64(MOST - 1), ksel_.end(), std::greater<double>());
+                c = ksel_[MOST - 1];
+            }
+        }
+        for (size_t k = 0; k < nt; ++k) {
+            const KTip& t = tp[k];
+            if (t.f < c) { hidden_ += 2 * t.f >= top; continue; }
+            const Frag& a = G[t.e];
+            od[no++] = {~std::bit_cast<u64>(t.f), ~std::bit_cast<u64>(t.end), u64(a.q) << 48 | u64(a.n) << 32 | g_.ctg[a.txt >> 1].rank, i32(k)};
+        }
+        const auto lt = [&](const KO& x, const KO& y) {
+            if (x.a != y.a) return x.a < y.a;
+            if (x.b != y.b) return x.b < y.b;
+            if (x.c != y.c) return x.c < y.c;
+            return before(G[tp[x.i].e], G[tp[y.i].e]);
+        };
+        if (no > MOST) {
+            std::nth_element(od, od + MOST, od + no, lt);
+            for (size_t k = MOST; k < no; ++k) hidden_ += 2 * tp[od[k].i].f >= top;
+            no = MOST;
+        }
+        std::sort(od, od + no, lt);
+        chain_.reserve(ktip_.size());
+        for (size_t k = 0; k < no; ++k) {
+            const KTip& t = tp[od[k].i];
+            Chain c;
+            c.fr_off = u32(chain_fr_.size());
+            for (i32 z = t.e; z != t.stop; z = G[z].up) chain_fr_.push_back(z);
+            c.fr_len = u32(chain_fr_.size()) - c.fr_off;
+            if (c.fr_len > 1) std::reverse(chain_fr_.begin() + i64(c.fr_off), chain_fr_.end());
+            c.f = t.f;
+            const Frag &x = G[chain_fr_[c.fr_off]], &y = G[t.e];
+            c.q0 = x.q; c.o0 = x.o; c.q1 = y.q + y.n; c.o1 = y.o + y.n; c.txt = x.txt;
+            chain_.push_back(c);
+        }
+        return true;
+    }
     void top_chains() {
         STADIA_CLOCK(chains);
+        if (!quick_chains()) any_chains();
+    }
+    void any_chains() {
         chain_.clear();
         chain_fr_.clear();
         tip_.clear();
@@ -3310,7 +3864,7 @@ private:
              [&](u32 x) { eight_[x >> 6] |= 1ULL << (x & 63); });
         each(q0, q1, [&](i64 a) { return get32(Q_.f(), a); }, [&](i64 a) { return Q_.has_n ? get32(Q_.NF.data() + Query::PADW, a) & ODD : 0; },
              [&](u32 x) { same += eight_[x >> 6] >> (x & 63) & 1; });
-        return 5 * same >= 2 * (q1 - q0 - K + 1);
+        return 5 * i64(same) >= 2 * i64(q1 - q0 - K + 1);
     }
     std::vector<u64> eight_;
     // A path as runs of matches and the differences behind them.
@@ -4743,7 +5297,7 @@ private:
             for (size_t i = 0; i < j; ++i) {
                 const Chain& a = C(v[i]);
                 const i32 ov = std::max(0, a.q1 - b.q0);
-                if (b.q1 <= a.q1 || b.q0 <= a.q0 || 2 * ov > std::min(a.q1 - a.q0, b.q1 - b.q0)) continue;
+                if (b.q1 <= a.q1 || b.q0 <= a.q0 || 2 * i64(ov) > std::min(a.q1 - a.q0, b.q1 - b.q0)) continue;
                 const double e = -(dense_ ? 2.0 : 10.0 * double(cert_.size()) / std::max(1, Q_.n)) * ov -
                                  leap(a.txt, a.q1, a.o0, a.o1, b.txt, b.q0, b.o0, b.o1) + copied(a.q1, b.q0);
                 E[i * N + j] = e;
@@ -4840,6 +5394,7 @@ private:
     // Mates in repeats have dozens of places, and only one of them is shown. What the others are worth is all that is
     // asked for, so they are not aligned: the longest match of a place is followed to both sides, and only the costs
     // are kept. Not for chains whose matches lie on diagonals far apart.
+    // For short reads only, which hold a byte for every base (see Query::most).
     void ready() {
         STADIA_CLOCK(ready);
         const size_t N = size_t(Q_.n);
@@ -4857,6 +5412,29 @@ private:
         ready_ = true;
     }
     std::vector<double> upto_;
+    // Whether both sides of match f together surely cost more than `most`; `paid` >= 0: the side in front costs that.
+    bool hopeless(const Frag& f, i32 most, i32 paid) {
+        if (Q_.has_n || most < 0 || most > 8000 || !glance_.sieve_ready()) return false;
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__AVX2__) && !defined(STADIA_PORTABLE)
+        const u64 T = text_begin(f.txt);
+        const i64 L = text_len(f.txt), d = f.o - f.q;  // text against read base q
+        const i32 e = f.q + f.n;
+        const i64 lo = paid >= 0 || !f.q ? i64(e & ~31) : 0, hi = e < Q_.n ? i64((Q_.n + 31) & ~31) : i64((f.q + 31) & ~31);
+        if (d + lo - 16 < 0 || d + hi + 64 > L || !inside(T + u64(d + lo - 16), T + u64(d + hi + 64))) return false;
+        const i64 base = i64(T) + d;
+        const auto text = [&](i32 q) { return g_.text32(base + q); };
+        const i32 rest = e < Q_.n ? glance_.stop(true, Q_.n - e) : 0;
+        const i32 l = paid >= 0 ? paid : glance_.at_least(false, f.q, most, most - rest, text);
+        if (l < 0) return false;
+        if (l > most) return true;
+        return glance_.at_least(true, e, most - l, most - l, text) > most - l;
+#else
+        (void)f; (void)paid;
+        return false;
+#endif
+    }
+    i32 sieve_most_ = -1, sieve_paid_ = -1;
+    bool sieved_ = false;
     // Costs of `limit` bits and more are of no interest. False: this place has to be aligned.
     bool count(const Chain& c, double limit, Aln& a) {
         const auto fr = fr_of(c);
@@ -4868,12 +5446,26 @@ private:
         a = {};
         a.txt = c.txt;
         const i32 most = i32(std::min(limit, 1000.0) * Glance::UNIT);
+        sieve_most_ = limit < 1000 && limit > 0 && glance_.min_miss(true) >= 0 ? most + 1 : -1;
+        sieve_paid_ = -1;
+        sieved_ = false;
         const Glance::End l = side(false, *f, most);
+        if (sieved_) {
+            a.S = whole_worth_ - double(most + 8) / Glance::UNIT;
+            return true;
+        }
         if (limit < 1000 && l.cost > most) {  // the other side can only add to it
+            sieve_most_ = -1;
             a.S = whole_worth_ - double(l.cost) / Glance::UNIT;
             return true;
         }
+        sieve_paid_ = l.cost;
         const Glance::End r = side(true, *f, limit < 1000 ? std::min(most, most - l.cost + 1) : most);  // what is left of the limit
+        sieve_most_ = -1;
+        if (sieved_) {
+            a.S = whole_worth_ - double(most + 8) / Glance::UNIT;
+            return true;
+        }
         a.q0 = f->q - l.v;
         a.o0 = f->o - l.h;
         a.q1 = f->q + f->n + r.v;
@@ -4914,6 +5506,14 @@ private:
                 plain = cost <= none;
             }
             if (plain || limit < none) return plain && cost <= best.cost ? Glance::End{cost, bases, bases} : best;
+        }
+        if (sieve_most_ >= 0) {
+            const i32 sm = sieve_most_;
+            sieve_most_ = -1;
+            if (hopeless(f, sm, sieve_paid_)) {
+                sieved_ = true;
+                return {sm + 8, 0, 0};
+            }
         }
         i16* const t = glance_.text();
         for (i32 k = 0; k < bases + 48; k += 32) {
@@ -5289,7 +5889,7 @@ private:
                     const size_t c = size_t(use[size_t(k)]);
                     if (look && std::any_of(shown.begin(), shown.end(), [&](i32 h) {
                             const Kin &x = look->kin[size_t(h)], &y = look->kin[size_t(k)];
-                            return 2 * (std::min(x.q1, y.q1) - std::max(x.q0, y.q0)) >= y.q1 - y.q0;
+                            return 2 * i64(std::min(x.q1, y.q1) - std::max(x.q0, y.q0)) >= y.q1 - y.q0;
                         })) {
                         ++crowd_;
                         continue;
@@ -5353,7 +5953,7 @@ private:
                 }
             }
             if (!found || stray_) break;
-            if (2 * Q_.n < 400) {
+            if (Q_.n < 200) {
                 discount(pool);  // too short for the question below
             } else {
                 const auto way = explain(pool);
@@ -5542,7 +6142,7 @@ private:
         double kin = 0, m = 0;
         std::vector<double> d2(size_t(g1) + 1, -1);
         for (const Kin& y : l.kin) {
-            if (&y == &x || 2 * (std::min(x.q1, y.q1) - std::max(x.q0, y.q0)) < x.q1 - x.q0 ||
+            if (&y == &x || 2 * i64(std::min(x.q1, y.q1) - std::max(x.q0, y.q0)) < x.q1 - x.q0 ||
                 y.same(x.txt, x.near(x.q0 + (x.q1 - x.q0) / 2), x.q0 + (x.q1 - x.q0) / 2))
                 continue;
             if (const double g = within(y.at); g >= 1) {
@@ -5610,7 +6210,7 @@ private:
         for (const Aln& x : pool) {  // places that were aligned: where only one of the two disagrees with the read,
                                      // the copies differ
             const i32 lo = std::max(q0, x.q0), hi = std::min(q1, x.q1);
-            if (2 * (hi - lo) < q1 - q0 || known(x.txt, line(x))) continue;
+            if (2 * i64(hi - lo) < q1 - q0 || known(x.txt, line(x))) continue;
             if (const auto met = [&](i32 q) { return here_too(x.txt, q, x.at(q) - q); }; met(lo + (hi - lo) / 6) || met(lo + (hi - lo) / 2) || met(hi - 1 - (hi - lo) / 6)) continue;
             double both = 0;
             int here = 0, there = 0, large = 0;
@@ -5666,7 +6266,7 @@ private:
             const double g1 = double(std::unique(mine.begin(), mine.end()) - mine.begin());
             double near = -1, self = 0;
             for (const Kin& y : l.kin) {
-                if (2 * (std::min(q1, y.q1) - std::max(q0, y.q0)) < q1 - q0) continue;
+                if (2 * i64(std::min(q1, y.q1) - std::max(q0, y.q0)) < q1 - q0) continue;
                 const double g = double(std::upper_bound(y.at.begin(), y.at.end(), q1 - k) -
                                         std::lower_bound(y.at.begin(), y.at.end(), q0));
                 if (g < 1) continue;
@@ -5777,7 +6377,7 @@ private:
         for (size_t i = 1; i < use.size() && i < 8; ++i) {
             const Chain& y = chain_[size_t(use[i])];
             const i32 lo = std::max(x.q0, y.q0), hi = std::min(x.q1, y.q1);
-            if (2 * (hi - lo) < x.q1 - x.q0) continue;
+            if (2 * i64(hi - lo) < x.q1 - x.q0) continue;
             mark(y, my);
             int a = 0, b = 0, turns = 0, last = 0;
             for (size_t z = 0; z < start_.size(); ++z)
@@ -5802,7 +6402,7 @@ private:
             if (i != w) {
                 const Aln& y = pool[i];
                 const i32 lo = std::max(x.q0, y.q0), hi = std::min(x.q1, y.q1);
-                if (2 * (hi - lo) < x.q1 - x.q0) continue;
+                if (2 * i64(hi - lo) < x.q1 - x.q0) continue;
                 int a = 0, b = 0;
                 auto p = std::lower_bound(x.ev.begin(), x.ev.end(), lo, [](const Ev& e, i32 q) { return e.q < q; }),
                      q = std::lower_bound(y.ev.begin(), y.ev.end(), lo, [](const Ev& e, i32 v) { return e.q < v; });
@@ -5925,7 +6525,7 @@ private:
             // the same stretch and differ in a few bases are copies between which sequence has been exchanged: the
             // molecule still lies at one of them. The pieces of one chain do follow each other: the gap between them
             // is an ordinary insertion or deletion, even if each of them can be carried on to the ends of the read.
-            const size_t B = size_t(std::upper_bound(solid_.begin(), solid_.end(), b.q0, [](i32 q, const Solid& x) { return q < x.q1; }) - solid_.begin());
+            const size_t B = size_t(std::upper_bound(solid_.begin(), solid_.end(), std::min(b.q0, b.q1 - OWN), [](i32 q, const Solid& x) { return q < x.q1; }) - solid_.begin());
             for (size_t k = 0; k < N; ++k) {
                 const Lies& e = lies_[k];
                 if (k == j || !((b.q0 - e.q0 >= OWN && b.q1 - e.q1 >= OWN) || (e.line >> 8 == b.line >> 8 && e.line < b.line))) continue;
@@ -6120,14 +6720,19 @@ public:
     }
     void order(std::vector<Aln>& p)
         const {  // best first, each place once; equals are drawn by lot, the lot being the read itself
+        if (p.size() <= 1) return;
         std::sort(p.begin(), p.end(),
                   [&](const Aln& a, const Aln& b) { return a.S != b.S ? a.S > b.S : earlier(a, b); });
-        std::vector<Aln> u;
-        for (auto& a : p) {
+        size_t kept = 0;
+        for (size_t i = 0; i < p.size(); ++i) {
             bool dup = false;
-            for (auto& b : u) dup |= same_place(a, b);
-            if (!dup) u.push_back(std::move(a));
+            for (size_t j = 0; j < kept && !dup; ++j) dup = same_place(p[i], p[j]);
+            if (dup) continue;
+            if (kept != i) p[kept] = std::move(p[i]);
+            ++kept;
         }
+        p.resize(kept);
+        std::vector<Aln>& u = p;
         for (size_t i = 0; i < u.size();) {
             size_t j = i;
             while (j < u.size() && u[j].S > u[i].S - 1e-6) ++j;
@@ -6138,7 +6743,6 @@ public:
             }
             i = j;
         }
-        p.swap(u);
     }
 
     int edits(const Aln& A) const {  // mismatches and gap bases
@@ -6184,11 +6788,11 @@ public:
         if (!left) return {-1e9, -1e9, 0};
         double top = -1e9;
         for (const Aln& x : p)
-            if (2 * (std::min(q1, x.q1) - std::max(q0, x.q0)) > q1 - q0) top = std::max(top, x.S);
+            if (2 * i64(std::min(q1, x.q1) - std::max(q0, x.q0)) > q1 - q0) top = std::max(top, x.S);
         double sum = listed_;
         bool best = true;
         for (const Aln& x : p)
-            if (2 * (std::min(q1, x.q1) - std::max(q0, x.q0)) > q1 - q0) {
+            if (2 * i64(std::min(q1, x.q1) - std::max(q0, x.q0)) > q1 - q0) {
                 if (best && x.S == top) best = false;
                 else sum += std::exp2(x.S - top + 60);
             }
@@ -6755,13 +7359,13 @@ public:
                 const bool same = i32(k) == j || (share > 0 && x.txt == a.txt && std::abs(x.at(t) - a.at(t)) <= 8);
                 there += share;
                 if (same) here += share;
-                else if (2 * (std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (!next || x.S > next->S))
+                else if (2 * i64(std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (!next || x.S > next->S))
                     next = &x;
             }
             if (anchor >= 0) {
                 next = nullptr;
                 for (const Aln& x : p)
-                    if (2 * (std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (!next || x.S > next->S) &&
+                    if (2 * i64(std::min(a.q1, x.q1) - std::max(a.q0, x.q0)) > a.q1 - a.q0 && (!next || x.S > next->S) &&
                         !(x.txt == a.txt && std::abs((x.o0 - x.q0) - (a.o0 - a.q0)) <= 8))
                         next = &x;
             }
@@ -6972,9 +7576,11 @@ public:
             if (S.a.ops.empty() || score(S.a) + ((S.a.q0 > 0) + (S.a.q1 < Q_.n)) * rate_.clip < place_) continue;
             S.trust.elsewhere = there > 0 ? std::clamp(1 - here / there, 0.0, 1.0) : 1;
             S.err = std::max(0.5, S.trust.elsewhere);
-            S.odds = 3 * S.trust.elsewhere < 1 ? Trust::ONE : Trust::NONE;
+            S.trust.gone = 10 * Trust::SURE;  // never more than MAPQ 1, and 0 if another place is half as likely
+            S.trust.hidden = 3 * S.trust.elsewhere < 1 ? 0 : 1;
+            S.odds = S.trust.mapq_odds();
             for (size_t k = 0; k < p.size(); ++k)
-                if (k != j && 2 * (std::min(a.q1, p[k].q1) - std::max(a.q0, p[k].q0)) > a.q1 - a.q0) S.second = std::max(S.second, double(path_score(p[k])));
+                if (k != j && 2 * i64(std::min(a.q1, p[k].q1) - std::max(a.q0, p[k].q0)) > a.q1 - a.q0) S.second = std::max(S.second, double(path_score(p[k])));
             const size_t to = size_t(std::find_if(out.begin(), out.end(), [&](const Segment& x) { return x.a.q0 > S.a.q0; }) - out.begin());
             out.insert(out.begin() + i64(to), std::move(S));
             fresh.insert(fresh.begin() + i64(to), 1);

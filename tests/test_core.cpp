@@ -1,6 +1,8 @@
-// Parts of the program that are hard to reach from outside: coordinates beyond 2^34, and sorting in little memory.
+// Parts of the program that are hard to reach from outside: coordinates beyond 2^30 and 2^34, and sorting in little memory.
 #include "../src/stadia/pipeline.hpp"
+#include <fstream>
 #include <random>
+#include <set>
 using namespace stadia;
 
 static int failed = 0;
@@ -85,6 +87,89 @@ static void mosaics() {
     CHECK(way.size() == 3 && way.back().to == 1'700'000'000);
 }
 
+namespace stadia {
+struct Inside {
+    // Fragments of short reads in and around repeats: the quick way finds the same chains as the other, in the same order.
+    static void chains(Aligner& al) {
+        Rng r(13);
+        struct Seen {
+            double f;
+            size_t hidden;
+            std::vector<std::array<i64, 4>> fr;
+        };
+        const auto seen = [&] {
+            std::vector<Seen> v;
+            for (const auto& c : al.chain_) {
+                Seen s{c.f, size_t(al.hidden_), {{c.q0, c.q1, c.o0, c.o1}}};
+                for (const i32 z : al.fr_of(c)) {
+                    const Frag& f = al.frag_[size_t(z)];
+                    s.fr.push_back({f.q, f.n, f.o, f.txt});
+                }
+                v.push_back(std::move(s));
+            }
+            return v;
+        };
+        size_t most = 0, hidden = 0;
+        for (int round = 0; round < 3000; ++round) {
+            const i32 n = 60 + i32(r() % 960), k = al.ix_.k;
+            const u64 places = 1 + r() % (round % 7 ? 12 : 400), texts = 1 + r() % 4, spread = round % 5 ? 30 : 3000;
+            std::set<std::tuple<u32, i32, i64>> had;
+            std::vector<Frag> fr;
+            for (u64 p = 0; p < places; ++p) {
+                const u32 txt = u32(r() % (2 * texts));
+                i64 d = i64(2000 + r() % (round % 3 ? 60000 : 9000));
+                for (i32 q = i32(r() % u64(n)); q + k <= n;) {
+                    Frag f{};
+                    f.txt = txt, f.q = q, f.n = std::min(n - q, k + i32(r() % 40)), f.o = d + q;
+                    if (f.o >= 0 && had.insert({txt, q, f.o}).second) fr.push_back(f);
+                    q += r() % 4 ? f.n + i32(r() % 20) : 1 + i32(r() % u64(f.n));
+                    if (r() % 3 == 0) d += i64(r() % (2 * spread)) - i64(spread);
+                }
+            }
+            for (size_t i = fr.size(); i > 1; --i) std::swap(fr[i - 1], fr[r() % i]);
+            if (fr.size() < 3) continue;
+            al.Q_.n = n;
+            al.reach_ = Aligner::MAXGAP;
+            al.frag_ = fr;
+            const bool quick = al.quick_chains();
+            const auto a = seen();
+            const size_t lost = size_t(al.hidden_);
+            al.frag_ = fr;
+            al.any_chains();
+            const auto b = seen();
+            CHECK(quick && lost == size_t(al.hidden_) && a.size() == b.size());
+            for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) CHECK(a[i].f == b[i].f && a[i].fr == b[i].fr);
+            most = std::max(most, fr.size());
+            hidden += lost > 0;
+        }
+        CHECK(most > 1000 && hidden > 20);
+    }
+    // The same of the prices of a jump and of a turn.
+    static void far_along(const Aligner& al) {
+        constexpr i32 SHIFT = 1'900'000'000;
+        const auto piece = [](u32 txt, i32 q0, i32 q1, i64 o, i64 shift) {
+            Aln a;
+            a.txt = txt, a.q0 = q0, a.q1 = q1, a.o0 = o, a.o1 = o + (q1 - q0) + shift;
+            a.run = {{q0, o}, {q0 + 1000, o + 1000 + shift}};
+            return a;
+        };
+        for (const u32 txt : {0u, 1u}) {
+            double price[2][2];
+            for (int s = 0; s < 2; ++s) {
+                const i32 by = s ? SHIFT : 0;
+                const Aln a = piece(0, by + 1000, by + 9000, 50000, 0), b = piece(txt, by + 5000, by + 15000, txt ? 3000000000LL - 58000 : 54000, 3);
+                CHECK(!Aligner::apart({a, b}));
+                CHECK(Aligner::apart({a, piece(txt, by + 1005, by + 15000, 54000, 0)}));
+                price[s][0] = al.jump(a, b);
+                price[s][1] = al.turn(a, b);
+            }
+            CHECK(price[0][0] == price[1][0] && price[0][1] == price[1][1]);
+        }
+        CHECK(Aligner::apart({}));
+    }
+};
+}  // namespace stadia
+
 // A contig keeps less for each of its bases than a read, and gets the same places with the same scores.
 static void contigs() {
     Rng r(4);
@@ -120,6 +205,10 @@ static void contigs() {
     ref.td.build(g, team);
     ref.cx.build(g, team);
     Aligner al(g, ref.ix, ref.td, ref.cx);
+    {
+        Aligner other(g, ref.ix, ref.td, ref.cx);
+        Inside::chains(other);
+    }
     const size_t most = Query::most;
     size_t shown = 0;
     for (int round = 0; round < 120; ++round) {
@@ -149,6 +238,58 @@ static void contigs() {
     }
     Query::most = most;
     CHECK(shown > 120);
+}
+
+// A query of more than 2^30 bases: the same pieces far along it give the same path and the same prices as near its start.
+static void long_queries() {
+    constexpr i32 SHIFT = 1'900'000'000;
+    Rng r(11);
+    int joined = 0;
+    for (int round = 0; round < 200; ++round) {
+        const size_t N = 2 + r() % 8;
+        std::vector<std::array<i32, 2>> at(N);
+        std::vector<std::vector<Ev>> ev(N);
+        for (size_t j = 0; j < N; ++j) {
+            const i32 a = i32(j) * 3000 + i32(r() % 2000), b = a + 2000 + i32(r() % 6000);
+            at[j] = {a, b};
+            for (int k = int(r() % 5); k--;) {
+                const i32 q = a + 1 + i32(r() % u64(b - a - 2));
+                ev[j].push_back({q, q + 1, double(1 + r() % 80), true});
+            }
+            std::sort(ev[j].begin(), ev[j].end(), [](const Ev& x, const Ev& y) { return x.q < y.q; });
+        }
+        Mosaic::Links into;
+        for (size_t j = 0; j < N; ++j) {
+            for (size_t k = 0; k < N; ++k)
+                if (at[j][0] - at[k][0] >= 20 && at[j][1] - at[k][1] >= 20) into.add(k, double(20 + r() % 30));
+            into.next();
+        }
+        std::vector<Mosaic::Step> way[2];
+        std::vector<i32> when[2];
+        double best[2], Z[2];
+        const i32 anchor = round % 3 ? -1 : i32(r() % N);
+        for (int s = 0; s < 2; ++s) {
+            const i32 by = s ? SHIFT : 0;
+            Mosaic m;
+            auto e = ev;
+            for (size_t j = 0; j < N; ++j) {
+                for (Ev& x : e[j]) x.q += by, x.e += by;
+                m.p.push_back({at[j][0] + by, at[j][1] + by, double(at[j][0]) / 10, double(40000 - at[j][1]) / 10, &e[j]});
+            }
+            m.into = into;
+            best[s] = m.best(way[s], anchor);
+            m.sum(way[s]);
+            Z[s] = m.Z;
+            when[s] = m.when;
+            for (auto& w : way[s]) w.from -= by, w.to -= by;
+            for (i32& w : when[s]) w -= by;
+        }
+        joined += way[0].size() > 1;
+        CHECK(best[0] == best[1] && Z[0] == Z[1] && when[0] == when[1] && way[0].size() == way[1].size());
+        for (size_t i = 0; i < std::min(way[0].size(), way[1].size()); ++i)
+            CHECK(way[0][i].piece == way[1][i].piece && way[0][i].from == way[1][i].from && way[0][i].to == way[1][i].to);
+    }
+    CHECK(joined > 100);
 }
 
 static void wide_coordinates() {
@@ -197,6 +338,8 @@ static void wide_coordinates() {
         CHECK(p.ctg == x.ctg && p.pos == i64(x.at + at) && p.end == p.pos + i64(n) && p.rev == rev && p.nm <= 1);
         CHECK(p.mapq >= 20);
     }
+    long_queries();
+    Inside::far_along(al);
 }
 
 // Records of all sizes, some much larger than a block, many at one place, through memory and through the temporary
@@ -288,6 +431,110 @@ static void sorting() {
     }
     ::rename(path.c_str(), (dir + "/check.bam").c_str());  // for tests with other programs
     ::rename((path + ".bai").c_str(), (dir + "/check.bam.bai").c_str());
+}
+
+// Two haplotypes that differ from the reference, and at one place a third one: only its reads lose MAPQ. At another place lie
+// 50 times as many reads as usual, with many differences: several threads share it. Through memory and through the temporary
+// file, by any number of threads.
+static void second_look() {
+    Rng r(3);
+    Genome g;
+    for (const char* c : {"a", "b"}) {
+        g.ctg.push_back({c, g.G, 400000, 0});
+        g.G += 400000;
+    }
+    Writer w(g, "");
+    std::vector<Placed> none;
+    struct In {
+        Bytes rec;
+        Claim claim;
+    };
+    std::vector<In> in;
+    size_t total = 0;
+    const auto reads = [&](char name, u32 ctg, i64 from, i64 to, size_t n, size_t len, u32 apart, u32 seed, float odds) {  // of a haplotype with a difference at about every so many bases
+        for (size_t i = 0; i < n; ++i) {
+            const i64 at = from + i64(r() % u64(to - from - i64(len)));
+            const std::string q(len, 'I'), id = name + std::to_string(i);
+            std::string s = dna(r, len);
+            Placed p;
+            p.main = true;
+            p.ctg = ctg;
+            p.pos = at;
+            p.end = at + i64(len);
+            p.mapq = 60;
+            p.claim = {odds, 60};
+            for (size_t k = 0; k < len; ++k) {
+                const u64 h = mix64(u64(at) + k + (u64(seed) << 40));
+                const bool x = h % apart == 0;
+                if (x) s[k] = "ACGT"[h >> 40 & 3];
+                push(p.cigar, x ? 'X' : '=', 1);
+            }
+            const Rec x{id, s, q, {}};
+            in.push_back({{}, p.claim});
+            w.bam(in.back().rec, Row{&x, 0, &p, nullptr, &none});
+            total += in.back().rec.n;
+        }
+    };
+    for (u32 c = 0; c < 2; ++c) {
+        reads('1', c, 0, 400000, 1000, 6000, 1200, 1, -99);
+        reads('2', c, 0, 400000, 1000, 6000, 1200, 2, -99);
+    }
+    reads('3', 0, 100000, 140000, 100, 6000, 120, 3, 1.5f);
+    reads('4', 1, 200000, 212000, 1500, 6000, 15, 4, 1.5f);
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/look.bam";
+    std::string want;
+    std::map<std::string, int> alone;  // MAPQ of each record
+    int round = 0;
+    for (const auto& [threads, budget] : {std::pair<int, size_t>{1, 1ULL << 40}, {4, 1ULL << 40}, {1, 8 << 20}, {5, 1 << 20}, {4, 1ULL << 40}, {3, 8 << 20}}) {
+        // At last contigs lie over all of them, in numbers: they change nothing, and keep what they have.
+        const bool contigs = ++round > 4;
+        if (round == 5) reads('5', 0, 0, 400000, 100, 100000, 1200, 5, Claim::CONTIG);
+        {
+            Team team(threads);
+            Sorter s(g, team, path, budget);
+            std::vector<size_t> v(in.size());
+            std::iota(v.begin(), v.end(), size_t(0));
+            std::shuffle(v.begin(), v.end(), r);
+            std::atomic<size_t> next{0};
+            while (next < v.size()) {
+                team.run([&](int t) {
+                    for (size_t i; !s.full() && (i = next.fetch_add(1)) < v.size();) s.add(t, in[v[i]].rec.data(), in[v[i]].rec.n, in[v[i]].claim);
+                });
+                if (next < v.size()) s.spill();
+            }
+            s.finish("@HD\tVN:1.6\tSO:coordinate\n");
+        }
+        const std::string b = file(path);
+        if (!want.empty() && !contigs) {
+            CHECK(b == want);
+            continue;
+        }
+        want = b;
+        Bytes raw;
+        bgzf::Codec codec;
+        for (size_t k = 0; k < b.size();) {
+            const auto f = bgzf::frame(reinterpret_cast<const u8*>(b.data()) + k, b.size() - k);
+            if (!f.size || !codec.open(reinterpret_cast<const u8*>(b.data()) + k, f, raw)) break;
+            k += f.size;
+        }
+        std::map<char, std::array<int, 2>> n;
+        std::map<std::string, int> all;
+        size_t at = 8 + bgzf::get<u32>(raw.data() + 4);
+        for (u32 c = bgzf::get<u32>(raw.data() + std::exchange(at, at + 4)); c; --c) at += 8 + bgzf::get<u32>(raw.data() + at);
+        for (; at < raw.n; at += 4 + bgzf::get<u32>(raw.data() + at)) {
+            const char* const x = raw.data() + at;
+            const int q = u8(x[13]);
+            ++n[x[36]][q < 5];
+            if (x[36] == '5') CHECK(q == 60);
+            else all[std::string(x + 4, 8) + (x + 36)] = q;
+        }
+        if (!contigs) alone = all;
+        CHECK(all == alone);
+        CHECK(n['1'][1] == 0 && n['2'][1] == 0 && n['1'][0] == 2000 && n['2'][0] == 2000);
+        CHECK(n['3'][1] > 85 && n['3'][0] + n['3'][1] == 100 && n['4'][0] + n['4'][1] == 1500);
+    }
+    ::unlink(path.c_str());
+    ::unlink((path + ".bai").c_str());
 }
 
 // The vector kernels against the plain recurrences.
@@ -439,6 +686,161 @@ static void repeats() {
         }
     }
 }
+
+// A record that is longer than a piece of the file is found once its text is there, not when the file ends.
+static void long_records() {
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/long.fq";
+    Rng r(15);
+    const std::string few = dna(r, 9000);
+    std::vector<size_t> sizes{20, 7'000'000, 300, 2'600'000, 5'300'000, 9000};
+    for (int k = 0; k < 4000; ++k) sizes.push_back(9000);
+    {
+        std::ofstream f(path);
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            std::string s;
+            while (s.size() < sizes[k]) s += few;
+            s.resize(sizes[k]);
+            f << '@' << k << '\n' << s << "\n+\n" << std::string(s.size(), 'I') << '\n';
+        }
+    }
+    bgzf::Codec codec;
+    Stream s(path);
+    size_t text = 0, seen = 0, used = 0, most = 0;
+    for (;;) {
+        Block b;
+        const bool more = s.parse(b, 0, ~0ULL, ~size_t(0));
+        for (const Item& i : b.r[0]) {
+            CHECK(i.r.name == std::to_string(seen) && i.r.seq.size() == sizes[seen] && i.r.qual.size() == sizes[seen]);
+            used += 2 * sizes[seen++];
+        }
+        most = std::max(most, text - std::min(text, used));
+        if (!more) break;
+        auto p = s.fetch(s.claim(), codec);
+        text += p.buf->n - p.beg;
+        s.deliver(std::move(p));
+        s.join(s.take());
+    }
+    CHECK(seen == sizes.size());
+    CHECK(most < 2 * 14'000'000 + 2 * Stream::PLAIN);
+    ::unlink(path.c_str());
+}
+
+// Paths that begin with a long gap, and limits just above what they cost: a search is given up only when no path is left.
+static void borders() {
+    Rng r(12);
+    Grid grid;
+#if defined(__x86_64__) && defined(__GNUC__)
+    const bool wide = wide_vectors;
+#endif
+    const auto pick = [&](u64 n) { return int(r() % n); };
+    for (int round = 0; round < 4000; ++round) {
+        std::string t = dna(r, 120 + r() % 500), q = t;
+        for (char& c : q)
+            if (!pick(80)) c = "ACGT"[r() & 3];
+        const size_t g = 50 + r() % (round % 8 ? 150 : 900), at = r() % q.size();
+        if (round % 4 > 1) {  // and come back later, in part
+            const std::string more = dna(r, 1 + r() % g);
+            if (round & 1) q.insert(at, more);
+            else t.insert(at, more);
+        }
+        (round & 1 ? t : q).insert(0, dna(r, g));
+        Pen P = round % 3 ? Pen{40, 78, 7, 162, 3, 2} : Pen{10, 12, 5, 52, 3};
+        if (round % 5 == 0) P.o2 = 1 << 26;
+        const size_t n = q.size(), m = t.size();
+        std::vector<int> H(m + 1), D1(m + 1, 1 << 28), D2 = D1;
+        for (size_t j = 0; j <= m; ++j) H[j] = gap(P, int(j));
+        for (size_t i = 1; i <= n; ++i) {
+            int corner = H[0], I1 = 1 << 28, I2 = 1 << 28;
+            H[0] = gap(P, int(i));
+            for (size_t j = 1; j <= m; ++j) {
+                I1 = std::min(I1, H[j - 1] + P.o1) + P.e1;
+                I2 = std::min(I2, H[j - 1] + P.o2) + P.e2;
+                D1[j] = std::min(D1[j], H[j] + P.o1) + P.e1;
+                D2[j] = std::min(D2[j], H[j] + P.o2) + P.e2;
+                const int s = corner + (q[i - 1] == t[j - 1] ? 0 : P.x);
+                corner = H[j];
+                H[j] = std::min({s, I1, I2, D1[j], D2[j]});
+            }
+        }
+        int end = 1 << 28;  // of the paths that reach the text at all
+        for (size_t j = 1; j <= m; ++j) end = std::min(end, H[j] + int(n) - int(j));
+        const auto Q = packed(q), T = packed(t);
+        const View v{Q.data(), int(n), T.data(), int(m)};
+        const int more = 1 + pick(round & 8 ? 4 : 100);
+        for (int k = 0; k < 2; ++k) {
+#if defined(__x86_64__) && defined(__GNUC__)
+            wide_vectors = wide && k;
+#endif
+            Ops ops;
+            i32 used = 0;
+            CHECK(grid.global(v, P, H[m] + more, ops) == H[m]);
+            ops.clear();
+            CHECK(grid.open_end(v, P, end + more, ops, used) == end);
+        }
+    }
+#if defined(__x86_64__) && defined(__GNUC__)
+    wide_vectors = wide;
+#endif
+}
+
+// What says that a place is hopeless never claims more than the side of a match really costs.
+#if defined(__x86_64__) && defined(__GNUC__) && defined(__AVX2__) && !defined(STADIA_PORTABLE)
+static void sieves() {
+    Rng r(14);
+    Glance glance;
+    int ruled = 0;
+    for (int round = 0; round < 20000 && wide_vectors; ++round) {
+        const i32 n = 30 + i32(r() % (round % 4 ? 220 : 480));
+        std::string t = dna(r, size_t(n) + 400), q;
+        const u64 some = 4 + r() % 40, gaps = 20 + r() % 200;
+        const size_t at = 150 + r() % 50;
+        const i32 from = i32(r() % u64(n)), k = std::min(n - from, 12);  // the match is at [from, from + k)
+        for (size_t i = 0; i < size_t(n); ++i) q += t[at + i];
+        const auto change = [&](size_t i) {
+            if (!(r() % some)) q[i] = "ACGT"[r() & 3];
+            if (!(r() % gaps)) (r() & 1) ? void(q.insert(i, dna(r, 1 + r() % 24))) : void(q.erase(i, 1 + r() % 9));
+        };
+        std::string head = q.substr(0, size_t(from)), mid = q.substr(size_t(from), size_t(k)), tail = q.substr(size_t(from + k));
+        const size_t h = head.size(), l = tail.size();
+        q = tail;
+        for (size_t i = 0; i < q.size(); ++i) change(i);
+        q += dna(r, l);
+        tail = q.substr(0, l);
+        q = std::string(head.rbegin(), head.rend());
+        for (size_t i = 0; i < q.size(); ++i) change(i);
+        q += dna(r, h);
+        head = q.substr(0, h);
+        std::reverse(head.begin(), head.end());
+        q = head + mid + tail;
+        std::vector<u8> code(q.size());
+        std::vector<double> miss(q.size()), upto(q.size() + 1, 0.0);
+        for (size_t i = 0; i < size_t(n); ++i) {
+            code[i] = code_table()[u8(q[i])];
+            miss[i] = 1 + double(r() % 120) / 8;
+            upto[i + 1] = upto[i] + double(round & 1 ? r() % 17 : 1) / 8;
+        }
+        glance.read(n, 2 + double(r() % 90) / 8, 0.25 + double(r() % 30) / 8, code.data(), [&](i32 i) { return miss[size_t(i)]; }, upto.data(), double(r() % 160) / 8);
+        CHECK(glance.sieve_ready());
+        const auto text = [&](i32 i) {
+            u64 w = 0;
+            for (i32 b = 0; b < 32; ++b) w |= u64(code_table()[u8(t[size_t(i64(at) + i + b)])]) << (2 * b);
+            return w;
+        };
+        for (const bool behind : {false, true}) {
+            const i32 edge = behind ? from + k : from, bases = behind ? n - edge : edge;
+            if (bases <= 0) continue;
+            for (i32 i = 0; i < bases + 32; ++i) glance.text()[i] = i16(code_table()[u8(t[size_t(i64(at) + (behind ? edge + i : edge - 1 - i))])]);
+            const i32 cost = glance.run(behind, bases, 1 << 28).cost, limit = round % 3 ? 8000 : i32(r() % 800), enough = i32(r() % u64(std::min(limit, 400) + 1));
+            const i32 least = glance.at_least(behind, edge, limit, enough, text);
+            CHECK(least <= cost);
+            ruled += least > 0;
+        }
+    }
+    CHECK(!wide_vectors || ruled > 2000);
+}
+#else
+static void sieves() {}
+#endif
 
 // Windows that are nearly too large, or too large: both widths find the same path, or none.
 #if defined(__x86_64__) && defined(__GNUC__)
@@ -714,6 +1116,9 @@ int main() {
     long_operations();
     kernels();
     repeats();
+    borders();
+    long_records();
+    sieves();
     large_windows();
     mosaics();
     contigs();
@@ -726,6 +1131,7 @@ int main() {
     }
 #endif
     sorting();
+    second_look();
     wide_coordinates();
     std::printf(failed ? "%d checks failed\n" : "all checks passed\n", failed);
     return failed != 0;

@@ -6,27 +6,11 @@
 // A long record is compressed by the thread that has just made it and gets blocks of its own. Such records take a third of
 // the memory, and in the end they are only put in their place. Repeats between neighbouring reads are lost to them, which
 // makes the file about 1 % larger.
+// Before the file is written, MAPQ is looked at once more, now that all reads of a place are at hand (see look.hpp).
 #pragma once
-#include "record.hpp"
+#include "look.hpp"
 namespace stadia {
 
-struct Entry {  // a record and what its place in the file depends on
-    u64 key, tie;  // contig, position, strand; a hash of the record
-    u64 at;        // position on the reference with all contigs in a row
-    const char* p;
-    u32 size;
-    i32 end;
-    u16 flag;
-    bool packed = false;  // p holds finished blocks
-    bool operator<(const Entry& o) const {
-        if (key != o.key) return key < o.key;
-        if (tie != o.tie) return tie < o.tie;
-        return size != o.size ? size < o.size : std::memcmp(p, o.p, size) < 0;
-    }
-    static constexpr u64 NOWHERE = ~0ULL;  // behind all places
-    i32 contig() const { return key == NOWHERE ? -1 : i32(i64(key >> 33) - 1); }
-    i64 pos() const { return key == NOWHERE ? -1 : i64(key >> 1 & 0xFFFFFFFF) - 1; }
-};
 struct Slab {  // records of one thread, back to back
     static constexpr size_t SIZE = 16 << 20;
     std::unique_ptr<Table<char>> b;
@@ -153,22 +137,37 @@ class Sorter {
     std::mutex m_;
     std::atomic<size_t> used_{0};
     std::vector<bgzf::Codec> codec_;
-    std::vector<Bytes> packed_;
+    struct Made {
+        Bytes packed, trace;
+        std::vector<u64> differ;
+    };
+    std::vector<Made> made_;  // by each thread, of the record at hand
     // the temporary file
-    struct Lump {
-        u64 window, at;
-        u32 size, raw, n;
-    };  // sorted records of one window of one run
+    struct Stored {
+        u64 at = 0;
+        u32 size = 0, raw = 0;
+    };
+    struct Lump : Look::Extent {
+        u64 window = 0;
+        Stored rec, trace;
+        u32 n = 0;
+        void lies(u64 at, size_t size) {  // the records there, and the traces behind `size` bytes of them
+            rec.at += at;
+            trace.at += at + size;
+        }
+    };  // sorted records of one window of one run, and their traces
     struct Head {
         u64 key, tie, at;
         u32 size;
         i32 end;
-        u16 flag, packed;
-        u32 pad = 0;
+        u16 flag;
+        u8 packed, mapq;
+        float odds;
     };
     std::vector<std::vector<Lump>> run_;
     int spill_ = -1;
     u64 spilled_ = 0, records_ = 0;
+    Look look_;
     std::mutex shed_;  // one thread at a time writes a run while others add records
     static constexpr size_t LUMP = 256 << 10;
 
@@ -202,8 +201,31 @@ class Sorter {
     }
     void close_slab(Slab& s) {
         const std::lock_guard<std::mutex> l(m_);
-        if (!s.e.empty()) full_.push_back(std::move(s));
+        if (s.b) full_.push_back(std::move(s));
         s = Slab();
+    }
+    const char* keep(int t, const char* p, size_t n, const char* q = nullptr, size_t m = 0) {  // a copy of both that lasts until the next release
+        Slab& s = open_[size_t(t)];
+        if (!s.b || s.n + n + m > s.b->size()) {
+            close_slab(s);
+            {
+                const std::lock_guard<std::mutex> l(m_);
+                if (n + m <= Slab::SIZE && !spare_.empty()) {
+                    s.b = std::move(spare_.back());
+                    spare_.pop_back();
+                }
+            }
+            if (!s.b) {
+                s.b = std::make_unique<Table<char>>();
+                s.b->create(std::max(n + m, Slab::SIZE));
+            }
+            used_ += s.b->size();
+        }
+        char* const to = s.b->data() + s.n;
+        std::memcpy(to, p, n);
+        if (m) std::memcpy(to + n, q, m);
+        s.n += n + m;
+        return to;
     }
     // All collected records in their final order, sorted by all threads. The table is not cleared first: one thread would do that.
     void collect(Table<Entry>& all) {
@@ -294,18 +316,37 @@ class Sorter {
         cut.push_back(n);
         return cut;
     }
-    static Lump lump(const Entry* a, const Entry* b, bgzf::Codec& codec, Bytes& raw, Bytes& z) {  // appended to z
-        const size_t begin = z.n;
-        raw.n = 0;
+    struct Press {
+        Bytes raw, trace, z, y;  // records and their traces, and both compressed
+    };
+    Lump lump(const Entry* a, const Entry* b, int t, Press& w) {  // appended to z and y; noted by thread t
+        Lump l;
+        l.window = Cutter::window(*a);
+        l.rec.at = w.z.n;
+        l.trace.at = w.y.n;
+        l.n = u32(b - a);
+        w.raw.n = w.trace.n = 0;
         size_t packed = 0;
         for (const Entry* e = a; e < b; ++e) {
             if (e->packed) packed += e->size;
-            raw.pod(Head{e->key, e->tie, e->at, e->size, e->end, e->flag, e->packed});
-            raw.put(e->p, e->size);
+            const Head h{e->key, e->tie, e->at, e->size, e->end, e->flag, e->packed, e->mapq, e->odds};
+            w.raw.pod(h);
+            w.raw.put(e->p, e->size);
+            l.take(*e);
+            look_.note(*e, t);
+            if (!e->tells()) continue;
+            w.trace.pod(h);
+            w.trace.put(e->p + e->size, Look::Trace::size(e->p + e->size));
         }
-        for (size_t i = 0; i < raw.n; i += bgzf::FILL) codec.block(raw.data() + i, std::min(bgzf::FILL, raw.n - i), z, 2 * packed > raw.n);
-        if (raw.n >> 32) die("record too long");
-        return {Cutter::window(*a), begin, u32(z.n - begin), u32(raw.n), u32(b - a)};
+        bgzf::Codec& c = codec_[size_t(t)];
+        for (size_t i = 0; i < w.raw.n; i += bgzf::FILL) c.block(w.raw.data() + i, std::min(bgzf::FILL, w.raw.n - i), w.z, 2 * packed > w.raw.n);
+        for (size_t i = 0; i < w.trace.n; i += bgzf::FILL) c.block(w.trace.data() + i, std::min(bgzf::FILL, w.trace.n - i), w.y);
+        if (w.raw.n >> 32 || w.trace.n >> 32) die("record too long");
+        l.rec.size = u32(w.z.n - l.rec.at);
+        l.rec.raw = u32(w.raw.n);
+        l.trace.size = u32(w.y.n - l.trace.at);
+        l.trace.raw = u32(w.trace.n);
+        return l;
     }
     void release(bool keep = true) {
         team_.each(full_.size(), [&](size_t i, int) {
@@ -457,7 +498,7 @@ class Sorter {
 
 public:
     Sorter(const Genome& g, Team& team, const std::string& path, size_t budget)
-        : g_(g), team_(team), path_(path), tmp_(path + ".tmp." + std::to_string(::getpid())), budget_(budget), open_(size_t(team.size())), codec_(size_t(team.size())), packed_(size_t(team.size())) {
+        : g_(g), team_(team), path_(path), tmp_(path + ".tmp." + std::to_string(::getpid())), budget_(budget), open_(size_t(team.size())), codec_(size_t(team.size())), made_(size_t(team.size())), look_(g, team) {
         for (const auto& c : g.ctg)
             if (c.len >> 31) die("contig " + c.name + " is longer than 2^31 - 1 bases, which BAM cannot hold: write SAM or PAF");
     }
@@ -467,40 +508,11 @@ public:
 
     bool full() const { return used_.load(std::memory_order_relaxed) > budget_; }
     size_t runs() const { return run_.size(); }
-    void add(int t, const char* const rec, const size_t len) {  // a record in BAM form
-        const char* p = rec;
-        size_t n = len;
-        if (len >= Cutter::LONG) {
-            Bytes& z = packed_[size_t(t)];
-            z.n = 0;
-            for (size_t i = 0; i < len; i += bgzf::FILL) codec_[size_t(t)].block(rec + i, std::min(bgzf::FILL, len - i), z);
-            p = z.data();
-            n = z.n;
-        }
-        Slab& s = open_[size_t(t)];
-        if (!s.b || s.n + n > s.b->size()) {
-            close_slab(s);
-            {
-                const std::lock_guard<std::mutex> l(m_);
-                if (n <= Slab::SIZE && !spare_.empty()) {
-                    s.b = std::move(spare_.back());
-                    spare_.pop_back();
-                }
-            }
-            if (!s.b) {
-                s.b = std::make_unique<Table<char>>();
-                s.b->create(std::max(n, Slab::SIZE));
-            }
-            used_ += s.b->size();
-        }
-        char* const to = s.b->data() + s.n;
-        std::memcpy(to, p, n);
-        s.n += n;
+    void add(int t, const char* const rec, const size_t len, const Claim& claim = {}) {  // a record in BAM form
         using bgzf::get;
         const i32 ctg = get<i32>(rec + 4), pos = get<i32>(rec + 8);
         const u16 ops = get<u16>(rec + 16);
         Entry e;
-        e.packed = p != rec;
         e.flag = get<u16>(rec + 18);
         e.key = Entry::NOWHERE;
         e.at = 0;
@@ -515,10 +527,16 @@ public:
             end = pos + std::max<i64>(k, 1);
         }
         e.tie = hash(rec, len);
-        e.p = to;
-        e.size = u32(n);
         e.end = i32(end);
-        s.e.push_back(e);
+        e.mapq = claim.mapq;
+        e.odds = claim.odds;
+        auto& [packed, trace, differ] = made_[size_t(t)];
+        Look::Trace::make(e, rec, differ, trace);
+        e.packed = len >= Cutter::LONG;
+        if (e.packed) Entry::pack(rec, len, codec_[size_t(t)], packed);
+        e.size = u32(e.packed ? packed.n : len);
+        e.p = keep(t, e.packed ? packed.data() : rec, e.size, trace.data(), trace.n);
+        open_[size_t(t)].e.push_back(e);
     }
 
     // Writes what has been collected to the temporary file. Called while no other thread adds records.
@@ -532,16 +550,18 @@ public:
         // Lumps written at once: a file takes large pieces much faster. All threads together hold a quarter of the memory given.
         const size_t together = std::clamp<size_t>(budget_ / (4 * LUMP * size_t(team_.size())), 1, 16);
         team_.each((L.size() + together - 1) / together, [&](size_t g, int t) {
-            thread_local Bytes raw, z;
-            z.n = 0;
+            thread_local Press w;
+            w.z.n = w.y.n = 0;
             const size_t from = g * together, to = std::min(L.size(), from + together);
-            for (size_t k = from; k < to; ++k) L[k] = lump(all.data() + cut[k], all.data() + cut[k + 1], codec_[size_t(t)], raw, z);
-            const u64 where = at.fetch_add(z.n);
-            for (size_t k = from; k < to; ++k) L[k].at += where;
-            put(spill_, z.data(), z.n, where);
+            for (size_t k = from; k < to; ++k) L[k] = lump(all.data() + cut[k], all.data() + cut[k + 1], t, w);
+            const u64 where = at.fetch_add(w.z.n + w.y.n);
+            for (size_t k = from; k < to; ++k) L[k].lies(where, w.z.n);
+            put(spill_, w.z.data(), w.z.n, where);
+            put(spill_, w.y.data(), w.y.n, where + w.z.n);
         });
         spilled_ = at;
         records_ += all.size();
+        Look::reach(L);
         run_.push_back(std::move(L));
         release();
     }
@@ -564,20 +584,22 @@ public:
         open_spill();
         const std::vector<size_t> cut = lumps(all.data(), all.size());
         std::vector<Lump> L;
-        Bytes raw, z;
+        Press w;
         for (size_t k = 0; k + 1 < cut.size(); ++k) {
-            z.n = 0;
-            L.push_back(lump(all.data() + cut[k], all.data() + cut[k + 1], codec_[size_t(t)], raw, z));
-            L.back().at = spilled_;
-            put(spill_, z.data(), z.n, spilled_);
-            spilled_ += z.n;
+            w.z.n = w.y.n = 0;
+            L.push_back(lump(all.data() + cut[k], all.data() + cut[k + 1], t, w));
+            L.back().lies(spilled_, w.z.n);
+            put(spill_, w.z.data(), w.z.n, spilled_);
+            put(spill_, w.y.data(), w.y.n, spilled_ + w.z.n);
+            spilled_ += w.z.n + w.y.n;
         }
         records_ += all.size();
+        Look::reach(L);
         run_.push_back(std::move(L));
         used_ -= size;
     }
     void slim(int t) {
-        if (packed_[size_t(t)].capacity() > KEPT) packed_[size_t(t)] = Bytes();
+        if (made_[size_t(t)].packed.capacity() > KEPT) made_[size_t(t)] = Made();
     }
 
     void finish(const std::string& header) {
@@ -605,6 +627,15 @@ public:
         if (run_.empty()) end = from_memory(fd, start, index);
         else {
             spill();
+            look_.look(run_, [&](size_t r, size_t k, Look::Part& p, int t) {
+                thread_local Bytes z, raw;
+                unpack(run_[r][k].trace, codec_[size_t(t)], z, raw);
+                for (size_t i = 0; i < raw.n; i += Look::Trace::size(raw.data() + i)) {
+                    const Entry e = entry(bgzf::get<Head>(raw.data() + i), nullptr);
+                    i += sizeof(Head);
+                    p.add(e, raw.data() + i);
+                }
+            });
             end = from_file(fd, start, index);
             release(false);
         }
@@ -634,6 +665,29 @@ private:
             release(false);
             return start;
         }
+        // The second look, at 32 neighbouring records at once.
+        constexpr size_t SOME = 32, TURN = 128;
+        std::vector<std::vector<Look::Extent>> some(1);
+        some[0].resize((all.size() + SOME - 1) / SOME);
+        const auto each = [&](size_t k, auto&& f) {
+            for (size_t i = SOME * k; i < std::min(all.size(), SOME * (k + 1)); ++i) f(all[i]);
+        };
+        team_.each((some[0].size() + TURN - 1) / TURN, [&](size_t w, int t) {
+            for (size_t k = TURN * w; k < std::min(some[0].size(), TURN * (w + 1)); ++k)
+                each(k, [&](const Entry& e) {
+                    some[0][k].take(e);
+                    look_.note(e, t);
+                });
+        });
+        Look::reach(some[0]);
+        look_.look(some, [&](size_t, size_t k, Look::Part& p, int) { each(k, [&](const Entry& e) { p.add(e, e.p + e.size); }); });
+        team_.each((some[0].size() + 7) / 8, [&](size_t g, int t) {
+            Look::Pen pen(look_);
+            for (size_t k = 8 * g; k < std::min(some[0].size(), 8 * (g + 1)); ++k)
+                each(k, [&](Entry& e) {
+                    if (pen.write(e, codec_[size_t(t)])) e.p = keep(t, e.p, e.size);
+                });
+        });
         struct Start {
             size_t i;      // first record that has a part in the block
             u32 skip, n;   // bytes of it that lie before the block, bytes in the block; a packed record: 0, 0
@@ -844,6 +898,24 @@ private:
         return total_end;
     }
 
+    static Entry entry(const Head& h, const char* p) { return {h.key, h.tie, h.at, p, h.size, h.end, h.flag, h.packed != 0, h.mapq, h.odds}; }
+    void unpack(const Stored& l, bgzf::Codec& c, Bytes& z, Bytes& raw) const {
+        z.n = raw.n = 0;
+        z.reserve(l.size);
+        for (size_t k = 0; k < l.size;) {
+            const ssize_t r = ::pread(spill_, z.data() + k, l.size - k, off_t(l.at + k));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) die("cannot read the temporary file of " + path_);
+            k += size_t(r);
+        }
+        const u8* const p = reinterpret_cast<const u8*>(z.data());
+        for (size_t k = 0; k < l.size;) {
+            const auto f = bgzf::frame(p + k, l.size - k);
+            if (!f.size || k + f.size > l.size || !c.open(p + k, f, raw)) die("the temporary file of " + path_ + " is damaged");
+            k += f.size;
+        }
+        if (raw.n != l.raw) die("the temporary file of " + path_ + " is damaged");
+    }
     class Cursor {  // the records of one window of one run, in order
         const Sorter& s_;
         bgzf::Codec& c_;
@@ -859,25 +931,12 @@ private:
             if (!left_) {
                 if (l_ == end_) return false;
                 const Lump& l = *l_++;
-                z_.n = raw_.n = at_ = 0;
-                z_.reserve(l.size);
-                for (size_t k = 0; k < l.size;) {
-                    const ssize_t r = ::pread(s_.spill_, z_.data() + k, l.size - k, off_t(l.at + k));
-                    if (r < 0 && errno == EINTR) continue;
-                    if (r <= 0) die("cannot read the temporary file of " + s_.path_);
-                    k += size_t(r);
-                }
-                const u8* const p = reinterpret_cast<const u8*>(z_.data());
-                for (size_t k = 0; k < l.size;) {
-                    const auto f = bgzf::frame(p + k, l.size - k);
-                    if (!f.size || k + f.size > l.size || !c_.open(p + k, f, raw_)) die("the temporary file of " + s_.path_ + " is damaged");
-                    k += f.size;
-                }
-                if (raw_.n != l.raw) die("the temporary file of " + s_.path_ + " is damaged");
+                at_ = 0;
+                s_.unpack(l.rec, c_, z_, raw_);
                 left_ = l.n;
             }
             const Head h = bgzf::get<Head>(raw_.data() + at_);
-            e = {h.key, h.tie, h.at, raw_.data() + at_ + sizeof(Head), h.size, h.end, h.flag, h.packed != 0};
+            e = entry(h, raw_.data() + at_ + sizeof(Head));
             at_ += sizeof(Head) + h.size;
             --left_;
             return true;
@@ -917,9 +976,11 @@ private:
                 std::make_heap(c.begin(), c.end(), later);
                 Maker made(codec_[size_t(t)]);
                 made.out.z = file.memory();
+                Look::Pen pen(look_);
                 u64 n = 0;
                 for (; !c.empty(); ++n) {
                     std::pop_heap(c.begin(), c.end(), later);
+                    pen.write(c.back()->e, codec_[size_t(t)]);
                     made.add(c.back()->e, c.back()->e.p);
                     if (made.out.memory() > share) file.begin(k, made.out, placed);
                     if (c.back()->next()) std::push_heap(c.begin(), c.end(), later);
