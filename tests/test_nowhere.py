@@ -71,3 +71,30 @@ def test_a_reference_without_seeds(tmp_path, name, genome):
     rows = [l.split("\t") for l in r.stdout.splitlines() if l[0] != "@"]
     assert [x[0] for x in rows] == list("012345") and not any(int(x[4]) >= 20 for x in rows)
     assert not any("nan" in x or "inf" in x for l in rows for x in l[11:])
+
+
+def test_scraps_of_a_satellite(tmp_path):
+    """A stretch of other sequence in a read does not get a record for each scrap that looks like a satellite."""
+    rng = random.Random(3)
+
+    def dna(n):
+        return "".join(rng.choices("ACGT", k=n))
+
+    def changed(s, rate):
+        return "".join(c if rng.random() > rate else rng.choice("ACGT") for c in s)
+
+    unit = dna(171)
+    row = "".join(changed(unit, 0.33) for _ in range(12))  # copies of a unit, and copies of the row
+    array = "".join(changed(row, 0.02) for _ in range(60))
+    text = dna(60000) + array + dna(60000)
+    (tmp_path / "r.fa").write_text(f">a\n{text}\n>b\n{dna(100000)}\n")
+    with open(tmp_path / "q.fq", "w") as f:
+        for i in range(300):
+            q = rng.randrange(len(array) - 160)
+            s = text[54000:63000] + dna(800) + changed(array[q : q + 160], 0.1) + dna(900)
+            f.write(f"@{i}\n{s}\n+\n{'I' * len(s)}\n")
+    p = subprocess.run([str(stadia.binary_path()), "align", "r.fa", "q.fq", "-o", "o.sam"], cwd=tmp_path, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    records = [line for line in (tmp_path / "o.sam").read_text().splitlines() if line[0] != "@"]
+    # A stretch that no record holds is filled by what fits best, and such a record says of itself that it is as likely wrong as right.
+    assert not [line for line in records if "\tzp:f:0.5\t" in line + "\t"]

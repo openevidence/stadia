@@ -288,10 +288,11 @@ public:
 
 // Tables that have grown for one hard read go back to the system. Every thread meets such reads now and then, and would
 // otherwise keep the largest of each table to the end. Those of ordinary size stay for the next read.
+constexpr size_t KEPT = size_t(1) << 20;  // bytes of a table of ordinary size
 template <class... V>
 void give_back(V&... v) {
     const auto one = [](auto& x) {
-        if (x.capacity() * sizeof(x[0]) > size_t(1) << 20) std::remove_reference_t<decltype(x)>().swap(x);
+        if (x.capacity() * sizeof(x[0]) > KEPT) std::remove_reference_t<decltype(x)>().swap(x);
     };
     (one(v), ...);
 }

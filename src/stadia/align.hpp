@@ -201,10 +201,44 @@ struct Doubt {
 };
 
 struct Query {
+    // A sequence whose bases as bytes would take more than a table of ordinary size is a contig: what is kept of it per base
+    // is kept in less room.
+    static bool contig(size_t n) { return n > most; }
+    static inline size_t most = KEPT;
+    static constexpr size_t LONGEST = (size_t(1) << 31) - 4096;  // places in a read are numbers of 32 bits
     i32 n = 0;
     bool flip = false, has_n = false;
     u64 hash = 0;
-    std::vector<u8> code, qual;  // canonical orientation
+    // Bases in canonical orientation, 4 for an N. A read of ordinary size keeps them as bytes; a contig has only its packed words.
+    struct Codes {
+        const u8* at = nullptr;
+        const u64 *w = nullptr, *gone = nullptr;
+        i64 from = 0;
+        u8 operator[](size_t i) const {
+            if (at) [[likely]] return at[i];
+            const size_t q = size_t(from) + i;
+            const unsigned s = unsigned(q & 31) * 2;
+            return gone && (gone[q >> 5] >> s & 1) ? u8(4) : u8(w[q >> 5] >> s & 3);
+        }
+        Codes operator+(i64 i) const { return at ? Codes{at + i, w, gone, from} : Codes{at, w, gone, from + i}; }
+        Codes data() const { return *this; }
+    } code;
+    // Qualities, 255 where none are given: then one stands for all.
+    struct Quals {
+        static constexpr u8 NONE = 255;
+        const u8* at = &NONE;
+        size_t mask = 0, n = 0;
+        u8 operator[](size_t i) const { return at[i & mask]; }
+        bool none() const { return !mask; }
+        bool operator<(const Quals& o) const {
+            if (none() && o.none()) return n < o.n;
+            if (!none() && !o.none()) return std::lexicographical_compare(at, at + n, o.at, o.at + o.n);
+            for (size_t i = 0; i < std::min(n, o.n); ++i)
+                if ((*this)[i] != o[i]) return (*this)[i] < o[i];
+            return n < o.n;
+        }
+    } qual;
+    std::vector<u8> codes, quals;
     std::vector<std::pair<u8, u32>> kinds;  // the qualities that occur, and how often
     std::vector<u64> F, R, NF;
     std::vector<std::pair<i32, i32>> gaps;  // the stretches of N, in order
@@ -223,9 +257,15 @@ struct Query {
     }
 
     void set(std::string_view s, std::string_view ql) {
+        if (s.size() > LONGEST) die("a sequence has more than " + std::to_string(LONGEST) + " bases: cut it into parts");
         n = i32(s.size());
-        code.resize(size_t(n) + 64);
-        qual.resize(size_t(n));
+        const bool packed = contig(s.size()), given = !(ql.empty() || ql == "*");
+        if (packed) {
+            NF.clear();
+            gaps.clear();
+        } else codes.resize(size_t(n) + 64);
+        if (given) quals.resize(size_t(n));
+        u8 *const cb = codes.data(), *const Ql = quals.data();
         has_n = false;
         flip = false;
         const auto& T = code_table();
@@ -263,7 +303,11 @@ struct Query {
             const u32 bad = ~u32(_mm256_movemask_epi8(ok));
             odd |= bad;
             if (bad) x = _mm256_blendv_epi8(_mm256_set1_epi8(4), x, ok);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(code.data() + i), x);
+            if (!packed) [[likely]] _mm256_storeu_si256(reinterpret_cast<__m256i*>(cb + i), x);
+            else if (bad) {
+                if (NF.empty()) NF.assign(W, 0);
+                NF[size_t(i >> 5) + PADW] = _pdep_u64(bad, ODD);
+            }
             if (bad) x = _mm256_and_si256(x, ok);
             w[i >> 5] = _pdep_u64(u32(_mm256_movemask_epi8(_mm256_slli_epi16(x, 7))), ODD) |
                         _pdep_u64(u32(_mm256_movemask_epi8(_mm256_slli_epi16(x, 6))), ODD << 1);
@@ -272,13 +316,20 @@ struct Query {
 #endif
         for (; i < n; ++i) {
             const u8 a = T[u8(s[size_t(flip ? n - 1 - i : i)])], b = a > 3 ? 4 : flip ? u8(3 - a) : a;
-            code[size_t(i)] = b;
+            if (!packed) [[likely]] cb[i] = b;
+            else if (b > 3) {
+                if (NF.empty()) NF.assign(W, 0);
+                NF[size_t(i >> 5) + PADW] |= 1ULL << (2 * (i & 31));
+            }
             has_n |= b > 3;
             w[i >> 5] |= u64(b & 3) << (2 * (i & 31));
         }
-        std::fill(code.begin() + n, code.end(), u8(4));
-        if (ql.empty() || ql == "*") std::fill(qual.begin(), qual.end(), u8(255));
-        else {
+        if (!packed) std::fill(codes.begin() + n, codes.end(), u8(4));
+        qual = given ? Quals{Ql, ~size_t(0), size_t(n)} : Quals{&Quals::NONE, 0, size_t(n)};
+        kinds.clear();
+        if (!given) {
+            if (n) kinds.push_back({u8(255), u32(n)});
+        } else {
             i = 0;
 #ifdef __AVX2__
             const __m256i base = _mm256_set1_epi8(33);
@@ -286,19 +337,18 @@ struct Query {
                 __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql.data() + (flip ? n - 32 - i : i)));
                 if (flip)
                     c = _mm256_permute2x128_si256(_mm256_shuffle_epi8(c, turn), _mm256_shuffle_epi8(c, turn), 1);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(qual.data() + i), _mm256_sub_epi8(c, base));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(Ql + i), _mm256_sub_epi8(c, base));
             }
 #endif
-            for (; i < n; ++i) qual[size_t(i)] = u8(ql[size_t(flip ? n - 1 - i : i)] - 33);
+            for (; i < n; ++i) Ql[i] = u8(ql[size_t(flip ? n - 1 - i : i)] - 33);
+            std::array<std::array<u32, 256>, 4> seen{};  // by turns, since the same quality often comes twice in a row
+            for (i = 0; i + 4 <= n; i += 4)
+                for (size_t k = 0; k < 4; ++k) ++seen[k][Ql[size_t(i) + k]];
+            for (; i < n; ++i) ++seen[0][Ql[i]];
+            for (size_t q = 0; q < 256; ++q)
+                if (const u32 c = seen[0][q] + seen[1][q] + seen[2][q] + seen[3][q]) kinds.push_back({u8(q), c});
         }
-        std::array<std::array<u32, 256>, 4> seen{};  // by turns, since the same quality often comes twice in a row
-        for (i = 0; i + 4 <= n; i += 4)
-            for (size_t k = 0; k < 4; ++k) ++seen[k][qual[size_t(i) + k]];
-        for (; i < n; ++i) ++seen[0][qual[size_t(i)]];
-        kinds.clear();
-        for (size_t q = 0; q < 256; ++q)
-            if (const u32 c = seen[0][q] + seen[1][q] + seen[2][q] + seen[3][q]) kinds.push_back({u8(q), c});
-        NF.clear();
+        if (!packed) NF.clear();
         hash = 0x5EED;
         for (i = 0; i < n; i += 32) {
             hash = mix64(hash ^ w[i >> 5]);
@@ -307,16 +357,28 @@ struct Query {
             R[size_t(i >> 5) + PADW] = x;
         }
         hash = mix64(hash ^ u64(n));
-        if (has_n) {  // an N is an A in the words and is masked wherever it could count
+        if (has_n && packed) {
+            const u64* const N = NF.data() + PADW;
+            for (i = 0; i < n; ++i) {
+                if (!(i & 31) && !N[i >> 5]) {
+                    i += 31;
+                    continue;
+                }
+                if (!(N[i >> 5] >> (2 * (i & 31)) & 1)) continue;
+                if (gaps.empty() || gaps.back().second != i) gaps.push_back({i, i});
+                gaps.back().second = i + 1;
+            }
+        } else if (has_n) {  // an N is an A in the words and is masked wherever it could count
             NF.assign(W, 0);
             gaps.clear();
             for (i = 0; i < n; ++i) {
-                if (code[size_t(i)] <= 3) continue;
+                if (cb[i] <= 3) continue;
                 NF[size_t(i >> 5) + PADW] |= 1ULL << (2 * (i & 31));
                 if (gaps.empty() || gaps.back().second != i) gaps.push_back({i, i});
                 gaps.back().second = i + 1;
             }
         }
+        code = packed ? Codes{nullptr, F.data() + PADW, has_n ? NF.data() + PADW : nullptr, 0} : Codes{cb, nullptr, nullptr, 0};
     }
 };
 
@@ -344,6 +406,18 @@ struct Rates {  // what the read says about itself, on top of half a difference 
     int clip = 0;
     std::array<double, 256> hit{}, miss{};  // filled for the qualities that the read has, and for 255
     std::array<double, 64> shut{};
+    std::array<double, 65> run{};  // what so many bases without qualities are worth together
+    double run_of = 0;             // hit[255] for which `run` holds
+    void sum_up() {                // in the order of Aligner::worth
+        const double h = hit[255];
+        if (h == run_of) return;
+        run_of = h;
+        double x = 0;
+        for (size_t m = 0; m <= 64; m += 4, x += h) {
+            double y = x;
+            for (size_t k = 0; k < 4 && m + k <= 64; ++k, y += h) run[m + k] = (y + x) + (x + x);
+        }
+    }
     // called: mismatches that the base qualities announce; unit: what separates two genomes at an average locus, for a
     // read without differences at one says little about the next; kinds: the qualities in the read
     void set(double nsub, double ngap, double n, double called, const Scale& s, const std::vector<std::pair<u8, u32>>& kinds) {
@@ -355,6 +429,7 @@ struct Rates {  // what the read says about itself, on top of half a difference 
         };
         for (const auto& x : kinds) fill(x.first);
         fill(255);  // a base without an error
+        if (!kinds.empty() && kinds[0].first == 255) sum_up();
         const double g1 = std::min(0.2, (ngap + 0.5) / (n + 0.5 / s.gap));
         if (g1 == gap && shut[1] > 0) return;
         gap = g1;
@@ -453,6 +528,271 @@ struct Segment {
     Trust trust;
 };  // err: chance that it lies at the wrong place; odds: what MAPQ is made of
 
+// What is known of every base of a read without a place (see Aligner::novelty). A read of ordinary size keeps one number per
+// base. Of a contig only the state of the predictors at the start of every stretch is kept, and where one of them takes up
+// a copy. The numbers in between follow from that in the same way when they are asked for; what has been asked is remembered.
+class Novelty {
+public:
+    static constexpr int K = 11;
+    static constexpr size_t H = 1 << 12;
+    std::vector<float> v;  // of a read of ordinary size
+
+    static const std::array<float, 256>& chance() {
+        static const auto T = [] {
+            std::array<float, 256> t{};
+            for (int i = 0; i < 256; ++i) t[size_t(i)] = float(std::exp2(-double(i) / Context::UNIT));
+            return t;
+        }();
+        return T;
+    }
+    // The sum of n numbers, in the order that every sum of them takes.
+    static float sum(const float* x, i32 n) {
+        float f[8] = {};
+        i32 i = 0;
+        for (; i + 8 <= n; i += 8)
+            for (int k = 0; k < 8; ++k) f[k] += x[i + k];
+        for (; i < n; ++i) f[0] += x[i];
+        return ((f[0] + f[1]) + (f[2] + f[3])) + ((f[4] + f[5]) + (f[6] + f[7]));
+    }
+    bool empty() const { return v.empty() && (!n_ || hidden_); }
+    bool sparse() const { return n_ > 0; }
+    void clear() {
+        v.clear();
+        n_ = 0;
+        hidden_ = false;
+    }
+    void hide(bool h) {
+        if (n_) hidden_ = h;
+        else v.swap(aside_);
+    }
+    void slim() {
+        give_back(v, aside_, mark_, copy_, whole_, slot_, memo_);
+        n_ = 0;
+        hidden_ = false;
+    }
+
+    // The predictors on their way through the read.
+    struct State {
+        float w0 = .25f, w1 = .25f, w2 = .25f, w3 = .25f;
+        float seen[21][4] = {}, all[21] = {};  // what has followed nothing, one base, two bases
+        u32 last = 0;
+        i32 run = 0, from = -1;
+        int good = 0, bad = 0;
+        u32 next = 0;  // in copy_
+    };
+    // Bases of a stretch: its state takes an eighth of what its numbers would.
+    static constexpr int SHIFT = std::bit_width(8 * sizeof(State) / sizeof(float) - 1);
+    static constexpr i32 STEP = i32(1) << SHIFT;
+
+    // Goes through the read once.
+    void build(const Query& Q, const Context& cx, const std::array<std::array<float, 2>, 256>& law,
+               const std::array<double, 256>& hit, Slate<i32>& seen) {
+        q_ = &Q;
+        cx_ = &cx;
+        law_ = law;
+        for (size_t c = 0; c < 256; ++c) top_[c] = float(hit[c]);
+        copy_.clear();
+        seen.clear(H);
+        State s;
+        u64 w = 0;
+        const auto take = [&](State& z, i32 i, u8 b) {
+            w = (w << 2 | b) & ((1ULL << (2 * K)) - 1);
+            if (++z.run < K) return;
+            const size_t h = (w * 0x9E3779B97F4A7C15ULL) >> 52;
+            const i32 e = seen.get(h);
+            seen.set(h, i + 1);
+            if (z.from < 0 && e >= K) {
+                if (!((get32(Q.f(), e - K) ^ get32(Q.f(), i + 1 - K)) & low_bases(K))) {
+                    z.from = e;
+                    z.good = z.bad = 0;
+                    copy_.push_back({i, e});
+                    ++z.next;
+                }
+            }
+        };
+        if (!Query::contig(size_t(Q.n))) {
+            v.resize(size_t(Q.n));
+            return walk(s, 0, Q.n, v.data(), take);
+        }
+        n_ = Q.n;
+        hidden_ = false;
+        mark_.clear();
+        mark_.reserve(size_t((n_ - 1) >> SHIFT) + 1);
+        whole_.resize(size_t(n_) / 64 + 1);
+        forget();
+        for (i32 a = 0; a < n_; a += STEP) {
+            mark_.push_back(s);
+            const i32 b = a + std::min(STEP, n_ - a);
+            walk(s, a, b, buf_.data(), take);
+            sums(a, b, buf_.data());
+        }
+    }
+    // No number above what its base is worth.
+    void cap(const std::array<double, 256>& hit) {
+        bool lower = false;
+        for (const auto& [c, m] : q_->kinds)
+            if (float(hit[c]) < top_[c]) {
+                top_[c] = float(hit[c]);
+                lower = true;
+            }
+        if (!lower) return;
+        forget();
+        for (size_t k = 0; k < mark_.size(); ++k) {
+            State s = mark_[k];
+            const i32 a = i32(k) << SHIFT, b = a + std::min(STEP, n_ - a);
+            again(s, a, b, buf_.data());
+            sums(a, b, buf_.data());
+        }
+    }
+    float whole(i32 a) const { return whole_[size_t(a >> 6)]; }  // sum over the 64 bases from a on
+    float operator[](size_t i) const { return v.empty() ? *at(i32(i), i32(i) + 1) : v[i]; }
+    // Sum over [a,b), which lie in one of the blocks of 64 bases. The ends of pieces are asked for again and again.
+    float of(i32 a, i32 b) const {
+        if (memo_.empty()) memo_.assign(std::bit_ceil(size_t(n_) >> SHIFT << 2), Memo{});
+        const u64 key = u64(u32(a)) << 8 | u64(b - a);
+        Memo& m = memo_[size_t(mix64(key)) & (memo_.size() - 1)];
+        if (m.key != key) m = {key, sum(at(a, b), b - a)};
+        return m.x;
+    }
+
+private:
+    struct Copy {
+        i32 i, e;
+    };
+    struct Memo {
+        u64 key = 0;
+        float x = 0;
+    };
+    struct Slot {  // a stretch computed again up to `to`
+        State s;
+        i32 seg = -1, to = 0;
+        float x[STEP];
+    };
+    static constexpr size_t SLOTS = 64;
+
+    const Query* q_ = nullptr;
+    const Context* cx_ = nullptr;
+    i32 n_ = 0;
+    bool hidden_ = false;
+    std::vector<float> aside_;
+    std::array<std::array<float, 2>, 256> law_{};
+    std::array<float, 256> top_{};
+    std::vector<State> mark_;
+    std::vector<Copy> copy_;
+    std::vector<float> whole_;
+    std::array<float, STEP> buf_{};
+    mutable std::vector<Slot> slot_;
+    mutable std::vector<Memo> memo_;
+
+    void forget() {
+        memo_.clear();
+        for (Slot& s : slot_) s.seg = -1;
+    }
+    void sums(i32 a, i32 b, const float* x) {
+        for (i32 i = a; i < b; i += 64) whole_[size_t(i >> 6)] = sum(x + (i - a), std::min(64, b - i));
+    }
+    void again(State& s, i32 a, i32 b, float* out) const {
+        walk(s, a, b, out, [&](State& z, i32 i, u8) {
+            ++z.run;
+            if (z.next < copy_.size() && copy_[z.next].i == i) {
+                z.from = copy_[z.next++].e;
+                z.good = z.bad = 0;
+            }
+        });
+    }
+    // The numbers from a on, at least up to b, within one stretch.
+    const float* at(i32 a, i32 b) const {
+        const i32 seg = a >> SHIFT, a0 = seg << SHIFT;
+        if (slot_.empty()) slot_.resize(SLOTS);
+        Slot& s = slot_[size_t(seg) % SLOTS];
+        if (s.seg != seg) {
+            s.s = mark_[size_t(seg)];
+            s.seg = seg;
+            s.to = a0;
+        }
+        if (s.to < b) {
+            const i32 end = a0 + std::min(STEP, n_ - a0), to = std::min(end, (b + 63) & ~63);
+            again(s.s, s.to, to, s.x + (s.to - a0));
+            s.to = to;
+        }
+        return s.x + (a - a0);
+    }
+
+    template <class Take>
+    void walk(State& s, i32 a, i32 z, float* out, Take&& take) const {
+        constexpr float SHARE = 1.f / 64;
+        const auto& CHANCE = chance();
+        const Query& Q = *q_;
+        const int k = cx_->k;
+        const u8* const info = cx_->info.data();
+        const u64* const F = Q.f();
+        const u64 mask = low_bases(k + 1);
+        const bool plain = Q.qual.none();
+        const float right0 = law_[255][0], wrong0 = law_[255][1], top0 = top_[255];
+        float w0 = s.w0, w1 = s.w1, w2 = s.w2, w3 = s.w3;
+        auto& seen = s.seen;
+        auto& all = s.all;
+        const u64* const NF = Q.has_n ? Q.NF.data() + Query::PADW : nullptr;
+        const auto gone = [&](i32 i) { return NF && (NF[i >> 5] >> (2 * (i & 31)) & 1); };
+        u64 here = 0, ahead = 0;  // the context of base i, and of a base further on
+        for (i32 i = a; i < z; ++i) {
+            if (!((i - a) & 15)) here = get32(F, i64(i) - k), ahead = get32(F, i64(i) + 28 - k);
+            else here >>= 2, ahead >>= 2;
+            __builtin_prefetch(info + (ahead & mask));
+            if (gone(i)) [[unlikely]] {
+                s.run = 0;
+                s.from = -1;
+                out[i - a] = plain ? -1.f : std::min(0.f, top_[Q.qual[size_t(i)]]);
+                continue;
+            }
+            const u8 b = u8(here >> (2 * k) & 3);
+            const float p1 = s.run >= k ? CHANCE[info[here & mask]] : .25f;
+            float p2 = .25f;
+            if (s.from >= 0) {
+                const float hit = (float(s.good) + 1.f) / (float(s.good) + 1.5f);
+                if ((F[s.from >> 5] >> (2 * (s.from & 31)) & 3) == b && !gone(s.from)) {
+                    p2 = hit;
+                    s.good = std::min(s.good + 1, 64);
+                    s.bad = std::max(0, s.bad - 1);
+                } else {
+                    p2 = (1 - hit) / 3;
+                    s.good /= 4;
+                    s.bad += 8;
+                }
+                s.from = s.bad > 16 ? -1 : s.from + 1;
+            }
+            float p3 = .25f;
+            for (const u32 c : {0u, 1 + (s.last & 3), 5 + (s.last & 15)}) {
+                p3 = (seen[c][b] + 2 * p3) / (all[c] + 2);
+                seen[c][b] += 1;
+                if ((all[c] += 1) > 64) {
+                    all[c] = 0;
+                    for (float& n : seen[c]) all[c] += n *= .5f;
+                }
+            }
+            s.last = s.last << 2 | b;
+            const float m = w0 * .25f + w1 * p1 + w2 * p2 + w3 * p3;
+            float right = right0, wrong = wrong0, top = top0;
+            if (!plain) {
+                const u8 c = Q.qual[size_t(i)];
+                right = law_[c][0];
+                wrong = law_[c][1];
+                top = top_[c];
+            }
+            const float x = m * right + (1 - m) * wrong;
+            out[i - a] = plain ? x : std::min(2 + std::log2(x), top);
+            w0 = (1 - SHARE) * w0 * .25f / m + SHARE / 4;
+            w1 = (1 - SHARE) * w1 * p1 / m + SHARE / 4;
+            w2 = (1 - SHARE) * w2 * p2 / m + SHARE / 4;
+            w3 = 1 - w0 - w1 - w2;
+            take(s, i, b);
+        }
+        if (plain)  // the predictors do not depend on it
+            for (i32 i = 0; i < z - a; ++i) out[i] = std::min(out[i] < 0 ? 0.f : 2 + std::log2(out[i]), top0);
+        s.w0 = w0, s.w1 = w1, s.w2 = w2, s.w3 = w3;
+    }
+};
+
 class Aligner {
 public:
     static constexpr int BAND = 10;
@@ -462,22 +802,9 @@ public:
                                       // the bases); gaps, and stretches replaced by other sequence, inside a record
     static constexpr int LOOK = 32, CAP = 32, DEEP = 512;
     static constexpr size_t MANY = 96;  // fragments in a neighbourhood that are not all compared with each other
-    std::vector<u64> clean_blk_;  // one bit for each block of the text that lies inside one segment, with 32 bases to spare
-    bool fast_end_ok(u64 t) const {
-        if (t >= g_.G) return false;
-        const size_t b = size_t(t >> Genome::BLK);
-        return (b >> 6) < clean_blk_.size() && ((clean_blk_[b >> 6] >> (b & 63)) & 1ULL);
-    }
     Aligner(const Genome& g, const Index& ix, const Tandem& td, const Context& cx)
         : g_(g), ix_(ix), td_(td), cx_(cx), place_(std::log2(2.0 * double(std::max<u64>(g.known, 1)))), far_(Law::JUNCTION + place_) {
         slots_.resize(1024);
-        clean_blk_.assign((g_.blk.size() + 63) / 64, 0ULL);
-        for (size_t b = 0; b < g_.blk.size(); ++b) {
-            const u32 s = g_.blk[b];
-            const u64 b0 = u64(b) << Genome::BLK, b1 = (u64(b + 1) << Genome::BLK) + 32;
-            if (s < g_.seg.size() && g_.seg[s].beg <= b0 && g_.seg[s].end >= b1)
-                clean_blk_[b >> 6] |= 1ULL << (b & 63);
-        }
         set_scale(scale_);
     }
 
@@ -487,9 +814,10 @@ public:
         reach_out_.slim();
         mos_.slim();
         plain_.slim();
-        give_back(step_, doubt_, exact_, loose_, array_, weak_, Q_.code, Q_.qual, Q_.F, Q_.R, Q_.NF, Q_.gaps, seed_, hit_, cert_, level_, slots_, band_, group_, prev_, frag_, frag2_, chain_, pick_, qw_, tw_, tm_, qm_,
-                  tmp_, near_, next_, met_, diag_.table(), taken_, aside_, start_, value_, cover_, rival_, base_, earn_, edge_, near_raw_, near_sum_, chain_fr_, known_,
-                  seen_.table(), tip_, key_, key2_, eight_, upto_, past_, lost_, whole_, near_by_, answer_, solve_memo_, mend_memo_);
+        known_.slim();
+        give_back(step_, doubt_, exact_, loose_, array_, weak_, Q_.codes, Q_.quals, Q_.F, Q_.R, Q_.NF, Q_.gaps, seed_, hit_, cert_, level_, slots_, band_, group_, prev_, frag_, frag2_, chain_, pick_, qw_, tw_, tm_, qm_,
+                  tmp_, near_, next_, met_, diag_.table(), taken_, aside_, start_, value_, cover_, rival_, base_, earn_, edge_, near_raw_, near_sum_, chain_fr_,
+                  seen_.table(), tip_, key_, key2_, eight_, upto_, past_, solid_, lies_, lost_, whole_, near_by_, answer_, solve_memo_, mend_memo_);
     }
     double place_bits() const { return place_; }
     // A read that belongs here but ends to fit at some base has a junction there. The score of a place pays for the choice
@@ -787,7 +1115,8 @@ public:
         if (unseen(a.q0, a.q1, p).count <= 0) return 0;  // sorts cert_ by the end of the stretch
         auto expected = [&](i32 x, i32 y) {
             double t = (scale_.base + scale_.unit) * (y - x);
-            for (i32 q = x; q < y; ++q) t += Q_.qual[size_t(q)] == 255 ? 0.0 : phred()[Q_.qual[size_t(q)]];
+            if (!Q_.qual.none())
+                for (i32 q = x; q < y; ++q) t += Q_.qual[size_t(q)] == 255 ? 0.0 : phred()[Q_.qual[size_t(q)]];
             return t;
         };
         double escaped = 1;
@@ -1018,7 +1347,7 @@ private:
     std::vector<std::pair<i32, i64>> near_raw_;
     std::vector<i64> near_sum_;
     std::vector<i32> chain_fr_;
-    std::vector<float> known_;
+    Novelty known_;
     Slate<i32> seen_;
     bool rated_ = false;
 
@@ -1140,10 +1469,10 @@ private:
         if (t >= loc_cache_.beg && t < loc_cache_.end) return loc_cache_;
         return loc_cache_ = g_.locate(t);
     }
+    bool brief() const { return u64(Q_.n) <= Genome::MARGIN; }
     i32 match_text(const Seed& s, u64 t,
                    i32 from) const {  // length of the match of the read's text from the seed on with the text at t
-        const Place& P = locate_cached(t);
-        const i32 lim = i32(std::min<i64>(s.room, i64(P.end - t)));
+        const i32 lim = brief() && g_.inside(t) ? s.room : i32(std::min<i64>(s.room, i64(locate_cached(t).end - t)));
         const u64* a = s.rc ? Q_.r() : Q_.f();
         const i32 q = s.rc ? Q_.n - ix_.k - s.q : s.q;
         for (i32 d = from; d < lim; d += 32) {
@@ -1220,7 +1549,7 @@ private:
             const i32 d = x ? p + ((std::countl_zero(x) - (64 - 2 * kb)) >> 1) : p + kb;
             const u64 t = ix_.coord(E[i]);
             if (x) {
-                if (fast_end_ok(t)) return std::min(d, s.room);
+                if (g_.inside(t)) return std::min(d, s.room);
                 return std::min({d, s.room, i32(std::min<u64>(1u << 30, g_.locate(t).end - t))});
             }
             return match_text(s, t, std::min(d, s.room));
@@ -1233,59 +1562,42 @@ private:
             const u64 t = ix_.coord(E[i]);
             const i32 d = match_text(s, t, std::min(p + kb, s.room));
             if (d == s.room) return false;
-            if (d == i32(std::min<u64>(1u << 30, g_.locate(t).end - t))) return true;
+            if (!(brief() && g_.inside(t)) && d == i32(std::min<u64>(1u << 30, g_.locate(t).end - t))) return true;
             const int qb = int((s.rc ? get32(Q_.r(), Q_.n - k - s.q + d) : get32(Q_.f(), s.q + d)) & 3);
             return g_.base(t + u64(d)) < qb;
         });
         pick_.clear();
         u64 up = y0, dn = y0;
         i32 lu = up > x0 ? lcp(up - 1) : -1, ld = dn < x1 ? lcp(dn) : -1, cls = -1;
-        size_t first = 0;
         i32 unseen = 0;
         u64 full = 0;
-        const i32 L0 = std::max(lu, ld);
-        const u64 hp = u64(cap) / 2;
-        if (L0 >= 0 && hp >= 4 && ((y0 + hp < x1 && lcp(y0 + hp) == L0) || (y0 > x0 + hp && lcp(y0 - 1 - hp) == L0))) {
-            const u64 a = cut(x0, y0, [&](u64 i) { return lcp(i) < L0; }),
-                      b = cut(y0, x1, [&](u64 i) { return lcp(i) >= L0; });
-            if (b - a > u64(cap)) {
-                cls = L0;
-                unseen = L0;
-                full = b - a;
-                for (int i = 0; i < cap; ++i) pick_.push_back(a + (Q_.hash + u64(i)) % (b - a));
-            } else {
-                cls = L0;
-                first = 0;
-                for (u64 i = y0; i < b; ++i) pick_.push_back(i);
-                for (u64 i = y0; i > a;) pick_.push_back(--i);
-                dn = b;
-                up = a;
-                ld = dn < x1 ? lcp(dn) : -1;
-                lu = up > x0 ? lcp(up - 1) : -1;
-            }
-        }
-        if (full == 0)
-        for (;;) {
+        while (std::max(lu, ld) >= 0) {  // all places that match equally far are listed, or none of them
             const i32 L = std::max(lu, ld);
-            if (L < 0) break;
-            if (pick_.size() == size_t(cap)) {
+            const u64 room = u64(cap) - pick_.size(), half = room / 2;
+            if (!room) {
                 unseen = L;
-                if (L == cls) {
-                    if (first) pick_.resize(first);
-                    else {  // more equally good places than can be listed: a sample fixed by the read, in the order
-                            // of the text around them
-                        const u64 a = cut(x0, up, [&](u64 i) { return lcp(i) < cls; }),
-                                  b = cut(dn, x1, [&](u64 i) { return lcp(i) >= cls; });
-                        full = b - a;
-                        pick_.clear();
-                        for (int i = 0; i < cap; ++i) pick_.push_back(a + (Q_.hash + u64(i)) % (b - a));
-                    }
-                }
                 break;
             }
             if (L != cls) {
                 cls = L;
-                first = pick_.size();
+                if ((dn + half < x1 && lcp(dn + half) == L) || (up > x0 + half && lcp(up - 1 - half) == L)) {  // many: their ends by halving
+                    const bool best = pick_.empty();
+                    const u64 a = cut(best || up - x0 <= room ? x0 : up - room - 1, up, [&](u64 i) { return lcp(i) < L; }),
+                              b = cut(dn, best || x1 - dn <= room ? x1 : dn + room + 1, [&](u64 i) { return lcp(i) >= L; });
+                    if ((up - a) + (b - dn) > room) {
+                        unseen = L;
+                        if (best) {  // more equally good places than can be listed: a sample fixed by the read, in the order of the text around them
+                            full = b - a;
+                            for (int i = 0; i < cap; ++i) pick_.push_back(a + (Q_.hash + u64(i)) % full);
+                        }
+                        break;
+                    }
+                    while (dn < b) pick_.push_back(dn++);
+                    while (up > a) pick_.push_back(--up);
+                    ld = dn < x1 ? lcp(dn) : -1;
+                    lu = up > x0 ? lcp(up - 1) : -1;
+                    continue;
+                }
             }
             if (ld >= lu) {
                 pick_.push_back(dn++);
@@ -1311,12 +1623,16 @@ private:
         ++epoch_;
         const int k = ix_.k;
         constexpr size_t AHEAD = 24;
+        const auto fetch = [&](const Hit& x) {
+            const u64 g = x.t < g_.G ? x.t : 2 * g_.G - 1 - x.t, w = (g + Genome::PAD) >> 5;
+            __builtin_prefetch(&g_.pac[w]);
+            __builtin_prefetch(&g_.pac[w - 1]);
+            __builtin_prefetch(brief() ? &g_.inner[g >> Genome::BLK] : &g_.blk[g >> Genome::BLK]);
+            __builtin_prefetch(&slots_[mix64(x.t - u64(x.q)) & mask]);
+        };
+        for (size_t h = 0; h < std::min(AHEAD, hit_.size()); ++h) fetch(hit_[h]);
         for (size_t h = 0; h < hit_.size(); ++h) {
-            if (h + AHEAD < hit_.size()) {
-                const u64 t = hit_[h + AHEAD].t, x = t < g_.G ? t : 2 * g_.G - 1 - t;
-                __builtin_prefetch(&g_.pac[(x + Genome::PAD) >> 5]);
-                __builtin_prefetch(&g_.blk[x >> Genome::BLK]);
-            }
+            if (h + AHEAD < hit_.size()) fetch(hit_[h + AHEAD]);
             const i32 q = hit_[h].q;
             const u64 t = hit_[h].t;
             const i64 d = i64(t) - q;
@@ -1326,11 +1642,12 @@ private:
                 const Frag& F = frag_[size_t(slots_[s].f)];
                 if (F.q <= q && F.q + F.n >= q + k) continue;
             }
-            const Place& P = locate_cached(t);
+            const Place& P = brief() ? g_.around(t) : locate_cached(t);
             const i32 r = same_right(q + k, t + u64(k), P.end), l = same_left(q, t, P.beg);
             slots_[s] = {d, i32(frag_.size()), epoch_};
             frag_.push_back({q - l, k + l + r, i64(t - P.cbeg) - l, P.ctg * 2 + (P.rev ? 1u : 0u), -1, 0, false});
         }
+        give_back(slots_);
         order_fragments();
     }
     i32 same_right(i32 q, u64 t, u64 end) const {  // matching bases from read q and text t on
@@ -1375,8 +1692,10 @@ private:
         for (size_t i = 0; i < N; ++i) key_[i] = {u64(frag_[i].q) << 32 | u64(frag_[i].n), i32(i)};
         sort_keys(key_, key2_);
         frag2_.clear();
+        frag2_.reserve(N);
         for (const auto& x : key_) frag2_.push_back(frag_[size_t(x.second)]);
         frag_.swap(frag2_);
+        give_back(frag2_);
         for (size_t a = 0; a < N;) {
             size_t b = a + 1;
             while (b < N && key_[b].first == key_[a].first) ++b;
@@ -1561,8 +1880,10 @@ private:
         for (size_t i = 0; i < N; ++i) key_[i] = {u64(frag_[i].txt) << 40 | u64(frag_[i].o - frag_[i].q + Q_.n), i32(i)};
         sort_keys(key_, key2_);
         frag2_.clear();
+        frag2_.reserve(N);
         for (const auto& x : key_) frag2_.push_back(frag_[size_t(x.second)]);
         frag_.swap(frag2_);
+        give_back(frag2_);
         prev_ready_ = false;
         const double least = 2.0 * ix_.k;
         for (size_t a = 0; a < N;) {
@@ -1626,6 +1947,7 @@ private:
             c.txt = x.txt;
             chain_.push_back(c);
         }
+        give_back(group_, band_, prev_, key_, key2_, tip_);
     }
     void chains(bool weigh = false) {
         if (few_chains() && !weigh) return top_chains();
@@ -1699,6 +2021,7 @@ private:
             count_seeds(weigh);
             for (u32 idx = 0; idx < chain_.size(); ++idx) chain_[idx].ord_idx = idx;
         }
+        give_back(group_, band_, prev_, key_, key2_);
         std::sort(chain_.begin(), chain_.end(), [](const Chain& a, const Chain& b) {
             return a.f != b.f ? a.f > b.f : a.ord_idx < b.ord_idx;
         });
@@ -2206,15 +2529,15 @@ private:
     }
     void set_rival(const Aln& A) {  // A in its part of the read, the best explanation of the last round elsewhere
         if (base_.empty()) bare(base_, 0, Q_.n);
-        Losses c;
-        for (const auto& x : base_)
-            if (x.first < A.q0) c.push_back(x);
-        losses(c, A, A.q0, A.q1);
-        for (const auto& x : base_)
-            if (x.first >= A.q1) c.push_back(x);
         rival_.assign(1, {-1 << 30, 0.0});
+        rival_.reserve(base_.size() + A.ev.size() + 1);
+        for (const auto& x : base_)
+            if (x.first < A.q0) rival_.push_back(x);
+        losses(rival_, A, A.q0, A.q1);
+        for (const auto& x : base_)
+            if (x.first >= A.q1) rival_.push_back(x);
         double t = 0;
-        for (const auto& x : c) rival_.push_back({x.first, t += x.second});
+        for (auto& x : rival_) x.second = t += x.second;
     }
     // Walks towards an end of the read. Where the walk loses its way, the exact kernel looks at the next 256 bases;
     // if a good part of them belongs here, the walk goes on.
@@ -3611,14 +3934,14 @@ private:
 
         // The walk begins at the left end of the contig (see against), so that both strands show the same stretches.
         const bool back = against(A.txt);
-        const i32 Q = A.q0 + A.q1;
+        const i64 Q = i64(A.q0) + A.q1;
         const i64 O = A.o0 + A.o1;
         if (back) {
             std::reverse(step_.begin(), step_.end());
             for (size_t i = 0; i < step_.size(); ++i) {
                 Step& e = step_[i];
                 const bool more = i + 1 < step_.size();
-                e = {Q - e.q - e.run, e.run, O - e.o - e.run, more ? step_[i + 1].c : char(0), more ? step_[i + 1].n : 0};
+                e = {i32(Q - e.q - e.run), e.run, O - e.o - e.run, more ? step_[i + 1].c : char(0), more ? step_[i + 1].n : 0};
             }
             std::reverse(loose_.begin(), loose_.end());
             for (auto& v : loose_) v = {O - v.second, O - v.first};
@@ -3660,7 +3983,7 @@ private:
             sum = {};
         };
         const auto pay = [&](const Step& e) {
-            const auto qual = [&](i32 q) { return Q_.qual[size_t(std::clamp(back ? Q - 1 - q : q, 0, Q_.n - 1))]; };
+            const auto qual = [&](i32 q) { return Q_.qual[size_t(std::clamp<i64>(back ? Q - 1 - q : q, 0, Q_.n - 1))]; };
             const i32 q = e.q + e.run;
             const Bits& b = ends_worth_[e.c == 'X' ? qual(q) : e.c == 'I' ? std::min(qual(q), qual(q + e.n - 1)) : std::min(qual(q - 1), qual(q))];
             sum.cost += e.c == 'X' ? COPY.x : gap_pen(COPY, e.n);
@@ -3690,7 +4013,9 @@ private:
         for (Doubtful& d : doubt_) d = {O - d.b, O - d.a, d.open, d.front, d.copy};
     }
     // The law of repeats for a stretch of the read: a difference costs what it costs between two copies, unless the bases are so
-    // bad that an error is more likely. In steps of a factor of sqrt(2), so that reads of the same kind show the same path.
+    // bad that an error is more likely. The worse they are, the more of the gaps are errors of single bases and no copies, so step
+    // by step the law of all other paths takes over, wholly where the evidence of a base is halved. In steps of a factor of
+    // sqrt(2), so that reads of the same kind show the same path.
     static constexpr double BIT = 4;
     Pen law_ = COPY;
     void set_law(i32 a, i32 b) {
@@ -3700,9 +4025,17 @@ private:
             s += std::min(1.0, BIT * (e.hit - e.miss) / COPY.x);
         }
         const double less = a < b && s > 0 ? std::exp2(0.5 * std::clamp(std::round(2 * std::log2(s / (b - a))), -6.0, 0.0)) : 1.0;
+        const double w = std::min(1.0, 2 * (1 - less));
+        const auto both = [&](double copy, double path) { return (1 - w) * copy + w * less * BIT * path; };
+        // the kernels count in twos: a further base of a gap costs an odd number, all else an even one
+        const auto even = [](double x) { return 2 * int(std::lround(0.5 * x)); };
+        const auto odd = [&](double x) { return std::max(1, even(x - 1) + 1); };
         law_ = COPY;
-        law_.x = 2 * int(std::lround(0.5 * less * COPY.x));
-        law_.o1 = 2 * int(std::lround(0.5 * (less * gap_pen(COPY, 1) - COPY.e1)));
+        law_.x = even(both(less * COPY.x, PATH.x));
+        law_.e1 = odd(both(COPY.e1, PATH.e1));
+        law_.o1 = even(both(less * gap_pen(COPY, 1), PATH.o1 + PATH.e1) - law_.e1);
+        law_.o2 = even(both(COPY.o2, PATH.o2));
+        law_.e2 = odd(both(COPY.e2, PATH.e2));
     }
     int cost(const View& v, const Ops& p, const Pen& law) const {
         int s = 0;
@@ -4179,8 +4512,20 @@ private:
     }
     void earn() {
         ready_ = false;
+        if (Q_.qual.none()) rate_.sum_up();  // the rates may be those of the read before
+        if (!known_.empty() && known_.sparse()) {
+            known_.cap(rate_.hit);
+            earn_.resize(size_t(Q_.n) / 64 + 2);
+            double t = 0;
+            earn_[0] = 0;
+            for (i32 b = 0; b < Q_.n; b += 64) {
+                t += worth(b, std::min(b + 64, Q_.n));
+                earn_[size_t(b >> 6) + 1] = t;
+            }
+            return;
+        }
         if (!known_.empty())  // under these rates, too, no base is worth less than nothing
-            for (i32 i = 0; i < Q_.n; ++i) known_[size_t(i)] = std::min(known_[size_t(i)], float(rate_.hit[Q_.qual[size_t(i)]]));
+            for (i32 i = 0; i < Q_.n; ++i) known_.v[size_t(i)] = std::min(known_.v[size_t(i)], float(rate_.hit[Q_.qual[size_t(i)]]));
         earn_.resize(size_t(Q_.n) / 64 + 2);
         double t = 0;
         earn_[0] = 0;
@@ -4191,15 +4536,22 @@ private:
     }
     double worth(i32 a, i32 b) const {  // bits of the bases [a,b) if all match
         double s[4] = {0, 0, 0, 0};
-        const u8* const w = Q_.qual.data();
+        const u8* const w = Q_.qual.at;
         i32 i = a;
-        for (; i + 4 <= b; i += 4)
-            for (int k = 0; k < 4; ++k) s[k] += rate_.hit[w[i + k]];
-        for (; i < b; ++i) s[0] += rate_.hit[w[i]];
-        double t = (s[0] + s[1]) + (s[2] + s[3]);
-        if (!known_.empty()) {
+        double t;
+        if (Q_.qual.none() && b - a <= 64) t = rate_.run[size_t(std::max(0, b - a))];
+        else {
+            const size_t m = Q_.qual.mask;
+            for (; i + 4 <= b; i += 4)
+                for (int k = 0; k < 4; ++k) s[k] += rate_.hit[w[size_t(i + k) & m]];
+            for (; i < b; ++i) s[0] += rate_.hit[w[size_t(i) & m]];
+            t = (s[0] + s[1]) + (s[2] + s[3]);
+        }
+        if (known_.sparse()) {
+            if (!known_.empty()) t -= double(a < b && !(a & 63) && b == std::min(a + 64, Q_.n) ? known_.whole(a) : a < b ? known_.of(a, b) : 0.f);
+        } else if (!known_.v.empty()) {
             float f[8] = {};
-            const float* const x = known_.data();
+            const float* const x = known_.v.data();
             for (i = a; i + 8 <= b; i += 8)
                 for (int k = 0; k < 8; ++k) f[k] += x[i + k];
             for (; i < b; ++i) f[0] += x[i];
@@ -4227,96 +4579,10 @@ private:
     // words say little about where a read comes from.
     void novelty() {
         STADIA_CLOCK(novelty);
-        static const auto CHANCE = [] {
-            std::array<float, 256> t{};
-            for (int i = 0; i < 256; ++i) t[size_t(i)] = float(std::exp2(-double(i) / Context::UNIT));
-            return t;
-        }();
-        constexpr int K = 11;
-        constexpr size_t H = 1 << 12;
-        constexpr float SHARE = 1.f / 64;
-        const int k = cx_.k;
-        const u8* const info = cx_.info.data();
-        constexpr i32 PF_DIST = 28;
-        u32 ring[32]{};
-        u64 w = 0, x = 0;
-        const i32 init_pf = std::min(PF_DIST, Q_.n);
-        for (i32 j = 0; j < init_pf; ++j) {
-            x = (x >> 2) | u64(Q_.code[size_t(j)] & 3) << (2 * k);
-            ring[j & 31] = u32(x);
-            __builtin_prefetch(info + x);
-        }
-        known_.assign(size_t(Q_.n), 0.f);
         // No prediction of a base can be better than what the sequencer makes of the right one.
         std::array<std::array<float, 2>, 256> law{};
         for (const auto& x : Q_.kinds) law[x.first] = {float(std::exp2(rate_.hit[x.first] - 2)), float(std::exp2(rate_.miss[x.first] - 2))};
-        seen_.clear(H);
-        float w0 = .25f, w1 = w0, w2 = w0, w3 = w0;
-        float seen[21][4] = {}, all[21] = {};  // what has followed nothing, one base, two bases
-        u32 last = 0;
-        i32 run = 0, from = -1;
-        int good = 0, bad = 0;
-        {
-            for (i32 i = 0; i < Q_.n; ++i) {
-                if (i + PF_DIST < Q_.n) {
-                    x = (x >> 2) | u64(Q_.code[size_t(i + PF_DIST)] & 3) << (2 * k);
-                    ring[(i + PF_DIST) & 31] = u32(x);
-                    __builtin_prefetch(info + x);
-                }
-                const u32 cur_ctx = ring[i & 31];
-                const u8 b = Q_.code[size_t(i)];
-                if (b > 3) {
-                    run = 0;
-                    from = -1;
-                    continue;
-                }
-                const float p1 = run >= k ? CHANCE[info[cur_ctx]] : .25f;
-                float p2 = .25f;
-                if (from >= 0) {
-                    const float hit = (float(good) + 1.f) / (float(good) + 1.5f);
-                    if (Q_.code[size_t(from)] == b) {
-                        p2 = hit;
-                        good = std::min(good + 1, 64);
-                        bad = std::max(0, bad - 1);
-                    } else {
-                        p2 = (1 - hit) / 3;
-                        good /= 4;
-                        bad += 8;
-                    }
-                    from = bad > 16 ? -1 : from + 1;
-                }
-                float p3 = .25f;
-                for (const u32 c : {0u, 1 + (last & 3), 5 + (last & 15)}) {
-                    p3 = (seen[c][b] + 2 * p3) / (all[c] + 2);
-                    seen[c][b] += 1;
-                    if ((all[c] += 1) > 64) {
-                        all[c] = 0;
-                        for (float& n : seen[c]) all[c] += n *= .5f;
-                    }
-                }
-                last = last << 2 | b;
-                const float m = w0 * .25f + w1 * p1 + w2 * p2 + w3 * p3;
-                const float right = law[Q_.qual[size_t(i)]][0], wrong = law[Q_.qual[size_t(i)]][1];
-                known_[size_t(i)] = 2 + std::log2(m * right + (1 - m) * wrong);
-                w0 = (1 - SHARE) * w0 * .25f / m + SHARE / 4;
-                w1 = (1 - SHARE) * w1 * p1 / m + SHARE / 4;
-                w2 = (1 - SHARE) * w2 * p2 / m + SHARE / 4;
-                w3 = 1 - w0 - w1 - w2;
-                w = (w << 2 | b) & ((1ULL << (2 * K)) - 1);
-                if (++run < K) continue;
-                const size_t h = (w * 0x9E3779B97F4A7C15ULL) >> 52;
-                const i32 e = seen_.get(h);
-                seen_.set(h, i + 1);
-                if (from < 0 && e >= K) {
-                    bool same = true;
-                    for (int d = 1; d <= K && same; ++d) same = Q_.code[size_t(e - d)] == Q_.code[size_t(i + 1 - d)];
-                    if (same) {
-                        from = e;
-                        good = bad = 0;
-                    }
-                }
-            }
-        }
+        known_.build(Q_, cx_, law, rate_.hit, seen_);
     }
 
     // The part of an alignment on read [a,b) and text [ta,tb), from its first to its last matched base; no operations
@@ -4581,7 +4847,7 @@ private:
         upto_[0] = 0;
         for (size_t q = 0; q < N; ++q) upto_[q + 1] = upto_[q] + rate_.hit[Q_.qual[q]] - (known_.empty() ? 0.0 : double(known_[q]));
         glance_.read(
-            Q_.n, rate_.shut[1] - (rate_.shut[2] - rate_.shut[1]), rate_.shut[2] - rate_.shut[1], Q_.code.data(),
+            Q_.n, rate_.shut[1] - (rate_.shut[2] - rate_.shut[1]), rate_.shut[2] - rate_.shut[1], Q_.codes.data(),
             [&](i32 q) {
                 const u8 w = Q_.qual[size_t(q)];
                 return Q_.code[size_t(q)] > 3 ? rate_.hit[w] : rate_.hit[w] - rate_.miss[w];
@@ -4607,7 +4873,7 @@ private:
             a.S = whole_worth_ - double(l.cost) / Glance::UNIT;
             return true;
         }
-        const Glance::End r = side(true, *f, most);
+        const Glance::End r = side(true, *f, limit < 1000 ? std::min(most, most - l.cost + 1) : most);  // what is left of the limit
         a.q0 = f->q - l.v;
         a.o0 = f->o - l.h;
         a.q1 = f->q + f->n + r.v;
@@ -4631,7 +4897,7 @@ private:
         const u64 T = text_begin(f.txt);
         const i32 len = i32(std::min<i64>(behind ? L - o : o, bases + 2 * Glance::BAND));
         const bool clean = !Q_.has_n && (behind ? inside(T + u64(o), T + u64(o + len)) : inside(T + u64(o - len), T + u64(o)));
-        if (clean && len >= bases) {  // no gap can pay for itself if the mismatches cost less than one
+        if (clean && len >= bases) {  // no gap can pay for itself if the mismatches, or all that is of interest, cost less than one
             const i32 none = glance_.gap();
             i32 cost = 0;
             Glance::End best{glance_.stop(behind, bases), 0, 0};
@@ -4647,7 +4913,7 @@ private:
                 }
                 plain = cost <= none;
             }
-            if (plain) return cost <= best.cost ? Glance::End{cost, bases, bases} : best;
+            if (plain || limit < none) return plain && cost <= best.cost ? Glance::End{cost, bases, bases} : best;
         }
         i16* const t = glance_.text();
         for (i32 k = 0; k < bases + 48; k += 32) {
@@ -5290,7 +5556,8 @@ private:
     }
     double noise(i32 a, i32 b) const {
         double e = 0;
-        for (i32 q = a; q < b; ++q) e += phred()[Q_.qual[size_t(q)]];
+        if (!Q_.qual.none())
+            for (i32 q = a; q < b; ++q) e += phred()[Q_.qual[size_t(q)]];
         return b > a ? e / (b - a) : 0;
     }  // announced errors per base
     // Substitutions of the pieces of an alignment that are not sequencing errors, in units of Doubt.
@@ -5595,7 +5862,7 @@ private:
     void lay(const std::vector<Aln>& p, const std::vector<i32>& v) {
         const size_t N = v.size();
         mos_.p.resize(N);
-        mos_.into.assign(N * N, Mosaic::NEVER);
+        mos_.into.clear();
         STADIA_CLOCK(lay);
         // What lies between two places is asked for every pair of them; the parts at its ends belong to one place each.
         edge_.resize(N);
@@ -5606,6 +5873,25 @@ private:
         const auto between = [&](size_t k, size_t j, i32 a, i32 b) {  // fall(a, b), a the end of k, b the start of j
             return (a >> 6) == (b >> 6) ? worth(a, b) : edge_[k].first + (earn_[size_t(b >> 6)] - earn_[size_t((a + 63) >> 6)]) + edge_[j].second;
         };
+        // Pieces one behind the other that explain more than it costs to go there and on. A way past them loses more than the one over
+        // them, and if it is more than 60 bits, it counts for nothing in the sum over all ways either: such links are left out.
+        const double most = far_ + rate_.clip;
+        solid_.clear();
+        lies_.resize(N);
+        for (size_t j = 0; j < N; ++j) {
+            const Aln& a = p[size_t(v[j])];
+            double gain = fall(a.q0, a.q1) - most;
+            for (const Ev& e : a.ev) gain -= e.bits;
+            lies_[j] = {a.q0, a.q1, a.txt, a.line, 0};
+            if (gain <= 0 || a.q1 - a.q0 < OWN) continue;
+            if (solid_.empty() || a.q0 >= solid_.back().q1) solid_.push_back({a.q0, a.q1, gain});
+            else if (gain > solid_.back().sum) solid_.back() = {a.q0, a.q1, gain};
+        }
+        double sum = 0;
+        for (Solid& x : solid_) sum += std::exchange(x.sum, sum);
+        solid_.push_back({Q_.n, Q_.n + 1, sum});
+        for (Lies& e : lies_)
+            e.solid = e.q1 - e.q0 < OWN ? solid_.size() : size_t(std::lower_bound(solid_.begin(), solid_.end(), e.q1, [](const Solid& x, i32 q) { return x.q0 < q; }) - solid_.begin());
         std::vector<i32> model;  // the best places, for what lies between two others
         const auto copied = [&](size_t k, size_t j, double most) {  // what the bases between the end of k and the start of j cost at most
             if (model.empty()) {
@@ -5639,14 +5925,22 @@ private:
             // the same stretch and differ in a few bases are copies between which sequence has been exchanged: the
             // molecule still lies at one of them. The pieces of one chain do follow each other: the gap between them
             // is an ordinary insertion or deletion, even if each of them can be carried on to the ends of the read.
-            for (size_t k = 0; k < N; ++k)
-                if (const Aln& a = p[size_t(v[k])]; k != j && ((b.q0 - a.q0 >= OWN && b.q1 - a.q1 >= OWN) ||
-                                                               (a.line >> 8 == b.line >> 8 && a.line < b.line)))
-                    mos_.into[j * N + k] = jump(a, b) + (b.q0 > a.q1 + OWN && a.txt != b.txt ? rate_.clip : 0) +
-                                           (b.q0 > a.q1 ? a.txt == b.txt && b.q0 - a.q1 > i32(far_)
-                                                              ? copied(k, j, between(k, j, a.q1, b.q0))
-                                                              : between(k, j, a.q1, b.q0)
-                                                        : 0);
+            const size_t B = size_t(std::upper_bound(solid_.begin(), solid_.end(), b.q0, [](i32 q, const Solid& x) { return q < x.q1; }) - solid_.begin());
+            for (size_t k = 0; k < N; ++k) {
+                const Lies& e = lies_[k];
+                if (k == j || !((b.q0 - e.q0 >= OWN && b.q1 - e.q1 >= OWN) || (e.line >> 8 == b.line >> 8 && e.line < b.line))) continue;
+                const Aln& a = p[size_t(v[k])];
+                const bool same = e.txt == b.txt, gap = b.q0 > e.q1;
+                // at least so much is lost on the way over the solid pieces in between
+                const double less = e.solid < B ? solid_[B].sum - solid_[e.solid].sum - most - 60 : 0;
+                if (less > 0 && !same) continue;
+                double rest = gap ? between(k, j, e.q1, b.q0) : 0;
+                const double over = rest - less;
+                if (gap && same && b.q0 - e.q1 > i32(far_) && !(less > 0 && over < 2 * far_)) rest = copied(k, j, rest);
+                if (less > 0 && rest > over && !inserted(a, b, double(b.q0) - e.q1, double(b.o0 - a.o1))) continue;
+                mos_.into.add(i32(k), jump(a, b) + (b.q0 > e.q1 + OWN && !same ? rate_.clip : 0) + rest);
+            }
+            mos_.into.next();
         }
     }
     // A stretch between two pieces of one place costs at most what it costs as a copy of another place: of one of the best.
@@ -5654,6 +5948,17 @@ private:
         double lo, before, hi, behind;  // where that copy can begin behind the one piece, and end before the other, with the bits lost up to there
     };
     std::vector<Past> past_;
+    struct Solid {
+        i32 q0, q1;
+        double sum;  // of what those before it explain, less the changes of place
+    };
+    std::vector<Solid> solid_;
+    struct Lies {
+        i32 q0, q1;
+        u32 txt, line;
+        size_t solid;  // the first solid piece behind it
+    };
+    std::vector<Lies> lies_;
     std::vector<double> lost_;
     void models(const std::vector<Aln>& p, std::vector<i32>& v) const {
         v.resize(p.size());
@@ -5667,7 +5972,7 @@ private:
     }
     // Whether no piece of a list can follow another one: they lie side by side on the read.
     static bool apart(const std::vector<Aln>& p) {
-        i32 a0 = 1 << 30, a1 = -1, b0 = 1 << 30, b1 = -1;
+        i32 a0 = std::numeric_limits<i32>::max(), a1 = -1, b0 = a0, b1 = -1;
         for (const Aln& x : p) {
             if (x.line & 255) return false;
             a0 = std::min(a0, x.q0);
@@ -5993,7 +6298,7 @@ public:
             const i32 d = match_text(s, t, std::min(p + kb, s.room));
             if (d >= n) return 0;
             if (d >= s.room) return 0;
-            if (d == i32(std::min<u64>(1u << 30, g_.locate(t).end - t))) return -1;
+            if (!(brief() && g_.inside(t)) && d == i32(std::min<u64>(1u << 30, g_.locate(t).end - t))) return -1;
             const int qb = int((rc ? get32(Q_.r(), Q_.n - k - c.q + d) : get32(Q_.f(), c.q + d)) & 3);
             return g_.base(t + u64(d)) < qb ? -1 : 1;
         };
@@ -6017,7 +6322,7 @@ public:
     // an unrelated text is a rare junction that has met this very place.
     double turn(const Aln& a, const Aln& b) const {
         if ((a.txt >> 1) != (b.txt >> 1)) return far_ - locus();
-        const i32 lo = std::max(a.q0, b.q0), hi = std::min(a.q1, b.q1), qa = lo < hi ? (lo + hi) / 2 : a.q1 - 1, qb = lo < hi ? qa : b.q0;
+        const i32 lo = std::max(a.q0, b.q0), hi = std::min(a.q1, b.q1), qa = lo < hi ? lo + (hi - lo) / 2 : a.q1 - 1, qb = lo < hi ? qa : b.q0;
         const i64 x = a.at(qa), y = b.at(qb), dq = std::max(0, qb - qa - 1);
         if (a.txt == b.txt) return event(double(1 + std::max(dq, std::abs(y - x - (qb > qa ? 1 : 0)))));
         const i64 L = text_len(a.txt), z = L - 1 - y;
@@ -6214,7 +6519,7 @@ public:
                 const size_t N = own.size();
                 std::vector<std::vector<Ev>> ev(N);
                 plain_.p.resize(N);
-                plain_.into.assign(N * N, Mosaic::NEVER);
+                plain_.into.clear();
                 for (size_t j = 0; j < N; ++j) {
                     const Aln& c = at(own[j]);
                     for (const Ev& e : c.ev)
@@ -6222,7 +6527,8 @@ public:
                     plain_.p[j] = {std::max(c.q0, from), std::min(c.q1, to), own[j] == way[x].piece ? 0 : 1e8, own[j] == way[y].piece ? 0 : 1e8, &ev[j]};
                     for (size_t k = 0; k < N; ++k)
                         if (const Aln& d = at(own[k]); k != j && ((c.q0 - d.q0 >= OWN && c.q1 - d.q1 >= OWN) || (d.line >> 8 == c.line >> 8 && d.line < c.line)))
-                            plain_.into[j * N + k] = jump(d, c) + (c.q0 > d.q1 ? fall(d.q1, c.q0) : 0);
+                            plain_.into.add(i32(k), jump(d, c) + (c.q0 > d.q1 ? fall(d.q1, c.q0) : 0));
+                    plain_.into.next();
                 }
                 std::vector<Mosaic::Step> now;
                 const double cost = -plain_.best(now);
@@ -6299,8 +6605,8 @@ public:
             return turn(a, b) + (dq > 0 ? fall(a.q1, b.q0) : 0);
         };
         for (size_t j = 0; j < N; ++j)
-            for (size_t k = 0; k < N; ++k)
-                if (double& x = plain_.into[j * N + k]; x < Mosaic::NEVER) x = std::min(x, bend(i32(k), i32(j)));
+            for (u32 l = plain_.into.start[j]; l < plain_.into.start[j + 1]; ++l)
+                plain_.into.cost[l] = std::min(plain_.into.cost[l], bend(plain_.into.from[l], i32(j)));
         std::vector<Mosaic::Step> now;
         plain_.best(now);
         std::vector<i32> cut;
@@ -6593,8 +6899,7 @@ public:
         if (Q_.n - at >= STRETCH) open.push_back({at, Q_.n});
         if (open.empty()) return;
         STADIA_CLOCK(complete);
-        std::vector<float> kept;
-        kept.swap(known_);
+        known_.hide(true);
         const bool generous = generous_;
         generous_ = true;
         earn();
@@ -6694,11 +6999,16 @@ public:
                 fresh.erase(fresh.begin() + i64(i) + 1);
             } else ++i;
         }
-        known_.swap(kept);
+        known_.hide(false);
         generous_ = generous;
         earn();
         // A stretch that says nothing about where it comes from is shown only where the rest of the molecule expects it. The
-        // reads of all satellites would otherwise lie on the one array of the reference that is most like them.
+        // reads of all satellites would otherwise lie on the one array of the reference that is most like them. And a stretch of
+        // which less than half can be shown is other sequence: a few scraps in it say nothing.
+        std::vector<i64> shown(open.size(), 0);
+        for (size_t k = 0; k < open.size(); ++k)
+            for (size_t i = 0; i < out.size(); ++i)
+                if (fresh[i]) shown[k] += std::max(0, std::min(out[i].a.q1, open[k].second) - std::max(out[i].a.q0, open[k].first));
         for (size_t i = 0; i < out.size();) {
             const Aln& x = out[i].a;
             bool here = !fresh[i];
@@ -6709,6 +7019,9 @@ public:
                 const i64 by = z.q0 < x.q0 ? z.o1 - z.q1 : z.o0 - z.q0;
                 here = !fresh[j] && z.txt == x.txt && std::abs(x.o0 - x.q0 - by) <= u->second - u->first;
             }
+            if (fresh[i])
+                for (size_t k = 0; k < open.size(); ++k)
+                    here &= x.q0 >= open[k].second || x.q1 <= open[k].first || 2 * shown[k] >= open[k].second - open[k].first;
             if (here) ++i;
             else {
                 out.erase(out.begin() + i64(i));
@@ -6735,7 +7048,7 @@ private:
     // between the end of a and the start of b.
     double jump(const Aln& a, const Aln& b) const {
         if ((a.txt >> 1) != (b.txt >> 1)) return far_;
-        const i32 lo = std::max(a.q0, b.q0), hi = std::min(a.q1, b.q1), qa = lo < hi ? (lo + hi) / 2 : a.q1 - 1,
+        const i32 lo = std::max(a.q0, b.q0), hi = std::min(a.q1, b.q1), qa = lo < hi ? lo + (hi - lo) / 2 : a.q1 - 1,
                   qb = lo < hi ? qa : b.q0;
         const i64 x = a.at(qa), y = b.at(qb), dq = std::max(0, qb - qa - 1);
         if (a.txt == b.txt)

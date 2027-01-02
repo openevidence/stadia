@@ -42,6 +42,7 @@ class Pipeline {
         std::unique_ptr<Writer> w;
         std::vector<Placed> placed[2];
         u64 reads = 0, bases = 0, blocks = 0;
+        bool heavy = false;  // the block at hand holds a contig
         explicit Worker(const Reference& r) : p(r.g, r.ix, r.td, r.cx) {}
     };
     std::vector<std::unique_ptr<Worker>> worker_;
@@ -179,9 +180,11 @@ class Pipeline {
         w.rec.n = 0;
         w.w->bam(w.rec, r);
         sorter_->add(t, w.rec.data(), w.rec.n);
+        if (w.heavy) sorter_->shed(t);
     }
     void align(const Block& b, Worker& w, int t) {
         w.out.n = 0;
+        w.heavy = b.load > 8 * LOAD;
         for (size_t i = 0; i < b.r[0].size(); ++i) {
             STADIA_CLOCK(all);
             Rec r = open(b.r[0][i], w.text[0]);
@@ -199,7 +202,12 @@ class Pipeline {
                 single(w, t, r);
             }
         }
-        if (++w.blocks % 16 == 0 || b.load > 8 * LOAD) w.p.slim();  // after each block it would cost some time
+        if (w.heavy) {
+            if (w.rec.capacity() > KEPT) w.rec = Bytes();
+            w.w->slim();
+            if (sorter_) sorter_->slim(t);
+        }
+        if (++w.blocks % 16 == 0 || w.heavy) w.p.slim();  // after each block it would cost some time
         if (form_ == BAM) return;
         std::unique_lock<std::mutex> l(m_);  // text goes out in the order of the reads
         waiting_ += w.out.n;

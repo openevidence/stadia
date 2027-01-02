@@ -174,6 +174,7 @@ class Writer {
 
 public:
     Writer(const Genome& g, std::string group) : g_(g), group_(std::move(group)) {}
+    void slim() { give_back(sa_, tmp_); }
 
     static u32 code(char c) {
         switch (c) {

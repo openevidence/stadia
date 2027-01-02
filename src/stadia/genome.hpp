@@ -29,6 +29,10 @@ struct Genome {
     std::vector<Stretch> seg;
     Table<u64> pac;
     std::vector<u32> blk;  // first segment that ends after the start of each 2^BLK block
+    // For each block: 1 + its contig if the block and MARGIN bases on both sides lie in one segment, otherwise 0. Most short reads
+    // lie in such a block; nothing has to be looked up then about where the segment ends.
+    static constexpr u64 MARGIN = 512;
+    std::vector<u32> inner;
     u64 G = 0;
     u64 known = 0;  // bases that are not N
 
@@ -53,6 +57,16 @@ struct Genome {
         const auto& C = ctg[S.ctg];
         if (!rev) return {s, S.ctg, false, S.beg, S.end, C.off, C.off + C.len};
         return {s, S.ctg, true, 2 * G - S.end, 2 * G - S.beg, 2 * G - C.off - C.len, 2 * G - C.off};
+    }
+    u32 inside(u64 t) const { return inner[(t < G ? t : 2 * G - 1 - t) >> BLK]; }
+    // The same for a read of up to MARGIN bases around t; beg and end may be given as MARGIN bases away only.
+    Place around(u64 t) const {
+        const u32 c = inside(t);
+        if (!c) return locate(t);
+        const auto& C = ctg[c - 1];
+        const bool rev = t >= G;
+        const u64 beg = rev ? 2 * G - C.off - C.len : C.off;
+        return {0, c - 1, rev, t - MARGIN, t + MARGIN, beg, beg + C.len};
     }
     bool in_segment(u64 t) const {
         const u64 g = t >= G ? 2 * G - 1 - t : t;
@@ -231,6 +245,9 @@ struct Genome {
             while (s < seg.size() && seg[s].end <= (b << BLK)) ++s;
             blk[b] = s;
         }
+        inner.assign(blk.size(), 0);
+        for (u64 b = 0; b < blk.size(); ++b)
+            if (const Stretch* x = blk[b] < seg.size() ? &seg[blk[b]] : nullptr; x && x->beg + MARGIN <= b << BLK && ((b + 1) << BLK) + MARGIN <= x->end) inner[b] = x->ctg + 1;
         for (auto& c : ctg)
             for (u64 i = 0; i < c.len;) {  // N counts as larger than T on both strands
                 const u64 a = c.off + i, z = c.off + c.len - 1 - i;

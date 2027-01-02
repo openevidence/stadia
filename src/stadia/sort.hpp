@@ -169,6 +169,16 @@ class Sorter {
     std::vector<std::vector<Lump>> run_;
     int spill_ = -1;
     u64 spilled_ = 0, records_ = 0;
+    std::mutex shed_;  // one thread at a time writes a run while others add records
+    static constexpr size_t LUMP = 256 << 10;
+
+    void open_spill() {
+        if (spill_ >= 0) return;
+        const std::string p = tmp_ + ".run";
+        spill_ = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (spill_ < 0) die("cannot write " + p);
+        ::unlink(p.c_str());  // it disappears with the program
+    }
 
     static u64 hash(const char* p, size_t n) {
         u64 h = 0x9E3779B97F4A7C15ULL ^ n, k = 0;
@@ -270,6 +280,32 @@ class Sorter {
             }
         });
         team_.each(parts, [&](size_t b, int) { std::sort(all.data() + start[b], all.data() + start[b + 1]); });
+    }
+    static std::vector<size_t> lumps(const Entry* all, size_t n) {  // borders of the lumps, and n behind them
+        std::vector<size_t> cut;
+        size_t load = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!i || load > LUMP || Cutter::window(all[i]) != Cutter::window(all[i - 1])) {
+                cut.push_back(i);
+                load = 0;
+            }
+            load += all[i].size + sizeof(Head);
+        }
+        cut.push_back(n);
+        return cut;
+    }
+    static Lump lump(const Entry* a, const Entry* b, bgzf::Codec& codec, Bytes& raw, Bytes& z) {  // appended to z
+        const size_t begin = z.n;
+        raw.n = 0;
+        size_t packed = 0;
+        for (const Entry* e = a; e < b; ++e) {
+            if (e->packed) packed += e->size;
+            raw.pod(Head{e->key, e->tie, e->at, e->size, e->end, e->flag, e->packed});
+            raw.put(e->p, e->size);
+        }
+        for (size_t i = 0; i < raw.n; i += bgzf::FILL) codec.block(raw.data() + i, std::min(bgzf::FILL, raw.n - i), z, 2 * packed > raw.n);
+        if (raw.n >> 32) die("record too long");
+        return {Cutter::window(*a), begin, u32(z.n - begin), u32(raw.n), u32(b - a)};
     }
     void release(bool keep = true) {
         team_.each(full_.size(), [&](size_t i, int) {
@@ -430,6 +466,7 @@ public:
     }
 
     bool full() const { return used_.load(std::memory_order_relaxed) > budget_; }
+    size_t runs() const { return run_.size(); }
     void add(int t, const char* const rec, const size_t len) {  // a record in BAM form
         const char* p = rec;
         size_t n = len;
@@ -486,26 +523,11 @@ public:
 
     // Writes what has been collected to the temporary file. Called while no other thread adds records.
     void spill() {
-        if (spill_ < 0) {
-            const std::string p = tmp_ + ".run";
-            spill_ = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-            if (spill_ < 0) die("cannot write " + p);
-            ::unlink(p.c_str());  // it disappears with the program
-        }
+        open_spill();
         Table<Entry> all;
         collect(all);
-        constexpr size_t LUMP = 256 << 10;
-        std::vector<size_t> cut;  // borders of the lumps
-        size_t load = 0;
-        for (size_t i = 0; i < all.size(); ++i) {
-            if (!i || load > LUMP || Cutter::window(all[i]) != Cutter::window(all[i - 1])) {
-                cut.push_back(i);
-                load = 0;
-            }
-            load += all[i].size + sizeof(Head);
-        }
-        std::vector<Lump> L(cut.size());
-        cut.push_back(all.size());
+        const std::vector<size_t> cut = lumps(all.data(), all.size());
+        std::vector<Lump> L(cut.size() - 1);
         std::atomic<u64> at{spilled_};
         // Lumps written at once: a file takes large pieces much faster. All threads together hold a quarter of the memory given.
         const size_t together = std::clamp<size_t>(budget_ / (4 * LUMP * size_t(team_.size())), 1, 16);
@@ -513,20 +535,7 @@ public:
             thread_local Bytes raw, z;
             z.n = 0;
             const size_t from = g * together, to = std::min(L.size(), from + together);
-            for (size_t k = from; k < to; ++k) {
-                const size_t begin = z.n;
-                raw.n = 0;
-                size_t packed = 0;
-                for (size_t i = cut[k]; i < cut[k + 1]; ++i) {
-                    const Entry& e = all[i];
-                    if (e.packed) packed += e.size;
-                    raw.pod(Head{e.key, e.tie, e.at, e.size, e.end, e.flag, e.packed});
-                    raw.put(e.p, e.size);
-                }
-                for (size_t i = 0; i < raw.n; i += bgzf::FILL) codec_[size_t(t)].block(raw.data() + i, std::min(bgzf::FILL, raw.n - i), z, 2 * packed > raw.n);
-                if (raw.n >> 32) die("record too long");
-                L[k] = {Cutter::window(all[cut[k]]), begin, u32(z.n - begin), u32(raw.n), u32(cut[k + 1] - cut[k])};
-            }
+            for (size_t k = from; k < to; ++k) L[k] = lump(all.data() + cut[k], all.data() + cut[k + 1], codec_[size_t(t)], raw, z);
             const u64 where = at.fetch_add(z.n);
             for (size_t k = from; k < to; ++k) L[k].at += where;
             put(spill_, z.data(), z.n, where);
@@ -535,6 +544,40 @@ public:
         records_ += all.size();
         run_.push_back(std::move(L));
         release();
+    }
+    // The same by thread t alone, while the others go on adding records: what one contig gives can outgrow the memory given long
+    // before all threads have come to the end of theirs. Slabs that are still open stay, and a run is worth its while.
+    void shed(int t) {
+        if (!full()) return;
+        const std::lock_guard<std::mutex> one(shed_);
+        std::vector<Slab> take;
+        size_t size = 0;
+        {
+            const std::lock_guard<std::mutex> l(m_);
+            for (const Slab& s : full_) size += s.b->size();
+            if (!full() || size < std::max(2 * Slab::SIZE, budget_ / 4)) return;
+            take.swap(full_);
+        }
+        std::vector<Entry> all;
+        for (const Slab& s : take) all.insert(all.end(), s.e.begin(), s.e.end());
+        std::sort(all.begin(), all.end());
+        open_spill();
+        const std::vector<size_t> cut = lumps(all.data(), all.size());
+        std::vector<Lump> L;
+        Bytes raw, z;
+        for (size_t k = 0; k + 1 < cut.size(); ++k) {
+            z.n = 0;
+            L.push_back(lump(all.data() + cut[k], all.data() + cut[k + 1], codec_[size_t(t)], raw, z));
+            L.back().at = spilled_;
+            put(spill_, z.data(), z.n, spilled_);
+            spilled_ += z.n;
+        }
+        records_ += all.size();
+        run_.push_back(std::move(L));
+        used_ -= size;
+    }
+    void slim(int t) {
+        if (packed_[size_t(t)].capacity() > KEPT) packed_[size_t(t)] = Bytes();
     }
 
     void finish(const std::string& header) {

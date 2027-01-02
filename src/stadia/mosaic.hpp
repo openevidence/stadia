@@ -23,9 +23,25 @@ public:
         i32 piece, from, to;
     };  // the path lies on `piece` for read [from,to)
     std::vector<Piece> p;
-    // A contig of a chromosome can lose some 1e9 bits, so what stands for no way at all is far beyond that.
-    static constexpr double NO = -1e18, NEVER = 1e18, EPS = 1e-6;
-    std::vector<double> into;  // into[j * N + k]: bits lost by going from k to j, read bases between them included, or NEVER
+    // A contig of a chromosome can lose some 1e9 bits, so what stands for no path at all is far beyond that.
+    static constexpr double NO = -1e18, EPS = 1e-6;
+    // The pieces that can come before each piece, in order, and the bits lost by going from them to it, read bases between them
+    // included. Of a long contig most pairs of pieces are no such link: a table of all pairs would take gigabytes.
+    struct Links {
+        std::vector<u32> start{0};
+        std::vector<i32> from;
+        std::vector<double> cost;
+        void clear() {
+            start.assign(1, 0);
+            from.clear();
+            cost.clear();
+        }
+        void add(i32 k, double bits) {
+            from.push_back(k);
+            cost.push_back(bits);
+        }
+        void next() { start.push_back(u32(from.size())); }  // on to the links of the next piece
+    } into;
 
     // The best path; bits lost on it (negative). With an anchor, the best path that lies on this piece at its middle.
     double best(std::vector<Step>& path, i32 anchor = -1) {
@@ -41,7 +57,6 @@ public:
         constexpr double BONUS = 1e7;
         for (const Tick& t : tick_) {
             const size_t j = size_t(t.j);
-            const double* const J = into.data() + j * N;
             if (t.kind == LOSS || t.kind == LACK) {
                 act_[j] -= t.x;
                 last_[j] = act_[j];
@@ -64,42 +79,15 @@ public:
             }
             double x = t.kind == START ? -p[j].head : act_[j];
             i32 from = -1;
-            const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1], deg = p1 - p0;
+            const auto look = [&](u32 l, const std::vector<double>& a) {
+                const double y = a[size_t(into.from[l])] - into.cost[l];
+                if (y > x + EPS) x = y, from = into.from[l];
+            };
             if (t.kind == START) {
-                const double* const A = last_.data();
-                if (deg > 0 && (deg <= 16 || most(A, J, N) > x + EPS))
-                    for (u32 pi = p0; pi < p1; ++pi) {
-                        const i32 k = pred_idx_[pi];
-                        if (A[size_t(k)] - pred_cost_[pi] > x + EPS) {
-                            x = A[size_t(k)] - pred_cost_[pi];
-                            from = k;
-                        }
-                    }
+                for (u32 l = into.start[j]; l < into.start[j + 1]; ++l) look(l, last_);
                 enter(i32(j));
-            } else if (deg == 0) {
-            } else if (deg <= 12 && deg <= on_.size()) {
-                for (u32 pi = p0; pi < p1; ++pi) {
-                    const i32 k = pred_idx_[pi];
-                    if (act_[size_t(k)] - pred_cost_[pi] > x + EPS) {
-                        x = act_[size_t(k)] - pred_cost_[pi];
-                        from = k;
-                    }
-                }
-            } else if (few(N)) {
-                for (const i32 k : on_)
-                    if (act_[size_t(k)] - J[k] > x + EPS) {
-                        x = act_[size_t(k)] - J[k];
-                        from = k;
-                    }
-            } else if (most(act_.data(), J, N) > x + EPS) {
-                for (u32 pi = p0; pi < p1; ++pi) {
-                    const i32 k = pred_idx_[pi];
-                    if (act_[size_t(k)] - pred_cost_[pi] > x + EPS) {
-                        x = act_[size_t(k)] - pred_cost_[pi];
-                        from = k;
-                    }
-                }
-            }
+            } else
+                for (u32 b = beside_start_[j]; b < beside_start_[j + 1]; ++b) look(beside_[b], act_);
             if (t.kind == START || from >= 0) {
                 const i32 up = from < 0 ? -1 : at_[size_t(from)];
                 at_[j] = i32(node_.size());
@@ -121,7 +109,7 @@ public:
             path.push_back({lone, p[size_t(lone)].q0, p[size_t(lone)].q1});
             return top > BONUS / 2 ? top - BONUS : top;
         }
-        i32 to = 1 << 30;
+        i32 to = std::numeric_limits<i32>::max();
         for (i32 i = end; i >= 0; i = node_[size_t(i)].up) {
             const Node& n = node_[size_t(i)];
             const i32 e = std::min(to, p[size_t(n.piece)].q1);
@@ -133,7 +121,8 @@ public:
     }
 
     void slim() {
-        give_back(p, into, when, on_, tick_, raw_, key_, turn_, node_, act_, last_, whole_, f_, g_, b_, h_, at_, pick_, alone_, live_, done_, pred_idx_, pred_cost_, pred_off_);
+        give_back(p, into.start, into.from, into.cost, when, on_, tick_, raw_, key_, turn_, node_, act_, last_, whole_, f_, g_, b_, h_, at_, pick_, alone_, live_, done_, beside_, beside_start_);
+        if (into.start.empty()) into.clear();
         share.clear();
         snap_.clear();
     }
@@ -154,7 +143,7 @@ public:
         std::vector<std::vector<i32>> steps(N);
         for (size_t s = 0; s < S; ++s) steps[size_t(path[s].piece)].push_back(i32(s));
         const auto middle = [&](size_t s) { return path[s].from + (path[s].to - path[s].from) / 2; };
-        std::vector<std::pair<i32, size_t>> nearest(S, {1 << 30, tick_.size()});
+        std::vector<std::pair<i32, size_t>> nearest(S, {std::numeric_limits<i32>::max(), tick_.size()});
         for (size_t i = 0; i < tick_.size(); ++i) {
             const Tick& t = tick_[i];
             if (t.kind != START && t.kind != ENTER) continue;
@@ -176,41 +165,22 @@ public:
         for (size_t i = 0; i < tick_.size(); ++i) {
             const Tick& t = tick_[i];
             const size_t j = size_t(t.j);
-            const double* const J = into.data() + j * N;
             if (t.kind == LOSS || t.kind == LACK) f[j] = g[j] = f[j] - t.x;
             else if (t.kind == END) {
                 Z = add(Z, g[j] - p[j].tail);
                 f[j] = NO;
                 leave(i32(j));
-            } else if (t.kind == START) {
-                const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1], deg = p1 - p0;
-                const double* const A = g.data();
-                double x = -p[j].head;
-                if (deg > 0 && (deg <= 16 || most(A, J, N) > x - 60))
-                    for (u32 pi = p0; pi < p1; ++pi) {
-                        const i32 k = pred_idx_[pi];
-                        if (A[size_t(k)] - pred_cost_[pi] > x - 60) x = add(x, A[size_t(k)] - pred_cost_[pi]);
-                    }
-                f[j] = g[j] = x;
-                enter(i32(j));
             } else {
-                const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1], deg = p1 - p0;
-                double x = f[j];
-                if (deg == 0) {
-                } else if (deg <= 12 && deg <= on_.size()) {
-                    for (u32 pi = p0; pi < p1; ++pi) {
-                        const i32 k = pred_idx_[pi];
-                        if (f[size_t(k)] - pred_cost_[pi] > x - 60) x = add(x, f[size_t(k)] - pred_cost_[pi]);
-                    }
-                } else if (few(N)) {
-                    for (const i32 k : on_)
-                        if (f[size_t(k)] - J[k] > x - 60) x = add(x, f[size_t(k)] - J[k]);
-                } else if (most(f.data(), J, N) > x - 60) {
-                    for (u32 pi = p0; pi < p1; ++pi) {
-                        const i32 k = pred_idx_[pi];
-                        if (f[size_t(k)] - pred_cost_[pi] > x - 60) x = add(x, f[size_t(k)] - pred_cost_[pi]);
-                    }
-                }
+                double x = t.kind == START ? -p[j].head : f[j];
+                const auto more = [&](u32 l, const std::vector<double>& a) {
+                    const double y = a[size_t(into.from[l])] - into.cost[l];
+                    if (y > x - 60) x = add(x, y);
+                };
+                if (t.kind == START) {
+                    for (u32 l = into.start[j]; l < into.start[j + 1]; ++l) more(l, g);
+                    enter(i32(j));
+                } else
+                    for (u32 b = beside_start_[j]; b < beside_start_[j + 1]; ++b) more(beside_[b], f);
                 f[j] = g[j] = x;
             }
             if (pick[i] >= 0)
@@ -232,7 +202,6 @@ public:
         for (size_t i = tick_.size(); i--;) {
             const Tick& t = tick_[i];
             const size_t j = size_t(t.j);
-            const double* const J = into.data() + j * N;
             if (pick[i] >= 0) {
                 const size_t s = size_t(pick[i]);
                 for (const auto& [k, x] : snap_[s])
@@ -248,24 +217,17 @@ public:
                 done[j] = 1;
                 leave(i32(j));
                 Zback = add(Zback, b[j] - p[j].head);
-                for (size_t k = 0; k < N; ++k)
-                    if (!done[k]) {
+                for (u32 l = into.start[j]; l < into.start[j + 1]; ++l)
+                    if (const size_t k = size_t(into.from[l]); !done[k]) {
                         double& to = live[k] ? b[k] : h[k];
-                        if (b[j] - J[k] > to - 60) to = add(to, b[j] - J[k]);
+                        if (b[j] - into.cost[l] > to - 60) to = add(to, b[j] - into.cost[l]);
                     }
-            } else {
-                const u32 p0 = pred_off_[j], p1 = pred_off_[j + 1];
-                if (p1 - p0 < on_.size()) {
-                    for (u32 pi = p0; pi < p1; ++pi) {
-                        const size_t ku = size_t(pred_idx_[pi]);
-                        if (live[ku] && ku != j && b[j] - pred_cost_[pi] > b[ku] - 60)
-                            b[ku] = add(b[ku], b[j] - pred_cost_[pi]);
-                    }
-                } else if (p0 < p1) {
-                    for (const i32 k : on_)
-                        if (size_t(k) != j && b[j] - J[k] > b[size_t(k)] - 60) b[size_t(k)] = add(b[size_t(k)], b[j] - J[k]);
+            } else
+                for (u32 z = beside_start_[j]; z < beside_start_[j + 1]; ++z) {
+                    const u32 l = beside_[z];
+                    const size_t k = size_t(into.from[l]);
+                    if (live[k] && b[j] - into.cost[l] > b[k] - 60) b[k] = add(b[k], b[j] - into.cost[l]);
                 }
-            }
         }
         for (size_t j = 0; j < N; ++j)
             if (alone_[j])
@@ -290,23 +252,6 @@ private:
     std::vector<i32> on_;  // the pieces that hold the base at hand, in their order
     void enter(i32 j) { on_.insert(std::lower_bound(on_.begin(), on_.end(), j), j); }
     void leave(i32 j) { on_.erase(std::lower_bound(on_.begin(), on_.end(), j)); }
-    bool few(size_t n) const { return on_.size() * 8 < n + 8; }  // looking them up one by one is quicker than going through all
-    // The largest a[k] - b[k]; most changes of place are ruled out by it.
-    static double most(const double* a, const double* b, size_t n) {
-        typedef double V __attribute__((vector_size(32)));
-        V top = V{} + NO;
-        size_t k = 0;
-        for (; k + 4 <= n; k += 4) {
-            V x, y;
-            std::memcpy(&x, a + k, sizeof x);
-            std::memcpy(&y, b + k, sizeof y);
-            x -= y;
-            top = x > top ? x : top;
-        }
-        double m = std::max(std::max(top[0], top[1]), std::max(top[2], top[3]));
-        for (; k < n; ++k) m = std::max(m, a[k] - b[k]);
-        return m;
-    }
     enum Kind : u8 {
         LACK,
         START,
@@ -330,9 +275,8 @@ private:
     std::vector<Node> node_;
     std::vector<double> act_, last_, whole_, f_, g_, b_, h_;
     std::vector<std::vector<std::pair<i32, double>>> snap_;
-    std::vector<i32> at_, pick_, pred_idx_;
-    std::vector<double> pred_cost_;
-    std::vector<u32> pred_off_;
+    std::vector<i32> at_, pick_;
+    std::vector<u32> beside_, beside_start_;  // the links from pieces that share bases with the piece: only those can be left behind its start
     std::vector<u8> alone_, live_, done_;  // alone: no other piece can come before or after; whole: its total
     // Sorts key_. The numbers of the ticks rise already, so only position and kind have to be looked at.
     void by_position() {
@@ -354,18 +298,15 @@ private:
         tick_.clear();
         alone_.assign(N, 1);
         whole_.assign(N, 0.0);
-        pred_off_.assign(N + 1, 0);
-        pred_idx_.clear();
-        pred_cost_.clear();
+        beside_.clear();
+        beside_start_.assign(1, 0);
         for (size_t j = 0; j < N; ++j) {
-            const double* const J = into.data() + j * N;
-            for (size_t k = 0; k < N; ++k)
-                if (J[k] < NEVER) {
-                    alone_[j] = alone_[k] = 0;
-                    pred_idx_.push_back(i32(k));
-                    pred_cost_.push_back(J[k]);
-                }
-            pred_off_[j + 1] = u32(pred_idx_.size());
+            for (u32 l = into.start[j]; l < into.start[j + 1]; ++l) {
+                const size_t k = size_t(into.from[l]);
+                alone_[j] = alone_[k] = 0;
+                if (p[k].q1 >= p[j].q0) beside_.push_back(l);
+            }
+            beside_start_.push_back(u32(beside_.size()));
         }
         key_.clear();
         raw_.clear();

@@ -43,12 +43,12 @@ static void mosaics() {
             std::sort(ev[j].begin(), ev[j].end(), [](const Ev& x, const Ev& y) { return x.q < y.q; });
             m.p.push_back({a, b, a * base, (L - b) * base, nullptr});
         }
-        m.into.assign(N * N, Mosaic::NEVER);
         for (size_t j = 0; j < N; ++j) {
             m.p[j].ev = &ev[j];
             for (size_t k = 0; k < N; ++k)
                 if (m.p[j].q0 - m.p[k].q0 >= 20 && m.p[j].q1 - m.p[k].q1 >= 20 && r() % 4)
-                    m.into[j * N + k] = double(20 + r() % 30) + std::max(0, m.p[j].q0 - m.p[k].q1) * base;
+                    m.into.add(i32(k), double(20 + r() % 30) + std::max(0, m.p[j].q0 - m.p[k].q1) * base);
+            m.into.next();
         }
         std::vector<Mosaic::Step> way;
         const double best = m.best(way);
@@ -67,10 +67,88 @@ static void mosaics() {
     std::vector<Ev> none;
     Mosaic m;
     m.p = {{0, 60'000'000, 0, 2.4e8, &none}, {120'000'000, 180'000'000, 2.4e8, 0, &none}};
-    m.into = {Mosaic::NEVER, Mosaic::NEVER, 1.2e8 + 30, Mosaic::NEVER};
+    m.into.next();
+    m.into.add(0, 1.2e8 + 30);
+    m.into.next();
     std::vector<Mosaic::Step> way;
     m.best(way);
     CHECK(way.size() == 2);
+    // Nor do parts end where a count of a billion bases ends.
+    m.p = {{0, 900'000'000, 0, 3.2e9, &none}, {900'000'000, 1'300'000'000, 1.8e9, 1.6e9, &none}, {1'300'000'000, 1'700'000'000, 2.6e9, 0, &none}};
+    m.into.clear();
+    m.into.next();
+    m.into.add(0, 30);
+    m.into.next();
+    m.into.add(1, 30);
+    m.into.next();
+    m.best(way);
+    CHECK(way.size() == 3 && way.back().to == 1'700'000'000);
+}
+
+// A contig keeps less for each of its bases than a read, and gets the same places with the same scores.
+static void contigs() {
+    Rng r(4);
+    const auto changed = [&](std::string s, u64 one_of) {
+        std::string o;
+        for (const char c : s)
+            if (const u64 x = r() % (4 * one_of); x > 3) o += c;
+            else if (x > 1) o += "ACGT"[r() % 4];
+            else if (x) o += c, o += "ACGT"[r() % 4];
+        return o;
+    };
+    Reference ref;
+    Genome& g = ref.g;
+    std::vector<std::string> text;
+    for (u32 c = 0; c < 4; ++c) {
+        std::string s = dna(r, 40000);
+        const std::string unit = dna(r, 170), few = dna(r, 7);
+        for (int k = 0; k < 60; ++k) s += changed(unit, 40);
+        for (int k = 0; k < 200; ++k) s += few;
+        s += dna(r, 20000);
+        if (c) s += changed(text[0].substr(20000, 9000), 60);
+        text.push_back(s);
+        g.ctg.push_back({"c" + std::to_string(c), g.G, s.size(), 0});
+        g.seg.push_back({g.G, g.G + s.size(), c});
+        g.G += s.size();
+    }
+    g.pac.create(g.words());
+    for (size_t c = 0; c < text.size(); ++c)
+        for (size_t i = 0; i < text[c].size(); ++i) g.set(g.ctg[c].off + i, code_table()[u8(text[c][i])]);
+    g.finish();
+    Team team(4);
+    ref.ix.build(g, team);
+    ref.td.build(g, team);
+    ref.cx.build(g, team);
+    Aligner al(g, ref.ix, ref.td, ref.cx);
+    const size_t most = Query::most;
+    size_t shown = 0;
+    for (int round = 0; round < 120; ++round) {
+        std::string q;
+        for (int k = 0; k < 1 + round % 3; ++k) {
+            const std::string& s = text[r() % 4];
+            const size_t n = 500 + r() % 12000;
+            std::string x = changed(s.substr(r() % (s.size() - n), n), round % 2 ? 300 : 12);
+            q += r() & 1 ? turned(x) : x;
+            if (k) q += dna(r, r() % 1500);
+        }
+        if (round % 5 == 0) q.replace(r() % q.size(), 1 + r() % 70, std::string(1 + r() % 70, 'N'));
+        std::string w;
+        if (round % 4 == 1)
+            for (size_t i = 0; i < q.size(); ++i) w += char(33 + 5 + r() % 36);
+        Query::most = most;
+        const auto a = al.single(q, w);
+        Query::most = 300;
+        const auto b = al.single(q, w);
+        CHECK(a.size() == b.size());
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            const Aln &x = a[i].a, &y = b[i].a;
+            CHECK(x.txt == y.txt && x.q0 == y.q0 && x.q1 == y.q1 && x.o0 == y.o0 && x.S == y.S && x.ops.size() == y.ops.size());
+            CHECK(a[i].err == b[i].err && a[i].odds == b[i].odds && a[i].second == b[i].second);
+        }
+        shown += a.size();
+    }
+    Query::most = most;
+    CHECK(shown > 120);
 }
 
 static void wide_coordinates() {
@@ -164,8 +242,10 @@ static void sorting() {
     const std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "."),
                       path = dir + "/sorted.bam";
     std::string want, index;
+    int round = 0;
     for (const auto& [threads, budget] :
-         {std::pair<int, size_t>{1, 1ULL << 40}, {4, 1ULL << 40}, {1, 40 << 20}, {3, 60 << 20}, {5, 1 << 20}}) {
+         {std::pair<int, size_t>{1, 1ULL << 40}, {4, 1ULL << 40}, {1, 40 << 20}, {3, 60 << 20}, {5, 1 << 20}, {4, 60 << 20}}) {
+        const bool alone = ++round == 6;  // each thread writes to the temporary file by itself
         {
             Team team(threads);
             Sorter s(g, team, path, budget);
@@ -174,6 +254,16 @@ static void sorting() {
             std::shuffle(v.begin(), v.end(), r);
             std::atomic<size_t> next{0};
             int runs = 0;
+            if (alone) {
+                team.run([&](int t) {
+                    for (size_t i; (i = next.fetch_add(1)) < v.size();) {
+                        s.add(t, rec[v[i]].data(), rec[v[i]].n);
+                        s.shed(t);
+                    }
+                });
+                runs = int(s.runs());
+                CHECK(size_t(runs) * (32 << 20) < 2 * total);  // not one for every few records
+            }
             while (next < v.size()) {
                 team.run([&](int t) {
                     for (size_t i; !s.full() && (i = next.fetch_add(1)) < v.size();)
@@ -626,6 +716,7 @@ int main() {
     repeats();
     large_windows();
     mosaics();
+    contigs();
 #if defined(__x86_64__) && defined(__GNUC__)
     if (wide_vectors) {
         wide_vectors = false;

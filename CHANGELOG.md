@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0] (2027-01-02)
+Indexes made by 0.3.0 and 0.4.0 still work.
+
+- **Tandem repeats in noisy reads:** the law for repeats that came with 0.4.0 took every gap for a gained or lost copy. In reads with many errors most gaps are errors, and a large deletion was then often written beside a large insertion, over true variants. Now the prices move step by step to those of all other paths as the bases get worse. With ultra-long Nanopore reads of 2020 (R9, HG002, chromosome 20) CHIASM misses 2,068 SNPs instead of 3,706; with 0.3.0 it was 2,022. Newer reads change little.
+- **Memory of whole assemblies:** what is known of each base, and the links between the parts of a contig, are stored in much less space, and each thread writes sorted output as soon as it has enough. A human assembly takes 17 GB instead of 34 as PAF, and 21 GB instead of 43 as BAM; CHM13 takes 20 instead of 44 GB, and 22 instead of 67. Both are 21 to 46% faster. The alignments are the same, but for the next two points.
+- **Centromeres:** a stretch of a read of which less than half could be shown was filled with scraps of satellites. It is now left open. 0.15% less of a human assembly is aligned for this reason.
+- **Contigs of more than 1.07 billion bases** lost parts of their alignment. Of a contig of 1.41 billion bases, 1.39 billion are now aligned instead of 1.05. A sequence of more than 2.147 billion bases is refused with a clear message.
+- **Read pairs** take up to 11% less processor time, with the same alignments.
+
 ## [0.4.0] (2027-01-01)
 Indexes made by 0.3.0 still work.
 

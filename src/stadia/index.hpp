@@ -8,8 +8,8 @@
 #include "genome.hpp"
 namespace stadia {
 
-template <class F>
-inline void scan_syncmers(const u8* c, i64 n, int k, int s, F&& emit) {
+template <class C, class F>
+inline void scan_syncmers(const C c, i64 n, int k, int s, F&& emit) {
     const int w = k - s + 1, t = w / 2;
     const u64 mask = s >= 32 ? ~0ULL : (1ULL << (2 * s)) - 1;
     const int top = 2 * (s - 1);
@@ -41,7 +41,8 @@ inline void scan_syncmers(const u8* c, i64 n, int k, int s, F&& emit) {
 }
 
 // First sampled k-mer that starts in [from,to); returns to if there is none.
-inline i64 first_syncmer(const u8* c, i64 n, i64 from, i64 to, int k, int s, bool& rc) {
+template <class C>
+inline i64 first_syncmer(const C c, i64 n, i64 from, i64 to, int k, int s, bool& rc) {
     i64 at = to;
     const i64 end = std::min(n, to + k - 1);
     scan_syncmers(c + from, end - from, k, s, [&](i64 q, bool r) {
